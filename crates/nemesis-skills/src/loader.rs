@@ -12,6 +12,12 @@ use crate::types::SkillInfo;
 
 const MAX_DESCRIPTION_LENGTH: usize = 1024;
 
+/// SKILL.md 读取帽（BUG-20261229-007 整读族）：与 [`crate::lint::MAX_SURFACE_FILE_BYTES`]
+/// 及 pipe_cap 家族帽（1 MiB）同值。技能元数据提取/load_skill 注入走
+/// [`nemesis_utils::fsutil::read_text_capped`]（截尾保头 + 文末诚实标记）
+/// ——SKILL.md 是 LLM 可写/可装内容，全文读回无帽 = 内存耗尽族。
+const SKILL_MD_READ_CAP: usize = crate::lint::MAX_SURFACE_FILE_BYTES as usize;
+
 /// Validates a skill name: alphanumeric with hyphens.
 fn is_valid_name(name: &str) -> bool {
     // 形态规则单一真相源在 types::validate_skill_name_shape（安装面同源
@@ -103,7 +109,8 @@ pub fn parse_simple_yaml(content: &str) -> std::collections::HashMap<String, Str
 ///
 /// Mirrors the Go `getSkillMetadata()` method.
 pub fn get_skill_metadata(skill_path: &Path) -> Option<SkillMetadata> {
-    let content = std::fs::read_to_string(skill_path).ok()?;
+    // BUG-20261229-007：整读族封顶（截尾保头，frontmatter 在头部不受影响）。
+    let content = nemesis_utils::fsutil::read_text_capped(skill_path, SKILL_MD_READ_CAP).ok()?;
 
     let frontmatter = extract_frontmatter(&content);
     if frontmatter.is_empty() {
@@ -237,8 +244,14 @@ impl SkillsLoader {
         {
             Some(dir) => linter.lint_dir(dir, &info.name),
             None => {
-                // 裸单文件路径（无目录上下文）：回落单文件扫描；读失败
-                // 保持历史语义（不评分，lint_score 留 None）。
+                // 裸单文件路径（无目录上下文）：回落单文件扫描；读失败/
+                // 超帽保持历史语义（不评分，lint_score 留 None）。
+                // BUG-20261229-007：对齐 lint_dir 的 MAX_SURFACE_FILE_BYTES
+                // 帽——截尾扫描会漏掉尾部的警告 = 假满分，超限整跳。
+                match skill_file.metadata() {
+                    Ok(m) if m.len() > crate::lint::MAX_SURFACE_FILE_BYTES => return,
+                    _ => {}
+                }
                 match std::fs::read_to_string(skill_file) {
                     Ok(content) => linter.lint(&content),
                     Err(_) => return,
@@ -320,7 +333,8 @@ impl SkillsLoader {
             if dir_link || file_link {
                 return None;
             }
-            std::fs::read_to_string(path).ok()
+            // BUG-20261229-007：整读族封顶（截尾保头 + 文末标记）——全文进 LLM 注入。
+            nemesis_utils::fsutil::read_text_capped(path, SKILL_MD_READ_CAP).ok()
         };
 
         // 1. Workspace
@@ -411,7 +425,8 @@ impl SkillsLoader {
     /// Scan a single skill directory for its SKILL.md file.
     fn scan_single_skill(&self, skill_dir: &Path) -> Result<SkillInfo> {
         let skill_md = skill_dir.join("SKILL.md");
-        let content = std::fs::read_to_string(&skill_md)?;
+        // BUG-20261229-007：整读族封顶（截尾保头，frontmatter 解析不受影响）。
+        let content = nemesis_utils::fsutil::read_text_capped(&skill_md, SKILL_MD_READ_CAP)?;
         let dir_name = skill_dir
             .file_name()
             .map(|n| n.to_string_lossy().to_string())

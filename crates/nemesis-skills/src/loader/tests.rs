@@ -1793,3 +1793,65 @@ fn discovery_and_load_skip_junction_skill_dirs() {
     );
     assert!(loader.load_skill("real").is_some());
 }
+
+// --- BUG-20261229-007：SKILL.md 整读族封顶（截尾保头 + 文末诚实标记） ---
+
+#[test]
+fn oversized_skill_md_scan_and_load_are_capped_with_marker() {
+    let dir = test_tempdir();
+    // SkillsLoader::new 的 workspace_skills = <workspace>/skills，load_skill
+    // 按该根解析；scan_directory 直接吃 skills 根。
+    let skills_root = dir.path().join("skills");
+    let skill_dir = skills_root.join("huge-skill");
+    fs::create_dir_all(&skill_dir).unwrap();
+    // frontmatter 正常 + 正文超帽（>1 MiB = MAX_SURFACE_FILE_BYTES）。
+    let mut body = String::from("---\nname: Huge Skill\ndescription: big\n---\n\n# Huge\n\n");
+    body.push_str(&"x".repeat(1024 * 1024 + 4096));
+    fs::write(skill_dir.join("SKILL.md"), &body).unwrap();
+
+    // 元数据扫描：frontmatter 在头部，name/description 照常解析，不炸不丢。
+    let skills = SkillsLoader::scan_directory(&skills_root).unwrap();
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0].name, "Huge Skill");
+    assert_eq!(skills[0].description, "big");
+
+    // load_skill：内容有界（远小于原文），文末带诚实截断标记，头部保留。
+    let loader = SkillsLoader::new(
+        &dir.path().to_string_lossy(),
+        &dir.path().to_string_lossy(),
+        &dir.path().to_string_lossy(),
+    );
+    let content = loader.load_skill("huge-skill").expect("load must succeed");
+    assert!(
+        content.len() < body.len(),
+        "content must be capped, got {}",
+        content.len()
+    );
+    assert!(
+        content.contains("[content truncated: exceeded"),
+        "honest truncation marker must be present"
+    );
+    assert!(content.contains("# Huge"), "head must be preserved");
+}
+
+#[test]
+fn normal_size_skill_md_load_is_uncapped_passthrough() {
+    // 帽内文件逐字节不变（截断逻辑不误伤正常技能）。
+    let dir = test_tempdir();
+    let skills_root = dir.path().join("skills");
+    let skill_dir = skills_root.join("small-skill");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: Small\ndescription: ok\n---\n\n# Small\nbody line\n",
+    )
+    .unwrap();
+    let loader = SkillsLoader::new(
+        &dir.path().to_string_lossy(),
+        &dir.path().to_string_lossy(),
+        &dir.path().to_string_lossy(),
+    );
+    let content = loader.load_skill("small-skill").unwrap();
+    assert!(content.contains("# Small\nbody line"));
+    assert!(!content.contains("truncated"));
+}

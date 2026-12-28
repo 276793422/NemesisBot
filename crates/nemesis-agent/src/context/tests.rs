@@ -1460,3 +1460,44 @@ fn bug20261122_013_skills_description_frontmatter_aware() {
         "frontmatter 描述应进 system prompt"
     );
 }
+
+// --- BUG-20261229-007：bootstrap 人格文件整读族封顶（截尾保头 + 标记） ---
+
+#[test]
+fn oversized_bootstrap_file_is_capped_with_marker() {
+    let tmp = TempDir::new().unwrap();
+    // LLM 可写的人格文件超大载荷（>1 MiB 帽）：全文每轮进 system prompt
+    // 的旧形态 = 内存+上下文双耗尽面。
+    let big = format!(
+        "---\nname: Big Persona\n---\n\n{}",
+        "x".repeat(1024 * 1024 + 4096)
+    );
+    std::fs::write(tmp.path().join("IDENTITY.md"), &big).unwrap();
+    let builder = ContextBuilder::new(tmp.path());
+    let loaded = builder
+        .read_workspace_file("IDENTITY.md")
+        .expect("oversize file must still load (capped, not rejected)");
+    assert!(
+        loaded.len() < big.len(),
+        "content must be capped, got {}",
+        loaded.len()
+    );
+    assert!(
+        loaded.contains("[content truncated: exceeded"),
+        "honest truncation marker must be present"
+    );
+    assert!(
+        loaded.starts_with("---\nname: Big Persona"),
+        "head must be preserved"
+    );
+}
+
+#[test]
+fn normal_bootstrap_file_passthrough_unchanged() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("SOUL.md"), "# Soul\n核心行为原则\n").unwrap();
+    let builder = ContextBuilder::new(tmp.path());
+    let loaded = builder.read_workspace_file("SOUL.md").unwrap();
+    assert_eq!(loaded, "# Soul\n核心行为原则\n");
+    assert!(!loaded.contains("truncated"));
+}

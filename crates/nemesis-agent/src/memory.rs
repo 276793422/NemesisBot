@@ -168,6 +168,12 @@ fn estimate_tokens(text: &str) -> usize {
 /// 结构性安全。
 static MEMORY_FILE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// 记忆注入面读取帽（BUG-20261229-007 整读族）：MEMORY.md/今日笔记是
+/// memory_store 可写面且经 get_memory_context 每轮注入，1 MiB 与
+/// pipe_cap 家族帽/lint 帽同值；截尾保头 + 文末诚实标记。**RMW 读腿
+/// read_daily_note_leg 刻意不封顶**（截尾读+拼接回写 = 笔记尾部销毁）。
+const MEMORY_READ_CAP: usize = 1024 * 1024;
+
 pub struct MemoryStore {
     #[allow(dead_code)] // Reserved for future workspace-relative operations
     workspace: PathBuf,
@@ -216,8 +222,11 @@ impl MemoryStore {
     /// （Windows AV/索引器瞬时句柄、权限、盘错误——项目文档明示瞬时句柄
     /// 是常态）不能与「没有记忆」无痕混淆——WARN 留痕后仍空串返回（行为
     /// 兼容，可观测性补齐：记忆静默消失至少能在日志里定性）。
+    ///
+    /// BUG-20261229-007：整读族封顶（截尾保头 + 文末诚实标记）——MEMORY.md
+    /// 经 memory_store 可写且本函数供 get_memory_context 每轮注入。
     pub fn read_long_term(&self) -> String {
-        match fs::read_to_string(&self.memory_file) {
+        match nemesis_utils::fsutil::read_text_capped(&self.memory_file, MEMORY_READ_CAP) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => {
@@ -258,9 +267,11 @@ impl MemoryStore {
     ///
     /// 同 `read_long_term`（BUG-20261125-079）：非 NotFound 读错误 WARN
     /// 留痕，不与「今天没写过」无痕混淆。
+    ///
+    /// BUG-20261229-007：整读族封顶（同 read_long_term——LLM 可写面）。
     pub fn read_today(&self) -> String {
         let path = self.today_file();
-        match fs::read_to_string(&path) {
+        match nemesis_utils::fsutil::read_text_capped(&path, MEMORY_READ_CAP) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => {
@@ -311,6 +322,10 @@ impl MemoryStore {
     /// （空默认走建头分支）；**其他读失败诚实上抛**——按空默认会误走建头
     /// 分支，`write_file_atomic` 整文件替换 = 当日已有笔记静默清空
     /// （Windows AV/索引器瞬时句柄是常态，读失败与写成功之间存在真实窗口）。
+    ///
+    /// BUG-20261229-007 刻意**不封顶**：本函数是 append 的 RMW 读腿——
+    /// 截尾读 + 拼接回写会把当日笔记尾部静默销毁（比无帽读更糟）。
+    /// 帽只上注入消费面（read_long_term/read_today/get_recent_daily_notes）。
     fn read_daily_note_leg(path: &Path) -> std::io::Result<String> {
         match fs::read_to_string(path) {
             Ok(s) => Ok(s),
@@ -333,7 +348,8 @@ impl MemoryStore {
                 .join(month_dir)
                 .join(format!("{}.md", date_str));
 
-            if let Ok(data) = fs::read_to_string(&path) {
+            // BUG-20261229-007：整读族封顶（注入消费面，同 read_long_term）。
+            if let Ok(data) = nemesis_utils::fsutil::read_text_capped(&path, MEMORY_READ_CAP) {
                 notes.push(data);
             }
         }

@@ -863,14 +863,20 @@ impl ContextBuilder {
         result
     }
 
+    /// 人格/引导文件读取帽（BUG-20261229-007 整读族）：bootstrap 文件
+    /// 每轮全文读进 system prompt，LLM 可写面无帽 = 内存+上下文双耗尽面；
+    /// 1 MiB 与 pipe_cap 家族帽/lint 帽同值，超限截尾保头 + 文末诚实标记。
+    const BOOTSTRAP_FILE_READ_CAP: usize = 1024 * 1024;
+
     /// Read a file from the workspace directory, returning None if it doesn't exist.
     ///
     /// BUG-20261119-179：走 `read_config_string` 剥前导 UTF-8 BOM（记事本
     /// 保存形态）——人格/引导文件内容进 system prompt，零宽 BOM 前缀
     /// 是杂质；无 BOM 文件字节不变。
+    /// BUG-20261229-007：整读族封顶（`read_text_capped`，截尾保头）。
     fn read_workspace_file(&self, filename: &str) -> Option<String> {
         let path = self.workspace.join(filename);
-        match nemesis_utils::fsutil::read_config_string(&path) {
+        match nemesis_utils::fsutil::read_text_capped(&path, Self::BOOTSTRAP_FILE_READ_CAP) {
             Ok(content) => {
                 debug!("[ContextBuilder] Loaded workspace file: {}", filename);
                 Some(content)
@@ -882,7 +888,10 @@ impl ContextBuilder {
     /// 读指定根下的 bootstrap 文件（目录缺席/文件不存在 = None；与
     /// [`Self::read_workspace_file`] 同语义，根参数化）。
     fn read_file_in_dir(dir: &Path, filename: &str) -> Option<String> {
-        match nemesis_utils::fsutil::read_config_string(dir.join(filename)) {
+        match nemesis_utils::fsutil::read_text_capped(
+            dir.join(filename),
+            Self::BOOTSTRAP_FILE_READ_CAP,
+        ) {
             Ok(content) => {
                 debug!(
                     "[ContextBuilder] Loaded bootstrap file from {}: {}",

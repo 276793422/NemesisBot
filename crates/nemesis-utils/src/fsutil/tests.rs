@@ -3,9 +3,10 @@
 use std::fs;
 
 use super::{
-    read_config_string, read_config_string_retry, remove_dir_all_resilient, remove_dir_all_retry,
-    remove_dir_all_retry_async, remove_dir_resilient, remove_dir_resilient_async, remove_dir_retry,
-    remove_file_resilient, remove_file_resilient_async, remove_file_retry, remove_file_retry_async,
+    read_config_string, read_config_string_retry, read_text_capped, remove_dir_all_resilient,
+    remove_dir_all_retry, remove_dir_all_retry_async, remove_dir_resilient,
+    remove_dir_resilient_async, remove_dir_retry, remove_file_resilient,
+    remove_file_resilient_async, remove_file_retry, remove_file_retry_async,
 };
 
 #[test]
@@ -265,4 +266,60 @@ fn strip_bom_passthrough_without_bom() {
     assert_eq!(super::strip_bom(""), "");
     // BOM 只在前缀剥离——中间的 U+FEFF 不是本函数关注面。
     assert_eq!(super::strip_bom("a\u{feff}b"), "a\u{feff}b");
+}
+
+// ---- BUG-20261229-007：read_text_capped（整读族上限读，截尾保头） ----
+
+#[test]
+fn read_text_capped_passthrough_under_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("small.md");
+    fs::write(&f, "hello 世界").unwrap();
+    assert_eq!(read_text_capped(&f, 1024).unwrap(), "hello 世界");
+}
+
+#[test]
+fn read_text_capped_truncates_over_cap_with_marker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("big.md");
+    fs::write(&f, "x".repeat(5000)).unwrap();
+    let s = read_text_capped(&f, 1000).unwrap();
+    assert!(s.starts_with(&"x".repeat(1000)), "head must be preserved");
+    assert!(
+        s.contains("[content truncated: exceeded 1000 byte reader cap]"),
+        "honest marker must be present"
+    );
+    assert!(s.len() < 5000, "result must be bounded");
+}
+
+#[test]
+fn read_text_capped_char_boundary_safe() {
+    // CJK 每字 3 字节：帽落进多字节字符中间时回退到字符边界，不 panic
+    // 不切出半个字符。
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("cjk.md");
+    fs::write(&f, "中文内容测试字符串样例数据").unwrap();
+    let s = read_text_capped(&f, 7).unwrap(); // 7B = 2 字(6B) + 半字 → 回退 6
+    assert!(s.starts_with("中文"));
+    assert!(s.contains("[content truncated"));
+}
+
+#[test]
+fn read_text_capped_strips_bom_like_read_config_string() {
+    // 与 read_config_string 同源（内部复用）：BOM 剥离纪律保留——
+    // frontmatter ^--- 锚定不被前导 BOM 破坏。
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("bom.md");
+    let mut bytes = b"\xEF\xBB\xBF".to_vec();
+    bytes.extend_from_slice(b"frontmatter anchor");
+    fs::write(&f, &bytes).unwrap();
+    let s = read_text_capped(&f, 1024).unwrap();
+    assert!(!s.starts_with('\u{feff}'));
+    assert!(s.starts_with("frontmatter"));
+}
+
+#[test]
+fn read_text_capped_errors_on_missing_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(read_text_capped(tmp.path().join("nope.md"), 1024).is_err());
 }

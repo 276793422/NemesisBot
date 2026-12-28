@@ -309,5 +309,33 @@ pub fn read_config_string_retry(path: impl AsRef<Path>) -> std::io::Result<Strin
     Ok(strip_bom(&content).to_string())
 }
 
+/// 上限读文本（BUG-20261229-007 整读族）：[`read_config_string`] 的有帽
+/// 变体。读回后按 `max_bytes` 截断（字符边界安全，多字节字符不切半）并
+/// 在文末追加诚实标记。
+///
+/// 语义：**截尾保头**——消费方（SKILL.md frontmatter/元数据提取、
+/// load_skill 注入、persona bootstrap 进 system prompt）都是「头部即
+/// 语义」的文本面，头部保留即可继续工作；尾部丢弃在文末显式声明，
+/// 不静默。帽值族锚 [`pipe_cap::PIPE_CAPTURE_CAP_BYTES`]（1 MiB）与
+/// `nemesis-skills::lint::MAX_SURFACE_FILE_BYTES`（同 1 MiB），调用方
+/// 直接传值。防御面：LLM 可写/可装内容（工作区文件、远程注册表安装）
+/// 超大载荷的全文读回 = 内存耗尽族，整读位点一律走本函数不走裸
+/// `read_to_string`。
+pub fn read_text_capped(path: impl AsRef<Path>, max_bytes: usize) -> std::io::Result<String> {
+    let content = read_config_string(path)?;
+    if content.len() <= max_bytes {
+        return Ok(content);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !content.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut capped = content[..cut].to_string();
+    capped.push_str(&format!(
+        "\n[content truncated: exceeded {max_bytes} byte reader cap]\n"
+    ));
+    Ok(capped)
+}
+
 #[cfg(test)]
 mod tests;

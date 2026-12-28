@@ -565,3 +565,67 @@ fn memory_writes_route_through_atomic_helper() {
         "memory.rs 必须经 write_file_atomic 落盘（关键状态写入唯一权威 helper）"
     );
 }
+
+// --- BUG-20261229-007：memory 注入面整读族封顶 + RMW 读腿不封顶 ---
+
+#[test]
+fn oversized_memory_md_context_is_capped_with_marker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = MemoryStore::new(tmp.path().to_str().unwrap());
+    let big = format!("# Long-term\n\n{}\n", "x".repeat(1024 * 1024 + 4096));
+    fs::write(
+        &{
+            let mut p = tmp.path().to_path_buf();
+            p.push("memory");
+            p.push("MEMORY.md");
+            p
+        },
+        &big,
+    )
+    .unwrap();
+    let ctx = store.get_memory_context();
+    assert!(
+        ctx.len() < big.len(),
+        "memory context must be capped, got {}",
+        ctx.len()
+    );
+    assert!(
+        ctx.contains("[content truncated: exceeded"),
+        "honest truncation marker must be present"
+    );
+    assert!(ctx.contains("# Long-term"), "head must be preserved");
+    // 读侧直读同样有界（不炸不丢头）。
+    let lt = store.read_long_term();
+    assert!(lt.len() < big.len());
+    assert!(lt.contains("[content truncated: exceeded"));
+}
+
+#[test]
+fn append_today_rmw_leg_is_never_capped() {
+    // RMW 读腿刻意不帽（BUG-20261229-007）：超大当日笔记 + append 必须
+    // 全量保真——截尾读+拼接回写 = 笔记尾部静默销毁，比无帽读更糟。
+    let tmp = tempfile::tempdir().unwrap();
+    let store = MemoryStore::new(tmp.path().to_str().unwrap());
+    let huge_body = "y".repeat(1024 * 1024 + 8192);
+    store.append_today(&huge_body).unwrap();
+    // 再 append 一段小内容：RMW 读腿读回全量（无帽），写回后不丢尾部。
+    store.append_today("\n\nsecond line").unwrap();
+    let note = store.read_today();
+    // 注入面有帽 → read_today 截尾，但盘上文件必须全量（直读盘验证）。
+    let disk = fs::read_to_string({
+        let mut p = tmp.path().to_path_buf();
+        p.push("memory");
+        let now = chrono::Local::now().format("%Y%m");
+        p.push(now.to_string());
+        p.push(format!("{}.md", chrono::Local::now().format("%Y%m%d")));
+        p
+    })
+    .unwrap();
+    assert!(
+        disk.contains(&huge_body),
+        "RMW leg must not truncate existing content (disk {} bytes)",
+        disk.len()
+    );
+    assert!(disk.contains("second line"));
+    let _ = note;
+}

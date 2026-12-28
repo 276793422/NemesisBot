@@ -843,3 +843,52 @@ async fn write_actions_do_not_run_repo_pre_commit_hook() {
         "repo-configured hooksPath must not re-arm the hook, output: {out}"
     );
 }
+
+// --- BUG-20261229-007: run_git 读侧无帽排干 → 1 MiB 丢头保尾 ---
+
+/// 生成 n 行确定性内容（行宽 ~70 字节，counter 打底保证 v1/v2 逐行不同）。
+fn big_lines(tag: &str, n: usize) -> String {
+    (0..n)
+        .map(|i| format!("{tag} line {i:06} xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"))
+        .collect()
+}
+
+#[tokio::test]
+async fn git_read_output_capped_at_1mib_with_truncation_marker() {
+    let tmp = TempDir::new().unwrap();
+    if !init_repo(tmp.path()) {
+        return; // git 不在测试机：skip（沿用本文件约定）
+    }
+    let tool = GitTool::new(tmp.path().to_string_lossy().to_string());
+    // v1：20000 行 (~1.4 MiB) → add + commit。
+    std::fs::write(tmp.path().join("big.txt"), big_lines("v1", 20_000)).unwrap();
+    run(&tool, r#"{"action":"add","paths":"big.txt"}"#)
+        .await
+        .unwrap();
+    run(&tool, r#"{"action":"commit","message":"v1"}"#)
+        .await
+        .unwrap();
+    // v2：逐行全换 → diff 输出 ~2.8 MiB，必超 1 MiB 帽。
+    std::fs::write(tmp.path().join("big.txt"), big_lines("v2", 20_000)).unwrap();
+    let out = run(&tool, r#"{"action":"diff","args":"big.txt"}"#)
+        .await
+        .expect("diff must succeed");
+    // 有界：结果串远小于原始 diff 量（丢头保尾后 ~1 MiB + 标记 + 头部行）。
+    assert!(
+        out.len() < 2 * 1024 * 1024,
+        "diff output must be capped, got {} bytes",
+        out.len()
+    );
+    // 诚实截断标记在位（丢头保尾单一真相源文案）。
+    assert!(
+        out.contains("[output capture capped: first"),
+        "truncation marker must be present, tail: {}",
+        &out[out.len().saturating_sub(300)..]
+    );
+    // 保尾：最后一行是 v2 内容（尾部保留语义，非头部）。
+    assert!(
+        out.contains("v2 line 019999"),
+        "tail must be preserved (v2 tail line), tail: {}",
+        &out[out.len().saturating_sub(300)..]
+    );
+}

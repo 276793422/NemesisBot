@@ -281,7 +281,17 @@ impl GitTool {
                 })
             }
             None => {
-                let out = c.output().map_err(|e| format!("failed to run git: {e}"))?;
+                // BUG-20261229-007：`c.output()` 双管道无帽排干——读动作自由
+                // args（log -p --all / 巨型 diff）下输出量由仓库内容（LLM/
+                // 对端可写面）决定，读完成前全量驻留。换家族单出口
+                // run_capped_with_timeout（1 MiB 丢头保尾，帽语义与受限分支
+                // read_capture_file_capped 同族；600s 超时强杀对齐 exec
+                // 工具缺省上限）。
+                let out = nemesis_utils::pipe_cap::run_capped_with_timeout(
+                    c,
+                    std::time::Duration::from_secs(600),
+                )
+                .map_err(|e| format!("failed to run git: {e}"))?;
                 Ok(GitOutput {
                     success: out.status.success(),
                     // 解码走单一真相源（BUG-20261129-018 补接线）：与受限
