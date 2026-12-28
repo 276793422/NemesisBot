@@ -571,6 +571,33 @@ describe('URL 与路径识别边界（2026-12-28 撕裂修复）', () => {
     expect(extLinks(body)).toContain('http://example.com/a')
   })
 
+  it('URL 内平衡花括号（模板形态）完整保留；正文花括号仍裁（BUG-20261228-102：} 臂同族漏网）', () => {
+    const keep = renderMarkdownHtml('条目 `http://wiki.example/Template:X{{v}}` 引用')
+    expect(extLinks(keep)).toContain('http://wiki.example/Template:X{{v}}')
+    const body = renderMarkdownHtml('条目 `http://x/a}` 引用')
+    expect(extLinks(body)).toContain('http://x/a')
+  })
+
+  it('URL 内平衡全角括号（百科消歧义形态）完整保留（BUG-20261228-102：全角）臂漏网致指向错误词条）', () => {
+    const keep = renderMarkdownHtml('条目 `https://baike.baidu.com/item/算法（计算机术语）` 详见')
+    expect(extLinks(keep)).toContain('https://baike.baidu.com/item/算法（计算机术语）')
+    expect(extLinks(keep)).not.toContain('https://baike.baidu.com/item/算法"')
+  })
+
+  it('URL 内平衡全角方括号（【】）与书名号（《》）完整保留（BUG-20261228-102 同族收编）', () => {
+    const bracket = renderMarkdownHtml('视频 `https://site.com/视频【第3集】` 在此')
+    expect(extLinks(bracket)).toContain('https://site.com/视频【第3集】')
+    const guillemet = renderMarkdownHtml('见 `https://site.com/书名《X》` 条目')
+    expect(extLinks(guillemet)).toContain('https://site.com/书名《X》')
+  })
+
+  it('URL 内混合 ASCII 与全角括号嵌套完整保留；正文全角闭合括号仍裁（BUG-20261228-102 负面面）', () => {
+    const mixed = renderMarkdownHtml('条目 `http://x/a（[1]）` 引用')
+    expect(extLinks(mixed)).toContain('http://x/a（[1]）')
+    const body = renderMarkdownHtml('条目 `https://baike.baidu.com/item/算法）` 引用')
+    expect(extLinks(body)).toContain('https://baike.baidu.com/item/算法')
+  })
+
   it('行内代码里的 ftp:// 段：双分隔符外链（v3：ftp 纳入外链集，marked autolink 同款 scheme 集）', () => {
     const html = renderMarkdownHtml('镜像在 `ftp://evil.com/file.md`')
     expect(paths(html)).toEqual([])

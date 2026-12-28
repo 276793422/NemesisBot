@@ -279,11 +279,24 @@ function isLinkablePath(tok: string): boolean {
   return m !== null
 }
 
-/// URL token 裁尾后的括号平衡回补：TRAILING_PUNCT 的 `)`/`]` 臂会把维基形态
-/// `http://x/A_(b)`、引用形态 `http://x/a[1]` 的闭合括号裁掉（URL 破损）——
-/// 被裁段以 `)`/`]` 起头且 token 内对应开括号更多时逐个还原，平衡即停
-/// （正文括号 `http://x/a)` 仍被裁）。BUG-20261228-099：回补原先只认 `)`，
-/// `]` 形态在行内代码语境成链破损。
+/// URL token 裁尾后的括号平衡回补：TRAILING_PUNCT 的括号族闭合字符会把
+/// 维基形态 `http://x/A_(b)`、引用形态 `http://x/a[1]`、模板形态 `…{{v}}`
+/// 与 CJK 形态 `…/算法（计算机术语）` 的闭合括号裁掉（URL 破损）——被裁段
+/// 以括号族闭合字符起头且 token 内对应开括号更多时逐个还原，平衡即停
+/// （正文不平衡括号 `http://x/a)` 仍被裁）。BUG-20261228-099：回补原先只认
+/// `)`；BUG-20261228-102：`]` 之外 `}` 与全角 `）】》」』` 同族漏网一并收编
+/// （闭/开对照表 BRACKET_CLOSE_TO_OPEN）。
+const BRACKET_CLOSE_TO_OPEN: Record<string, string> = {
+  ')': '(',
+  ']': '[',
+  '}': '{',
+  '）': '（',
+  '】': '【',
+  '》': '《',
+  '」': '「',
+  '』': '『',
+}
+
 function countChar(s: string, ch: string): number {
   let n = 0
   for (const c of s) if (c === ch) n++
@@ -293,9 +306,8 @@ function countChar(s: string, ch: string): number {
 function trimUrlToken(raw: string): string {
   let t = raw.replace(TRAILING_PUNCT_RE, '')
   while (t.length < raw.length) {
-    const ch = raw[t.length]
-    if (ch === ')' && countChar(t, '(') > countChar(t, ')')) t += ')'
-    else if (ch === ']' && countChar(t, '[') > countChar(t, ']')) t += ']'
+    const open = BRACKET_CLOSE_TO_OPEN[raw[t.length]]
+    if (open !== undefined && countChar(t, open) > countChar(t, raw[t.length])) t += raw[t.length]
     else break
   }
   return t
