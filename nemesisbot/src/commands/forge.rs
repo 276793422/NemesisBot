@@ -399,23 +399,39 @@ fn sync_forge_side_file_enabled(forge_dir: &std::path::Path, enabled: bool) -> R
     Ok(())
 }
 
-fn cmd_enable(cfg_path: &std::path::Path, forge_dir: &std::path::Path) -> Result<()> {
-    // Enable in main config, preserving existing forge fields
-    if cfg_path.exists() {
-        let data = nemesis_utils::fsutil::read_config_string(cfg_path)?;
-        let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
-        if let Some(obj) = cfg.as_object_mut() {
-            if let Some(existing) = obj.get_mut("forge") {
-                // Preserve all existing fields, just set enabled = true
-                if let Some(forge_obj) = existing.as_object_mut() {
-                    forge_obj.insert("enabled".to_string(), serde_json::Value::Bool(true));
-                }
-            } else {
-                obj.insert("forge".to_string(), serde_json::json!({"enabled": true}));
-            }
-            write_config_atomic(cfg_path, &cfg)?;
-        }
+/// 主 config.json `forge.enabled` 写入内核（`cmd_enable` / `cmd_disable`
+/// 共用；文件缺席 = 不写，保持旧行为）。BUG-20261228-089：顶层/段非对象
+/// 此前静默跳过主写并照常打印 enabled/disabled（总闸假成功）。null = 空
+/// 占位升格（044 口径）；其余非对象形状 loud 拒且不落盘。
+fn set_main_config_forge_enabled(cfg_path: &std::path::Path, enabled: bool) -> Result<()> {
+    if !cfg_path.exists() {
+        return Ok(());
     }
+    let data = nemesis_utils::fsutil::read_config_string(cfg_path)?;
+    let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
+    if cfg.is_null() {
+        cfg = serde_json::json!({});
+    }
+    let obj = cfg
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("config.json 顶层不是 JSON 对象（写拒绝，文件未动）"))?;
+    let slot = obj
+        .entry("forge".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if slot.is_null() {
+        *slot = serde_json::json!({});
+    }
+    let forge_obj = slot.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!("config.json 的 forge 段不是 JSON 对象（写拒绝，文件未动）")
+    })?;
+    forge_obj.insert("enabled".to_string(), serde_json::Value::Bool(enabled));
+    write_config_atomic(cfg_path, &cfg)
+}
+
+fn cmd_enable(cfg_path: &std::path::Path, forge_dir: &std::path::Path) -> Result<()> {
+    // 主 config.json 总闸先行：形状不合法即拒（尚未建档/翻 side-file，
+    // 零半截状态）。
+    set_main_config_forge_enabled(cfg_path, true)?;
 
     // Create 7 forge directories + prompts
     for d in &[
@@ -452,21 +468,7 @@ fn cmd_enable(cfg_path: &std::path::Path, forge_dir: &std::path::Path) -> Result
 }
 
 fn cmd_disable(cfg_path: &std::path::Path, forge_dir: &std::path::Path) -> Result<()> {
-    if cfg_path.exists() {
-        let data = nemesis_utils::fsutil::read_config_string(cfg_path)?;
-        let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
-        if let Some(obj) = cfg.as_object_mut() {
-            // Preserve all existing forge fields, only set enabled = false
-            if let Some(existing) = obj.get_mut("forge") {
-                if let Some(forge_obj) = existing.as_object_mut() {
-                    forge_obj.insert("enabled".to_string(), serde_json::Value::Bool(false));
-                }
-            } else {
-                obj.insert("forge".to_string(), serde_json::json!({"enabled": false}));
-            }
-            write_config_atomic(cfg_path, &cfg)?;
-        }
-    }
+    set_main_config_forge_enabled(cfg_path, false)?;
     // BUG-20261205-021：side-file 总闸同步（缺席时建 default+false 档）。
     sync_forge_side_file_enabled(forge_dir, false)?;
     println!("Forge module disabled. Restart gateway to apply.");

@@ -577,3 +577,91 @@ fn agt_master_enabled_refuses_non_object_cluster_section() {
         serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
     assert_eq!(v["cluster"]["enabled"], serde_json::json!(true));
 }
+
+// BUG-20261228-089：cluster 段为 null（typed save 对缺段工作区的落盘形态
+// `"cluster": null`）被 126 的形状闸与标量一并拒绝——总开关对程序自写
+// 配置失效；null 是空占位须升格（044 口径），开/关两向都不得被拒。
+#[test]
+fn agt_master_enabled_null_cluster_section_upgrades() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"agents": {"max_turns": 3}, "cluster": null}"#,
+    )
+    .unwrap();
+
+    let mut ctx = agt_make_ctx(&dir, None, None, None);
+    ctx.home = Some(dir.path().to_string_lossy().to_string());
+    let h = ClusterHandler::new();
+
+    for enabled in [true, false] {
+        let out = h
+            .config_set_master_enabled(&ctx, &serde_json::json!({ "enabled": enabled }))
+            .unwrap_or_else(|e| panic!("null 段被拒（enabled={enabled}）: {e}"))
+            .unwrap();
+        assert_eq!(out["updated"], serde_json::json!(true));
+        assert_eq!(out["enabled"], serde_json::json!(enabled));
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(v["cluster"]["enabled"], serde_json::json!(enabled));
+        assert_eq!(
+            v["agents"]["max_turns"],
+            serde_json::json!(3),
+            "顶层 sibling 保留"
+        );
+    }
+}
+
+// BUG-20261228-089：真实生产者链（typed load+save 对缺段工作区落盘即
+// `"cluster": null`）+ 文件体 `null`（同为空占位）——Dashboard 集群总开关
+// 对两者都须升格落键，不得被顶层/段形状闸误拒。
+#[test]
+fn agt_master_enabled_typed_save_null_and_null_top_level_upgrade() {
+    // (1) typed save 产物：Dashboard 开关写后 typed 读侧须看到已启用。
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(&cfg_path, r#"{"agents": {"max_turns": 3}}"#).unwrap();
+    let mut cfg = nemesis_config::load_config(&cfg_path).unwrap();
+    assert!(cfg.cluster.is_none(), "前置：存量工作区无 cluster 段");
+    nemesis_config::save_config(&cfg_path, &mut cfg).unwrap();
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert!(
+        raw.get("cluster").is_some_and(|c| c.is_null()),
+        "前置：typed save 对缺段配置写出 cluster:null（实际: {}）",
+        raw["cluster"]
+    );
+    let mut ctx = agt_make_ctx(&dir, None, None, None);
+    ctx.home = Some(dir.path().to_string_lossy().to_string());
+    let out = ClusterHandler::new()
+        .config_set_master_enabled(&ctx, &serde_json::json!({ "enabled": true }))
+        .unwrap_or_else(|e| panic!("程序自写配置后集群总开关失效: {e}"))
+        .unwrap();
+    assert_eq!(out["updated"], serde_json::json!(true));
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(raw["cluster"]["enabled"], serde_json::json!(true));
+    assert!(
+        nemesis_config::load_config(&cfg_path)
+            .unwrap()
+            .cluster
+            .as_ref()
+            .is_some_and(|c| c.enabled),
+        "typed 读侧须看到 cluster.enabled=true"
+    );
+
+    // (2) 文件体 null：升格为只含本次写入的对象。
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(&cfg_path, "null").unwrap();
+    let mut ctx = agt_make_ctx(&dir, None, None, None);
+    ctx.home = Some(dir.path().to_string_lossy().to_string());
+    ClusterHandler::new()
+        .config_set_master_enabled(&ctx, &serde_json::json!({ "enabled": true }))
+        .unwrap_or_else(|e| panic!("文件体 null 被顶层形状闸误拒: {e}"))
+        .unwrap();
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(raw, serde_json::json!({ "cluster": { "enabled": true } }));
+}

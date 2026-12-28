@@ -505,15 +505,19 @@ async fn test_memory_config_set_main_enabled_true() {
     let ws = dir.path();
     write_config(ws);
     // write_config serializes Config::default(), where `memory: Option<...>` is
-    // None — emitted as `null`. The `set_main_switch` helper only inserts
-    // the `memory` object when the key is absent; when present as `null`
-    // it leaves the field alone. Write a non-null `memory: {}` first so the
-    // inner mutation sticks, matching what production onboard flow does.
+    // None (emitted as `null`) - the same shape a typed save leaves for any
+    // workspace whose config.json has no `memory` section. The main switch
+    // must write through that shape (BUG-20261228-089: it used to skip a null
+    // section silently; this test pre-wrote `memory: {}` to dodge it = defect
+    // pin, removed).
     let cfg_path = ws.join("config.json");
     let raw = std::fs::read_to_string(&cfg_path).unwrap();
-    let mut v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    v["memory"] = serde_json::json!({});
-    std::fs::write(&cfg_path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(
+        v.get("memory").is_some_and(|m| m.is_null()),
+        "precondition: Config::default() persists memory:null (actual: {})",
+        v["memory"]
+    );
 
     let handler = MemoryHandler;
     let ctx = make_ctx(&dir);

@@ -699,6 +699,40 @@ fn onboard_template_rejects_non_object_config_shapes() {
     );
 }
 
+/// BUG-20261228-089：`security: null` / 顶层 null 是空占位（typed save 对缺
+/// 段工作区的落盘形态；113 的形状闸把它与标量一并拒绝——113 之前
+/// IndexMut 对 null 原位升格），必须升格后落 level，其余键原样保留。
+#[test]
+fn onboard_template_null_security_section_upgrades_and_writes_level() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().join("tpl-null-home");
+    onboard_default(&home, false, OnboardMode::Seed).unwrap();
+
+    let cfg = common_config(&home);
+    let scenario = match super::SecurityScenario::parse("dev") {
+        Some(s) => s,
+        None => panic!("dev scenario must parse"),
+    };
+
+    fs::write(&cfg, r#"{"agents": {"max_turns": 3}, "security": null}"#).unwrap();
+    super::onboard_template(&home, false, scenario).unwrap();
+    let raw: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(
+        raw["security"]["level"],
+        serde_json::json!(scenario.level_str())
+    );
+    assert_eq!(raw["agents"]["max_turns"], 3, "顶层 sibling 保留");
+
+    fs::write(&cfg, "null").unwrap();
+    super::onboard_template(&home, false, scenario).unwrap();
+    let raw: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(
+        raw,
+        serde_json::json!({ "security": { "level": scenario.level_str() } }),
+        "顶层 null 升格为只含本次写入的对象"
+    );
+}
+
 /// BUG-20261212-114/115/116：模板文本回归锁——虚构接口/失效路径/死规则
 /// 形态不得回潮（幻影提示词族同源风险面；模板没有编译器兜底，内容
 /// 漂移只能靠内容断言钉住）。

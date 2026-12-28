@@ -1606,63 +1606,24 @@ pub(crate) async fn run_runtime(
                     // 罩文件写段，cluster start() 在锁外（不得长时间占锁）。
                     {
                         let _cfg_serial = nemesis_config::config_write_lock();
-                        // Write config.json cluster.enabled = true
+                        // config.json cluster.enabled = true（段缺席补建）。形状/
+                        // 读写失败 loud WARN（BUG-20261228-089：此前静默跳过零留痕）。
                         let cfg_path = home_for_start.join("config.json");
-                        if let Ok(content) = nemesis_utils::fsutil::read_config_string(&cfg_path)
-                            && let Ok(mut cfg) = serde_json::from_str::<serde_json::Value>(&content)
+                        if let Err(e) = persist_enabled_flag(&cfg_path, Some("cluster"), true, true)
                         {
-                            // BUG-20261123-038 同族：`get("cluster").is_none()` 对
-                            // 顶层非对象恒真 → 补建 `cfg["cluster"] = ` IndexMut
-                            // panic。对象性守卫与下方 config.cluster.json 臂
-                            // （as_object_mut 先行）同款；非对象 = 跳过补建，
-                            // 后续 as_object_mut 臂自然不写。
-                            if cfg.is_object() && cfg.get("cluster").is_none() {
-                                cfg["cluster"] = serde_json::json!({});
-                            }
-                            if let Some(obj) =
-                                cfg.get_mut("cluster").and_then(|c| c.as_object_mut())
-                            {
-                                obj.insert("enabled".to_string(), serde_json::json!(true));
-                                if let Ok(updated) = serde_json::to_string_pretty(&cfg) {
-                                    // REL-002：统一原子写入（cluster enable 开关写主配置）。
-                                    // 托盘回调无 UI 渠道，写失败最低限 WARN 留痕（横扫
-                                    // 族 C 四轮，2026-11-06）——开关内存态已生效但重启丢。
-                                    if let Err(e) = nemesis_utils::write_file_atomic(
-                                        &cfg_path.to_string_lossy(),
-                                        updated.as_bytes(),
-                                        0o600,
-                                    ) {
-                                        tracing::warn!(
-                                            "[Gateway] Tray: config.json write failed (cluster.enable not persisted): {e}"
-                                        );
-                                    }
-                                }
-                            }
+                            tracing::warn!(
+                                "[Gateway] Tray: config.json cluster.enable not persisted: {e}"
+                            );
                         }
-                        // Write config.cluster.json enabled = true
+                        // config.cluster.json enabled = true
                         let cluster_cfg_path =
                             nemesis_path::resolve_cluster_config_path_in_workspace(
                                 &common::workspace_path(&home_for_start),
                             );
-                        if let Ok(content) =
-                            nemesis_utils::fsutil::read_config_string(&cluster_cfg_path)
-                            && let Ok(mut cfg) = serde_json::from_str::<serde_json::Value>(&content)
-                            && let Some(obj) = cfg.as_object_mut()
-                        {
-                            obj.insert("enabled".to_string(), serde_json::json!(true));
-                            if let Ok(updated) = serde_json::to_string_pretty(&cfg) {
-                                // REL-002：统一原子写入（config.cluster.json 含 token）。
-                                // 写失败 WARN 留痕（横扫族 C 四轮，2026-11-06）。
-                                if let Err(e) = nemesis_utils::write_file_atomic(
-                                    &cluster_cfg_path.to_string_lossy(),
-                                    updated.as_bytes(),
-                                    0o600,
-                                ) {
-                                    tracing::warn!(
-                                        "[Gateway] Tray: config.cluster.json write failed (enable not persisted): {e}"
-                                    );
-                                }
-                            }
+                        if let Err(e) = persist_enabled_flag(&cluster_cfg_path, None, false, true) {
+                            tracing::warn!(
+                                "[Gateway] Tray: config.cluster.json enable not persisted: {e}"
+                            );
                         }
                     }
                     if let Err(e) = ca_start.start() {
@@ -1679,52 +1640,25 @@ pub(crate) async fn run_runtime(
                     // 写串行锁罩两个 config RMW（同 start 回调，2026-10-13）。
                     {
                         let _cfg_serial = nemesis_config::config_write_lock();
-                        // Write config.cluster.json enabled = false
+                        // config.cluster.json enabled = false
                         let cluster_cfg_path =
                             nemesis_path::resolve_cluster_config_path_in_workspace(
                                 &common::workspace_path(&home_for_stop),
                             );
-                        if let Ok(content) =
-                            nemesis_utils::fsutil::read_config_string(&cluster_cfg_path)
-                            && let Ok(mut cfg) = serde_json::from_str::<serde_json::Value>(&content)
-                            && let Some(obj) = cfg.as_object_mut()
+                        if let Err(e) = persist_enabled_flag(&cluster_cfg_path, None, false, false)
                         {
-                            obj.insert("enabled".to_string(), serde_json::json!(false));
-                            if let Ok(updated) = serde_json::to_string_pretty(&cfg) {
-                                // REL-002：统一原子写入（config.cluster.json 含 token）。
-                                // 写失败 WARN 留痕（横扫族 C 四轮，2026-11-06）。
-                                if let Err(e) = nemesis_utils::write_file_atomic(
-                                    &cluster_cfg_path.to_string_lossy(),
-                                    updated.as_bytes(),
-                                    0o600,
-                                ) {
-                                    tracing::warn!(
-                                        "[Gateway] Tray: config.cluster.json write failed (disable not persisted): {e}"
-                                    );
-                                }
-                            }
+                            tracing::warn!(
+                                "[Gateway] Tray: config.cluster.json disable not persisted: {e}"
+                            );
                         }
-                        // Write config.json cluster.enabled = false
+                        // config.json cluster.enabled = false（段缺席不补建）
                         let cfg_path = home_for_stop.join("config.json");
-                        if let Ok(content) = nemesis_utils::fsutil::read_config_string(&cfg_path)
-                            && let Ok(mut cfg) = serde_json::from_str::<serde_json::Value>(&content)
-                            && let Some(obj) =
-                                cfg.get_mut("cluster").and_then(|c| c.as_object_mut())
+                        if let Err(e) =
+                            persist_enabled_flag(&cfg_path, Some("cluster"), false, false)
                         {
-                            obj.insert("enabled".to_string(), serde_json::json!(false));
-                            if let Ok(updated) = serde_json::to_string_pretty(&cfg) {
-                                // REL-002：统一原子写入。写失败 WARN 留痕（横扫
-                                // 族 C 四轮，2026-11-06）。
-                                if let Err(e) = nemesis_utils::write_file_atomic(
-                                    &cfg_path.to_string_lossy(),
-                                    updated.as_bytes(),
-                                    0o600,
-                                ) {
-                                    tracing::warn!(
-                                        "[Gateway] Tray: config.json write failed (cluster.disable not persisted): {e}"
-                                    );
-                                }
-                            }
+                            tracing::warn!(
+                                "[Gateway] Tray: config.json cluster.disable not persisted: {e}"
+                            );
                         }
                     }
                 }));
@@ -2172,6 +2106,82 @@ pub(crate) async fn run_runtime(
     }
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 托盘集群自启持久化内核（纯函数，runtime/tests.rs 钉死）。
+// ---------------------------------------------------------------------------
+
+/// config.json `cluster.enabled`（start/stop 两向）与 config.cluster.json
+/// `enabled`（两向）四个托盘写点共用。调用方须持有
+/// `nemesis_config::config_write_lock`（锁只罩文件写段）。`section` = 段名
+/// （None = 顶层 `enabled` 键）；`create_if_absent` = 段缺席时是否补建
+/// （start 补建、stop 不补建）。null 升格写入；其余非对象形状与读写失败
+/// = Err 不落盘，由托盘回调 WARN 留痕。
+#[cfg(feature = "cluster")]
+fn persist_enabled_flag(
+    cfg_path: &std::path::Path,
+    section: Option<&str>,
+    create_if_absent: bool,
+    enabled: bool,
+) -> Result<(), String> {
+    // 文件缺席 = 该层未初始化，无从落键（不代建，保持旧行为）。
+    if !cfg_path.exists() {
+        return Ok(());
+    }
+    let content = nemesis_utils::fsutil::read_config_string(cfg_path)
+        .map_err(|e| format!("read failed: {e}"))?;
+    let mut cfg: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|e| format!("parse failed (write refused, file intact): {e}"))?;
+    let name = cfg_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // BUG-20261228-089：顶层/段 null = 空占位升格（044 口径——typed save 对
+    // 缺段工作区落盘即 `"cluster": null`）；其余非对象形状 loud 拒且不落盘。
+    if cfg.is_null() {
+        cfg = serde_json::json!({});
+    }
+    let Some(obj) = cfg.as_object_mut() else {
+        return Err(format!(
+            "{name} top-level is not a JSON object (write refused, file intact)"
+        ));
+    };
+    let Some(section) = section else {
+        obj.insert("enabled".to_string(), serde_json::json!(enabled));
+        return write_persisted_flag(cfg_path, &cfg);
+    };
+    if !obj.contains_key(section) {
+        if create_if_absent {
+            obj.insert(
+                section.to_string(),
+                serde_json::json!({ "enabled": enabled }),
+            );
+            return write_persisted_flag(cfg_path, &cfg);
+        }
+        return Ok(());
+    }
+    let slot = &mut obj[section];
+    if slot.is_null() {
+        *slot = serde_json::json!({});
+    }
+    let Some(sec) = slot.as_object_mut() else {
+        return Err(format!(
+            "`{section}` section in {name} is not a JSON object (write refused, file intact)"
+        ));
+    };
+    sec.insert("enabled".to_string(), serde_json::json!(enabled));
+    write_persisted_flag(cfg_path, &cfg)
+}
+
+/// 持久化落盘臂：pretty 序列化 + 统一原子写入（config.cluster.json 含
+/// token，REL-002）。
+#[cfg(feature = "cluster")]
+fn write_persisted_flag(cfg_path: &std::path::Path, cfg: &serde_json::Value) -> Result<(), String> {
+    let updated =
+        serde_json::to_string_pretty(cfg).map_err(|e| format!("serialize failed: {e}"))?;
+    nemesis_utils::write_file_atomic(&cfg_path.to_string_lossy(), updated.as_bytes(), 0o600)
+        .map_err(|e| format!("write failed: {e}"))
 }
 
 // ---------------------------------------------------------------------------

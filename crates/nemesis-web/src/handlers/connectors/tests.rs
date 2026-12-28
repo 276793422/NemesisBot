@@ -1508,3 +1508,60 @@ async fn set_master_object_connectors_section_still_writes() {
     assert_eq!(cfg["connectors"]["enabled"], json!(true));
     assert_eq!(cfg["connectors"]["other"], json!(1), "兄弟键保留");
 }
+
+// BUG-20261228-088 探针：`"connectors": null` 是「空占位可升格」臂
+// （044 范式），084 的段形状闸把它与标量一并拒绝——总闸开关（含关门方向）
+// 对 typed save 落盘形态的工作区失效；084 之前 IndexMut 对 null 原位升格。
+
+/// null 段 → 升格写入；顶层 sibling 不动；开/关两向都不得被拒。
+#[tokio::test]
+async fn set_master_null_connectors_section_upgrades_and_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = tmp.path().join("config.json");
+    std::fs::write(&main, r#"{"agents": {"max_turns": 3}, "connectors": null}"#).unwrap();
+    let ctx = make_ctx(tmp.path());
+    let h = ConnectorsHandler;
+
+    for enabled in [false, true] {
+        let out = h
+            .handle_cmd("set_master", Some(json!({ "enabled": enabled })), &ctx)
+            .await
+            .unwrap_or_else(|e| panic!("null 段被拒（enabled={enabled}）: {e}"))
+            .expect("set_master 返回 None");
+        assert_eq!(out["enabled"], json!(enabled));
+        let cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&main).unwrap()).unwrap();
+        assert_eq!(cfg["connectors"]["enabled"], json!(enabled));
+        assert_eq!(cfg["agents"]["max_turns"], json!(3), "顶层 sibling 保留");
+    }
+}
+
+/// 程序自写可达性：typed save（models.set_default / profile enable 等落盘路径）
+/// 对缺 connectors 段的工作区写出 `"connectors": null`——此后总闸开关必须照常可用。
+#[tokio::test]
+async fn set_master_after_typed_save_of_config_lacking_connectors_section() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = tmp.path().join("config.json");
+    std::fs::write(&main, r#"{"agents": {"max_turns": 3}}"#).unwrap();
+    let mut cfg = nemesis_config::load_config(&main).unwrap();
+    assert!(cfg.connectors.is_none(), "前置：存量工作区无 connectors 段");
+    nemesis_config::save_config(&main, &mut cfg).unwrap();
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&main).unwrap()).unwrap();
+    assert!(
+        raw.get("connectors").is_some_and(|c| c.is_null()),
+        "前置：typed save 对缺段配置写出 connectors:null（实际: {}）",
+        raw["connectors"]
+    );
+
+    let ctx = make_ctx(tmp.path());
+    let out = ConnectorsHandler
+        .handle_cmd("set_master", Some(json!({ "enabled": false })), &ctx)
+        .await
+        .unwrap_or_else(|e| panic!("程序自写配置后总闸开关失效: {e}"))
+        .expect("set_master 返回 None");
+    assert_eq!(out["enabled"], json!(false));
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&main).unwrap()).unwrap();
+    assert_eq!(raw["connectors"]["enabled"], json!(false));
+}

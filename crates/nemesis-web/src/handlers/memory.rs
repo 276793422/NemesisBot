@@ -405,13 +405,25 @@ fn set_main_switch_inner(home: &str, enabled: bool) -> Result<(), String> {
         .map_err(|e| format!("failed to read config: {}", e))?;
     let mut cfg: serde_json::Value =
         serde_json::from_str(&content).map_err(|e| format!("failed to parse config: {}", e))?;
-    if cfg.get("memory").is_none() {
-        cfg.as_object_mut()
-            .map(|o| o.insert("memory".to_string(), serde_json::json!({})));
+    // BUG-20261228-089：顶层/段非对象此前静默跳过 insert、原样写回并返回
+    // Ok（config.set main_enabled 假成功）。null = 空占位升格（044 口径）；
+    // 其余非对象形状 loud 拒且不落盘。
+    if cfg.is_null() {
+        cfg = serde_json::json!({});
     }
-    if let Some(mem) = cfg.get_mut("memory").and_then(|m| m.as_object_mut()) {
-        mem.insert("enabled".to_string(), serde_json::Value::Bool(enabled));
+    let obj = cfg
+        .as_object_mut()
+        .ok_or("config.json 顶层不是对象（写拒绝，文件未动）")?;
+    let mem = obj
+        .entry("memory".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if mem.is_null() {
+        *mem = serde_json::json!({});
     }
+    let mem = mem
+        .as_object_mut()
+        .ok_or("config.json 的 memory 段必须是对象（写拒绝，文件未动）")?;
+    mem.insert("enabled".to_string(), serde_json::Value::Bool(enabled));
     let updated = serde_json::to_string_pretty(&cfg)
         .map_err(|e| format!("failed to serialize config: {}", e))?;
     // 统一原子写入（config.json 含 API key）。

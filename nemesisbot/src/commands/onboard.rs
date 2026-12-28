@@ -871,13 +871,21 @@ pub fn onboard_template(
     // BUG-20261212-113：形状守卫——IndexMut 链在非对象值上 panic
     // （顶层非对象 / security 段是数组或标量），诚实报错代替崩溃；
     // security 段非对象时拒绝覆盖（用户的畸形配置不该被静默摧毁）。
+    // BUG-20261228-089：null 是空占位（typed save 对缺段工作区的落盘
+    // 形态）须升格后落键——113 的闸把它与标量一并误拒。
+    if raw.is_null() {
+        raw = serde_json::json!({});
+    }
     if !raw.is_object() {
         anyhow::bail!(
             "config.json 顶层不是 JSON 对象，无法写入 security.level（{}）",
             cfg_path.display()
         );
     }
-    if raw.get("security").is_some_and(|v| !v.is_object()) {
+    if raw
+        .get("security")
+        .is_some_and(|v| !v.is_object() && !v.is_null())
+    {
         anyhow::bail!(
             "config.json 的 security 段不是 JSON 对象，拒绝写入 security.level（请手工修正后重试：{}）",
             cfg_path.display()

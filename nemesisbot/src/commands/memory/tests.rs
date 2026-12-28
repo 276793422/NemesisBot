@@ -186,6 +186,115 @@ fn test_set_main_switch_preserves_existing_memory_fields() {
     assert_eq!(updated["memory"]["some_setting"], "preserve_me");
 }
 
+// BUG-20261228-089 探针：memory 段非对象时 set_main_switch 此前静默跳过
+// insert、原样写回并返回 Ok——`nemesisbot memory enable|disable` 假成功
+// （打印已开/已关而磁盘未变）。null 升格写入；标量/顶层非对象 loud 拒且
+// 文件不动。
+
+#[test]
+fn test_set_main_switch_null_memory_section_upgrades() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    std::fs::write(&cfg_path, r#"{"agents": {"max_turns": 3}, "memory": null}"#).unwrap();
+    for enabled in [true, false] {
+        set_main_switch(&cfg_path, enabled)
+            .unwrap_or_else(|e| panic!("null 段被拒（enabled={enabled}）: {e:#}"));
+        let updated: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(updated["memory"]["enabled"], enabled, "null 段必须升格落键");
+        assert_eq!(updated["agents"]["max_turns"], 3, "顶层 sibling 保留");
+        assert_eq!(read_main_switch(&cfg_path), enabled, "读侧与写侧一致");
+    }
+}
+
+#[test]
+fn test_set_main_switch_null_top_level_upgrades() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    std::fs::write(&cfg_path, "null").unwrap();
+    set_main_switch(&cfg_path, true).unwrap();
+    let updated: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        updated,
+        serde_json::json!({ "memory": { "enabled": true } })
+    );
+    assert!(read_main_switch(&cfg_path));
+}
+
+#[test]
+fn test_set_main_switch_scalar_memory_section_loud_rejects() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    let original = r#"{"agents": {"max_turns": 3}, "memory": false}"#;
+    std::fs::write(&cfg_path, original).unwrap();
+    for enabled in [true, false] {
+        let err = set_main_switch(&cfg_path, enabled).expect_err("标量段必须 Err 而非静默假成功");
+        assert!(
+            format!("{err:#}").contains("memory 段"),
+            "自述拒绝原因（enabled={enabled}）: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            original,
+            "拒绝不改写"
+        );
+        assert!(!read_main_switch(&cfg_path));
+    }
+}
+
+#[test]
+fn test_set_main_switch_non_object_top_level_loud_rejects() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    let original = r#"[1, 2, 3]"#;
+    std::fs::write(&cfg_path, original).unwrap();
+    let err = set_main_switch(&cfg_path, true).expect_err("顶层非对象必须 Err 而非静默假成功");
+    assert!(format!("{err:#}").contains("顶层"), "自述拒绝原因: {err:#}");
+    assert_eq!(
+        std::fs::read_to_string(&cfg_path).unwrap(),
+        original,
+        "拒绝不改写"
+    );
+}
+
+/// 真实生产者链：typed load+save 对缺段工作区落盘即 `"memory": null`
+/// （Dashboard 切默认模型等任意 typed save），此后 `memory enable` 不得假成功。
+#[test]
+fn test_set_main_switch_after_typed_save_of_config_lacking_memory_section() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"agents": {"defaults": {"max_tool_iterations": 77}}}"#,
+    )
+    .unwrap();
+    let mut cfg = nemesis_config::load_config(&cfg_path).unwrap();
+    assert!(cfg.memory.is_none(), "前置：存量工作区无 memory 段");
+    nemesis_config::save_config(&cfg_path, &mut cfg).unwrap();
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert!(
+        raw.get("memory").is_some_and(|m| m.is_null()),
+        "前置：typed save 对缺段配置写出 memory:null（实际: {}）",
+        raw["memory"]
+    );
+    assert_eq!(
+        raw["agents"]["defaults"]["max_tool_iterations"], 77,
+        "前置：typed 字段兄弟键经 typed save 在位"
+    );
+
+    set_main_switch(&cfg_path, true).unwrap_or_else(|e| panic!("程序自写配置后主开关失效: {e:#}"));
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(raw["memory"]["enabled"], true);
+    assert_eq!(
+        raw["agents"]["defaults"]["max_tool_iterations"], 77,
+        "顶层 sibling 保留"
+    );
+    assert!(read_main_switch(&cfg_path), "读侧与写侧一致");
+}
+
 #[test]
 fn test_set_main_switch_no_config_file() {
     let tmp = TempDir::new().unwrap();

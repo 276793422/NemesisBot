@@ -595,6 +595,124 @@ fn test_cmd_disable_sets_false() {
     );
 }
 
+// BUG-20261228-089 探针：主 config.json 的 forge 段非对象时 cmd_enable /
+// cmd_disable 此前静默跳过主写并照常打印「enabled/disabled」——总闸假成功
+// （enable 后 `forge status` / `forge reflect` 仍读到未启用，提示用户再跑
+// enable = 死循环）。null 升格写入；标量/数组/顶层非对象 loud 拒且无任何
+// 副作用（主写被拒不得只翻 side-file、不得继续建档）。
+
+#[test]
+fn test_cmd_enable_disable_null_forge_section_upgrades() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().join(".nemesisbot");
+    let cfg_path = home.join("config.json");
+    let forge_dir = home.join("workspace").join("forge");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(&cfg_path, r#"{"agents": {"max_turns": 3}, "forge": null}"#).unwrap();
+
+    cmd_enable(&cfg_path, &forge_dir).unwrap();
+    let loaded: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(loaded["forge"]["enabled"], true, "null 段必须升格落键");
+    assert_eq!(loaded["agents"]["max_turns"], 3, "顶层 sibling 保留");
+
+    cmd_disable(&cfg_path, &forge_dir).unwrap();
+    let loaded: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(loaded["forge"]["enabled"], false, "关门方向同样落盘");
+    assert_eq!(loaded["agents"]["max_turns"], 3, "顶层 sibling 保留");
+}
+
+#[test]
+fn test_cmd_enable_disable_non_object_shapes_loud_reject_no_side_effects() {
+    // (config.json 原文, enable?, 错误自述必须包含的片段)
+    let cases: [(&str, bool, &str); 4] = [
+        (r#"{"forge": false}"#, true, "forge 段"),
+        (r#"{"forge": []}"#, true, "forge 段"),
+        (r#"{"forge": true}"#, false, "forge 段"),
+        (r#"[1]"#, true, "顶层"),
+    ];
+    for (original, enable, needle) in cases {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join(".nemesisbot");
+        let cfg_path = home.join("config.json");
+        let forge_dir = home.join("workspace").join("forge");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(&cfg_path, original).unwrap();
+
+        let err = if enable {
+            cmd_enable(&cfg_path, &forge_dir)
+        } else {
+            cmd_disable(&cfg_path, &forge_dir)
+        }
+        .expect_err("非对象形状必须 Err 而非静默假成功");
+        assert!(
+            format!("{err:#}").contains(needle),
+            "自述拒绝原因（enable={enable}，原文 {original}）: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            original,
+            "拒绝不改写"
+        );
+        assert!(
+            !runtime_forge_config_path(&forge_dir).exists(),
+            "主写被拒不得只翻 side-file"
+        );
+        assert!(
+            !forge_dir.join("experiences").exists(),
+            "主写被拒不得继续建档"
+        );
+    }
+}
+
+/// 真实生产者链：typed load+save 对缺段工作区落盘即 `"forge": null`，此后
+/// `forge enable` 不得假成功（打印 enabled 而读侧仍判未启用）。
+#[test]
+fn test_cmd_enable_after_typed_save_of_config_lacking_forge_section() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().join(".nemesisbot");
+    let cfg_path = home.join("config.json");
+    let forge_dir = home.join("workspace").join("forge");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        &cfg_path,
+        r#"{"agents": {"defaults": {"max_tool_iterations": 77}}}"#,
+    )
+    .unwrap();
+    let mut cfg = nemesis_config::load_config(&cfg_path).unwrap();
+    assert!(cfg.forge.is_none(), "前置：存量工作区无 forge 段");
+    nemesis_config::save_config(&cfg_path, &mut cfg).unwrap();
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert!(
+        raw.get("forge").is_some_and(|f| f.is_null()),
+        "前置：typed save 对缺段配置写出 forge:null（实际: {}）",
+        raw["forge"]
+    );
+    assert_eq!(
+        raw["agents"]["defaults"]["max_tool_iterations"], 77,
+        "前置：typed 字段兄弟键经 typed save 在位"
+    );
+
+    cmd_enable(&cfg_path, &forge_dir).unwrap();
+    let loaded: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(loaded["forge"]["enabled"], true, "null 段必须升格落键");
+    assert_eq!(
+        loaded["agents"]["defaults"]["max_tool_iterations"], 77,
+        "顶层 sibling 保留"
+    );
+    // 读侧（`forge status` / `forge reflect` 同源判定）必须看到已启用。
+    let readable = nemesis_utils::fsutil::read_config_string(&cfg_path)
+        .ok()
+        .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok());
+    assert!(
+        nemesis_config::resolve_forge_enabled_raw(readable.as_ref()),
+        "读侧仍判未启用 = enable 假成功死循环"
+    );
+}
+
 // BUG-20261205-021：enable/disable 必须同步 config.forge.json 的 `enabled`
 // 键（WSAPI forge.config_save 同契约）——此前 CLI 只写 config.json，enable
 // 新建的 side-file 还是 default 的 enabled=false，forge.config_get / 最小

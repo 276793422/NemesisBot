@@ -295,15 +295,25 @@ fn set_main_switch(cfg_path: &Path, enabled: bool) -> Result<()> {
     let mut cfg: Value = serde_json::from_str(&content)
         .with_context(|| format!("parsing {}", cfg_path.display()))?;
 
-    // Ensure memory object exists
-    if cfg.get("memory").is_none() {
-        cfg.as_object_mut()
-            .map(|o| o.insert("memory".to_string(), serde_json::json!({})));
+    // BUG-20261228-089：顶层/段非对象此前静默跳过 insert、原样写回并返回
+    // Ok（`memory enable|disable` 假成功）。null = 空占位升格（044 口径）；
+    // 其余非对象形状 loud 拒且不落盘。
+    if cfg.is_null() {
+        cfg = serde_json::json!({});
     }
-
-    if let Some(mem) = cfg.get_mut("memory").and_then(|m| m.as_object_mut()) {
-        mem.insert("enabled".to_string(), Value::Bool(enabled));
+    let obj = cfg
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("config.json 顶层不是 JSON 对象（写拒绝，文件未动）"))?;
+    let mem = obj
+        .entry("memory".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if mem.is_null() {
+        *mem = serde_json::json!({});
     }
+    let mem = mem.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!("config.json 的 memory 段不是 JSON 对象（写拒绝，文件未动）")
+    })?;
+    mem.insert("enabled".to_string(), Value::Bool(enabled));
 
     let updated = serde_json::to_string_pretty(&cfg).context("serializing config")?;
     // 统一原子写入。

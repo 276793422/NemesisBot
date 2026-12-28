@@ -208,6 +208,86 @@ fn set_main_switch_creates_memory_node_and_roundtrips() {
     assert!(!read_main_switch(dir.path().to_str().unwrap()));
 }
 
+// BUG-20261228-089 探针：memory 段非对象时 set_main_switch 此前静默跳过
+// insert、原样写回并返回 Ok——`memory.config_set main_enabled` 假成功。
+// null（typed save 对缺段工作区的落盘形态）升格写入；标量 loud 拒且文件不动。
+
+#[test]
+fn set_main_switch_null_memory_section_upgrades() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("config.json");
+    std::fs::write(&main, r#"{"agents": {"max_turns": 3}, "memory": null}"#).unwrap();
+    let home = dir.path().to_str().unwrap();
+    for enabled in [true, false] {
+        set_main_switch(home, enabled)
+            .unwrap_or_else(|e| panic!("null 段被拒（enabled={enabled}）: {e}"));
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&main).unwrap()).unwrap();
+        assert_eq!(
+            v["memory"]["enabled"],
+            serde_json::json!(enabled),
+            "null 段必须升格落键"
+        );
+        assert_eq!(
+            v["agents"]["max_turns"],
+            serde_json::json!(3),
+            "顶层 sibling 保留"
+        );
+        assert_eq!(read_main_switch(home), enabled, "读侧与写侧一致");
+    }
+}
+
+#[test]
+fn set_main_switch_null_top_level_upgrades() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("config.json");
+    std::fs::write(&main, r#"null"#).unwrap();
+    let home = dir.path().to_str().unwrap();
+    set_main_switch(home, true).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&main).unwrap()).unwrap();
+    assert_eq!(v, serde_json::json!({ "memory": { "enabled": true } }));
+    assert!(read_main_switch(home));
+}
+
+#[test]
+fn set_main_switch_scalar_memory_section_loud_rejects() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("config.json");
+    let original = r#"{"agents": {"max_turns": 3}, "memory": false}"#;
+    std::fs::write(&main, original).unwrap();
+    let home = dir.path().to_str().unwrap();
+    for enabled in [true, false] {
+        let err = set_main_switch(home, enabled).expect_err("标量段必须 Err 而非静默假成功");
+        assert!(
+            err.contains("memory 段"),
+            "自述拒绝原因（enabled={enabled}）: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&main).unwrap(),
+            original,
+            "拒绝不改写"
+        );
+        assert!(!read_main_switch(home));
+    }
+}
+
+#[test]
+fn set_main_switch_non_object_top_level_loud_rejects() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("config.json");
+    let original = r#"[1, 2, 3]"#;
+    std::fs::write(&main, original).unwrap();
+    let home = dir.path().to_str().unwrap();
+    let err = set_main_switch(home, true).expect_err("顶层非对象必须 Err 而非静默假成功");
+    assert!(err.contains("顶层"), "自述拒绝原因: {err}");
+    assert_eq!(
+        std::fs::read_to_string(&main).unwrap(),
+        original,
+        "拒绝不改写"
+    );
+}
+
 #[test]
 fn status_counts_documents_and_switches() {
     let h = MemoryHandler;

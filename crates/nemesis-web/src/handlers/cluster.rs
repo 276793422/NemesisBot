@@ -2461,13 +2461,22 @@ impl ClusterHandler {
             // `get("cluster").is_none()` 守卫恒真 → `main_cfg["cluster"] = `
             // IndexMut panic（"cannot access key in JSON scalar/array"）。
             // 先验对象性 loud Err（connectors set_master 同款形态）。
+            // BUG-20261228-089：顶层 null 同为空占位（044 口径），先升格再过闸。
+            if main_cfg.is_null() {
+                *main_cfg = serde_json::json!({});
+            }
             let cfg_obj = main_cfg.as_object_mut().ok_or("config.json 顶层不是对象")?;
-            // Ensure cluster object exists；段存在但非对象（手改坏形状，
+            // Ensure cluster object exists；段存在但为标量/数组（手改坏形状，
             // BUG-20261201-126 同族——038 只修了顶层标量 panic 臂，子段非
             // 对象走的是下方 if-let 静默跳过 → updated:true 假成功、开关
             // 前端立即变而 config 未变、重启回跳）→ loud 拒绝（闭包 Err =
             // update_raw_config 不落盘）。
             match cfg_obj.get_mut("cluster") {
+                // BUG-20261228-089：null 是空占位须升格（044 口径）——typed save
+                // 对缺段工作区落盘即 `"cluster": null`，126 闸误伤。
+                Some(v) if v.is_null() => {
+                    *v = serde_json::json!({});
+                }
                 Some(v) if !v.is_object() => {
                     return Err("config.json 的 cluster 段不是对象（写拒绝，文件未动）".to_string());
                 }
