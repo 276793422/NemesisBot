@@ -545,7 +545,8 @@ pub fn read_recent_events(workspace: &Path, limit: usize) -> Vec<serde_json::Val
 /// 主语义零依赖此文件）。`signal` 需自带 `ts_ms`/`kind` 字段。
 ///
 /// **总闸**（复查 2026-11-25）：config `user_profile.enabled` 关 = 信号
-/// 也不落（`telemetry::profile_enabled`，mtime 缓存）——关闭状态下挖掘
+/// 也不落（`telemetry::profile_enabled`，文本键控缓存 BUG-20261229-006）
+/// ——关闭状态下挖掘
 /// 器不跑，信号零消费者，落盘只积无消费数据（存储即隐私闸统一，与
 /// wsapi_usage 面 `/ route` 闸同语义）。`home` 缺失 = 闸面不可得，
 /// fail-closed 不落（隐私方向安全侧）。

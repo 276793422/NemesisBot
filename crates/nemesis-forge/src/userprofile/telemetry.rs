@@ -11,8 +11,9 @@
 //! - 同 (module, cmd, ok) 30s 窗口去重（Dashboard 2-3s 轮询压缩成 30s 一
 //!   条；**ok 分键**——失败后 30s 内重试成功的「失败→成功」对两条都落，
 //!   retry_candidates 挖掘器依赖该对子，8MB 上限 + 单代轮转 `.old`）；
-//! - 写闸 = config `user_profile.ui_telemetry`（缺省 true；mtime 缓存，
-//!   配置翻开关不重启生效）。关 = 不落盘（隐私面：存储即闸，不止不挖掘）。
+//! - 写闸 = config `user_profile.ui_telemetry`（缺省 true；文本键控缓存
+//!   BUG-20261229-006，配置翻开关不重启生效）。关 = 不落盘（隐私面：
+//!   存储即闸，不止不挖掘）。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -36,9 +37,15 @@ static WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 /// config 开关门控缓存（复查 2026-11-25 分量化）：单槽存**两个开关分量**
 /// ——总闸 `enabled` 与 UI 遥测 `ui_telemetry` 各取投影；若只缓存布尔
 /// 结果，两个闸面（遥测 = 总闸∧ui / 信号 = 总闸）会互相覆盖单槽值。
+/// BUG-20261229-006：缓存键从 mtime 等值改**已消费原始文本**（
+/// BUG-20261104-359 / BUG-20261229-003 同族收编）——同刻改写 mtime 不
+/// 前进漏检（346d3dc2/c584086a CI 实证形态），布尔翻转恰是等长改写无
+/// len 闸可救；漏检方向 = 隐私写闸关不掉、学习总闸停不掉。
 struct GateCache {
     path: PathBuf,
-    mtime: u128,
+    /// 记账 = 消费：命中判据是盘上原始文本逐字节相等（剥 BOM 同源），
+    /// 与任何时钟粒度无关。
+    raw: String,
     enabled: bool,
     ui_telemetry: bool,
 }
@@ -110,26 +117,34 @@ pub fn record_wsapi_call(
     let _ = writeln!(f, "{line}");
 }
 
-/// config 开关分量读取（mtime 缓存：开关翻转不重启生效；config 读取失败
+/// config 开关分量读取（文本键控缓存：开关翻转不重启生效；config 缺席
 /// = 全关，不落盘）。返回 `(总闸 enabled, UI 遥测 ui_telemetry)`。
 fn gate_components(home: &str) -> (bool, bool) {
     let cfg_path = Path::new(home).join("config.json");
-    let mtime = std::fs::metadata(&cfg_path)
-        .and_then(|m| m.modified())
-        .ok()
-        .map(|t| {
-            t.duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        });
-    let Some(mtime) = mtime else {
-        return (false, false); // config 不存在 = 学习未配置，不落盘
+    // BUG-20261229-006：mtime 等值闸 → 文本键控（BUG-20261229-003 同款）。
+    // 非 NotFound 读失败保留已缓存分量（读不到 ≠ 不存在，
+    // BUG-20261229-002 纪律）；无缓存 fail-closed 全关。探测读与
+    // load_config 内部读是两次读，中途改写由下一轮文本差异自愈收敛
+    // （HotReloader 同款已判定界）。
+    let raw = match nemesis_utils::fsutil::read_config_string(&cfg_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (false, false); // config 不存在 = 学习未配置，不落盘
+        }
+        Err(_) => {
+            let gate = GATE.lock();
+            return gate
+                .as_ref()
+                .filter(|c| c.path == cfg_path)
+                .map(|c| (c.enabled, c.ui_telemetry))
+                .unwrap_or((false, false));
+        }
     };
     {
         let gate = GATE.lock();
         if let Some(c) = gate.as_ref()
             && c.path == cfg_path
-            && c.mtime == mtime
+            && c.raw == raw
         {
             return (c.enabled, c.ui_telemetry);
         }
@@ -141,7 +156,7 @@ fn gate_components(home: &str) -> (bool, bool) {
         .unwrap_or((false, true));
     *GATE.lock() = Some(GateCache {
         path: cfg_path,
-        mtime,
+        raw,
         enabled,
         ui_telemetry: ui,
     });
