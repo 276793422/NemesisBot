@@ -1615,3 +1615,42 @@ fn knowledge_decl_section_degrades_when_code_root_unreadable() {
     let _ = knowledge_decl_section(&cfg);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_decl_full_mode_transient_read_failure_falls_back_stale() {
+    // BUG-20261229-005：full 模式瞬时读失败（目录占位 = 非 NotFound Err，
+    // metadata Ok len=0 不过体积护栏）回落上一已知好态全文，稳定块字节
+    // 不翻动；真实移除（NotFound）仍降级 pointer 如实反映。
+    let code = tmp_dir("decl_full_transient");
+    std::fs::write(code.join("TIANGONG.md"), "# 地图\n层级一。").unwrap();
+    let cfg = KnowledgeConfig {
+        enabled: true,
+        pairs: vec![pair(
+            &code.to_string_lossy(),
+            "C:/unused_info",
+            TIANGONG_LOAD_FULL,
+        )],
+        tiangong: None,
+    };
+    // 首读成功，sticky 缓存建立。
+    let section = knowledge_decl_section(&cfg).unwrap();
+    assert!(section.contains("# 地图"), "{section}");
+    // 故障注入：TIANGONG.md 换成目录（read_to_string 恒非 NotFound Err）。
+    std::fs::remove_file(code.join("TIANGONG.md")).unwrap();
+    std::fs::create_dir(code.join("TIANGONG.md")).unwrap();
+    let section2 = knowledge_decl_section(&cfg).unwrap();
+    assert!(
+        section2.contains("全文注入，full 模式"),
+        "瞬时读失败必须回落上一已知全文: {section2}"
+    );
+    assert!(section2.contains("# 地图"), "{section2}");
+    // 收尾：目录删除（NotFound）→ 降级 pointer 如实反映。
+    std::fs::remove_dir(code.join("TIANGONG.md")).unwrap();
+    // 真实移除 = 无命中 = 声明段 None（既有语义，同文件首个测试钉过）。
+    let section3 = knowledge_decl_section(&cfg);
+    assert!(
+        section3.is_none(),
+        "真实移除后声明段必须 None: {section3:?}"
+    );
+    let _ = std::fs::remove_dir_all(&code);
+}

@@ -14,7 +14,49 @@
 //! and the info event log). Restart re-injects once (in-process state).
 //! Both limitations are the documented per-goal trade-offs.
 
+use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+// BUG-20261229-005：稳定块节读盘三态 sticky——瞬时读失败（外部编辑器原子
+// 保存的 delete-pending 窗口、AV/索引器瞬时句柄）≠ 真实移除，回落上一已知
+// 好态，避免稳定块字节翻动（翻动 = 全史 prompt cache rebill ×2/次 + 模型
+// 单轮丢失工作区指令）。NotFound 才认定真实移除、如实反映。指令链与知识
+// 库 TIANGONG full 读同源复用本单一真相源。
+fn sticky_text_cache() -> &'static Mutex<HashMap<PathBuf, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// sticky 文本读（进程级缓存）。Ok → 更新缓存返回 Some；NotFound → 清缓存
+/// 返回 None；其他 Err（瞬时）→ 上一已知好态（无则 None）。IO 在锁外执行。
+pub(crate) fn sticky_text_read(path: &Path) -> Option<String> {
+    let result = std::fs::read_to_string(path);
+    let mut cache = sticky_text_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    sticky_text_read_with(path, result, &mut cache)
+}
+
+/// 三态判定纯函数（可测）。
+fn sticky_text_read_with(
+    path: &Path,
+    result: std::io::Result<String>,
+    cache: &mut HashMap<PathBuf, String>,
+) -> Option<String> {
+    match result {
+        Ok(content) => {
+            cache.insert(path.to_path_buf(), content.clone());
+            Some(content)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            cache.remove(path);
+            None
+        }
+        Err(_) => cache.get(path).cloned(),
+    }
+}
 
 /// 工作区指令信任档位——loop 对 AGENTS.md/CLAUDE.md 注入
 /// 链的处理方式。主/集群 loop 恒 [`InstructionTrust::Trusted`]（操作者自己
@@ -121,8 +163,8 @@ pub fn load_dir_instruction_files_with_redirect(
         // 无重定向能力 = 旧形态（本地直读）。
         let agents = dir.join("AGENTS.md");
         let claude = dir.join("CLAUDE.md");
-        let agents_content = std::fs::read_to_string(&agents).ok();
-        let claude_content = std::fs::read_to_string(&claude).ok();
+        let agents_content = sticky_text_read(&agents);
+        let claude_content = sticky_text_read(&claude);
         return match (agents_content, claude_content) {
             (Some(a), Some(c)) => {
                 if a.trim() == c.trim() {
@@ -144,7 +186,7 @@ pub fn load_dir_instruction_files_with_redirect(
             Some(handle),
             crate::knowledge::KnowledgeRedirectFlavor::Read,
         );
-        if let Ok(content) = std::fs::read_to_string(&effective) {
+        if let Some(content) = sticky_text_read(&effective) {
             // Per-directory duplicate collapse（保先到）。
             if out
                 .first()

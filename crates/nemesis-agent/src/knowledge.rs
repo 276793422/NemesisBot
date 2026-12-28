@@ -648,13 +648,15 @@ pub fn knowledge_decl_section(cfg: &KnowledgeConfig) -> Option<String> {
             );
             return Some(pointer_decl);
         }
-        return match std::fs::read_to_string(&path) {
-            Ok(content) => render_full_section_guarded(&path, &content, &pointer_decl),
-            Err(e) => {
+        // BUG-20261229-005：三态 sticky 读——瞬时读失败回落上一已知好态
+        // （full 段在稳定块，字节翻动 = 全史 cache rebill）；NotFound =
+        // 真实移除，降级 pointer 声明如实反映。
+        return match crate::workspace_instructions::sticky_text_read(&path) {
+            Some(content) => render_full_section_guarded(&path, &content, &pointer_decl),
+            None => {
                 tracing::warn!(
-                    "[Knowledge] TIANGONG.md full 模式读盘失败（{}），降级存在性声明: {}",
-                    path.display(),
-                    e
+                    "[Knowledge] TIANGONG.md full 模式读盘失败或文件已移除（{}），降级存在性声明",
+                    path.display()
                 );
                 Some(pointer_decl)
             }

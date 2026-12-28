@@ -264,3 +264,56 @@ fn file_lock_recovers_after_holder_panics() {
     let raw = std::fs::read_to_string(&path).expect("config written");
     assert!(raw.contains("\"version\""), "round-trip json: {raw}");
 }
+
+// BUG-20261229-005：存在性探针三态 sticky 回归锁——Ok/NotFound 落定真值，
+// 其他 Err（瞬时 IO 噪声）回落上一已知结果，`# Local Dev Environment` 稳定
+// 块字节不随瞬时失败翻动。
+
+#[test]
+fn sticky_path_exists_ok_and_notfound_lay_down_truth() {
+    let mut cache = std::collections::HashMap::new();
+    assert!(sticky_path_exists_with("P-OK", Ok(true), &mut cache));
+    assert!(cache["P-OK"]);
+    assert!(!sticky_path_exists_with(
+        "P-MISSING",
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        &mut cache
+    ));
+    assert!(!cache["P-MISSING"]);
+}
+
+#[test]
+fn sticky_path_exists_transient_falls_back_to_last_known() {
+    let mut cache = std::collections::HashMap::new();
+    cache.insert("P-WAS-TRUE".to_string(), true);
+    assert!(
+        sticky_path_exists_with(
+            "P-WAS-TRUE",
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            &mut cache
+        ),
+        "瞬时失败必须回落 true（变异红灯锚点）"
+    );
+    cache.insert("P-WAS-FALSE".to_string(), false);
+    assert!(
+        !sticky_path_exists_with(
+            "P-WAS-FALSE",
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            &mut cache
+        ),
+        "回落 false 同理：瞬时失败不得假放行"
+    );
+}
+
+#[test]
+fn sticky_path_exists_transient_without_history_is_false() {
+    let mut cache = std::collections::HashMap::new();
+    assert!(
+        !sticky_path_exists_with(
+            "P-NEW",
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            &mut cache
+        ),
+        "无历史瞬时失败 = false（保持旧行为，不假放行）"
+    );
+}

@@ -574,3 +574,80 @@ fn test_build_messages_injects_mirror_chain_without_invalidate() {
     );
     cleanup(&code);
 }
+
+// BUG-20261229-005：三态 sticky 读回归锁——瞬时读失败回落上一已知好态
+// （稳定块字节不翻动），NotFound 真实移除如实反映。纯函数直测绕全局缓存，
+// 另附真文件系统故障注入端到端（目录占位 = 非 NotFound Err）。
+
+#[test]
+fn sticky_text_ok_inserts_and_returns() {
+    let mut cache = std::collections::HashMap::new();
+    let p = Path::new("C:/sticky-probe-fake/a.md");
+    let got = sticky_text_read_with(p, Ok("content".into()), &mut cache);
+    assert_eq!(got.as_deref(), Some("content"));
+    assert_eq!(cache.get(p).map(String::as_str), Some("content"));
+}
+
+#[test]
+fn sticky_text_notfound_removes_entry() {
+    let mut cache = std::collections::HashMap::new();
+    let p = Path::new("C:/sticky-probe-fake/b.md");
+    cache.insert(p.to_path_buf(), "stale".into());
+    let got = sticky_text_read_with(
+        p,
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        &mut cache,
+    );
+    assert_eq!(got, None, "NotFound = 真实移除，必须清缓存");
+    assert!(!cache.contains_key(p));
+}
+
+#[test]
+fn sticky_text_transient_without_history_is_none() {
+    let mut cache = std::collections::HashMap::new();
+    let p = Path::new("C:/sticky-probe-fake/c.md");
+    let got = sticky_text_read_with(
+        p,
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        &mut cache,
+    );
+    assert_eq!(got, None, "无历史瞬时失败 = None（保持旧行为）");
+}
+
+#[test]
+fn sticky_text_transient_with_history_falls_back_stale() {
+    let mut cache = std::collections::HashMap::new();
+    let p = Path::new("C:/sticky-probe-fake/d.md");
+    cache.insert(p.to_path_buf(), "last-known-good".into());
+    let got = sticky_text_read_with(
+        p,
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        &mut cache,
+    );
+    assert_eq!(
+        got.as_deref(),
+        Some("last-known-good"),
+        "瞬时失败必须回落上一已知好态（变异红灯锚点）"
+    );
+}
+
+#[test]
+fn sticky_text_live_transient_read_returns_stale_content() {
+    // 真文件系统故障注入：同一路径 file → 读（缓存建立）→ 删（NotFound 清）
+    // → 目录占位（read_to_string 恒非 NotFound Err：Windows=PermissionDenied
+    // / Unix=IsADirectory）→ sticky 臂返回上一已知内容。
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("AGENTS.md");
+    std::fs::write(&p, "instructions v1").unwrap();
+    assert_eq!(sticky_text_read(&p).as_deref(), Some("instructions v1"));
+    // 换成目录占位（中途不读——NotFound 读会按设计清缓存，破坏故障场景）。
+    std::fs::remove_file(&p).unwrap();
+    std::fs::create_dir(&p).unwrap();
+    assert_eq!(
+        sticky_text_read(&p).as_deref(),
+        Some("instructions v1"),
+        "瞬时读失败（目录占位）必须回落上一已知好态"
+    );
+    std::fs::remove_dir(&p).unwrap();
+    assert_eq!(sticky_text_read(&p), None, "NotFound 收尾清缓存");
+}

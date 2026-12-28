@@ -9,7 +9,8 @@
 //! Dashboard「预览 Agent 视图」调用，保证所见即所得、确定性字节稳定（不破 prompt cache）。
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
@@ -854,10 +855,47 @@ pub fn save_dev_env_config_unlocked(path: &Path, cfg: &DevEnvConfig) -> Result<(
     Ok(())
 }
 
-/// 默认路径存在性检查函数。
+// BUG-20261229-005：存在性探针三态 sticky——metadata Ok/NotFound 落定并
+// 缓存；其他 Err（瞬时 IO 噪声：AV/索引器瞬时句柄、外部编辑器原子保存的
+// delete-pending 窗口）回落上一已知结果。稳定块 `# Local Dev Environment`
+// 段字节不随瞬时失败翻动（翻动 = 全史 prompt cache rebill ×2/次，见
+// render_dev_env_section 模块头「确定性字节稳定」承诺）。
+fn sticky_probe_cache() -> &'static Mutex<HashMap<String, bool>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 三态判定纯函数（可测）：Ok 落定 true/false；NotFound 落定 false（真实
+/// 缺失如实反映）；其他 Err 回落上一已知值（无历史则 false，保持旧行为）。
+fn sticky_path_exists_with(
+    path: &str,
+    probe: std::io::Result<bool>,
+    cache: &mut HashMap<String, bool>,
+) -> bool {
+    match probe {
+        Ok(valid) => {
+            cache.insert(path.to_string(), valid);
+            valid
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            cache.insert(path.to_string(), false);
+            false
+        }
+        Err(_) => cache.get(path).copied().unwrap_or(false),
+    }
+}
+
+/// 默认路径存在性检查函数（三态 sticky，见 [`sticky_probe_cache`] 注记）。
 pub fn default_path_exists(p: &str) -> bool {
     let trimmed = p.trim();
-    !trimmed.is_empty() && Path::new(trimmed).exists()
+    if trimmed.is_empty() {
+        return false;
+    }
+    let probe = std::fs::metadata(trimmed).map(|_| true);
+    let mut cache = sticky_probe_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    sticky_path_exists_with(trimmed, probe, &mut cache)
 }
 
 /// 合并内置清单 + 探测快照 + 用户覆盖 + 自定义条目（纯函数，支持注入路径检查回调）。
