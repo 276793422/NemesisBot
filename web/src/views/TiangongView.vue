@@ -486,12 +486,18 @@ async function loadStatus(): Promise<void> {
     taskRunning.value = false
     return
   }
+  // BUG-20261228-105：root 在 await 前捕获——WSAPI 逐请求并发派发，快速
+  // 连切任务根时旧根响应晚到不得覆写新根的任务态（meta/taskRunning 与
+  // 选择卡错位；loadKb 的 kbLoadSeq 同族 per-target 闸）。
+  const root = taskRoot.value
   try {
-    const env = await request('tiangong', 'status', { code_root: taskRoot.value })
+    const env = await request('tiangong', 'status', { code_root: root })
+    if (taskRoot.value !== root) return
     meta.value = (env?.meta ?? null) as TiangongMeta | null
     taskRunning.value = !!env?.is_running
   } catch (e: unknown) {
     // 未生成过 = 正常空态（不是错误噪音）；其余错误落 statusError 展示。
+    if (taskRoot.value !== root) return
     const msg = typeof e === 'string' ? e : (e as Error)?.message || String(e)
     meta.value = null
     taskRunning.value = false

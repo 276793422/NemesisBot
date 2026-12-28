@@ -153,3 +153,110 @@ describe('LlmRoundsPanel', () => {
     wrapper.unmount()
   })
 })
+
+// BUG-20261228-105：同会话快速连点两轮 + 切会话的乱序响应守卫。WSAPI
+// 逐请求并发派发（websocket_handler tokio::spawn），响应到达顺序不保证。
+// 回归锁：旧轮晚到响应只进缓存不覆写新轮展示；代次独占熄灯 + 缓存命中
+// 熄灯 + 切会话重置——detailLoading 不得卡死成永久「加载中」。
+describe('LlmRoundsPanel 乱序响应守卫（BUG-20261228-105）', () => {
+  /** ra/rb 两轮；各自详情响应由门闸放行（releaseRa/releaseRb），可造任意
+   *  到达顺序。清单响应立即返回。 */
+  function installGatedMock() {
+    let releaseRa: () => void = () => {}
+    let releaseRb: () => void = () => {}
+    const gateRa = new Promise<void>(r => { releaseRa = r })
+    const gateRb = new Promise<void>(r => { releaseRb = r })
+    requestMock.mockImplementation((_m: string, cmd: string, data?: any) => {
+      if (cmd === 'llm_logs' && data?.dir === 'ra') {
+        return gateRa.then(() =>
+          roundDetail({ round: 'ra', files: [{ name: '00.request.md', content: 'CONTENT-A', truncated: false }] }),
+        )
+      }
+      if (cmd === 'llm_logs' && data?.dir === 'rb') {
+        return gateRb.then(() =>
+          roundDetail({ round: 'rb', files: [{ name: '00.request.md', content: 'CONTENT-B', truncated: false }] }),
+        )
+      }
+      if (cmd === 'llm_logs')
+        return Promise.resolve(
+          roundList({
+            rounds: [
+              { name: 'ra', is_aux: false, is_subagent: false, files: ['00.request.md'] },
+              { name: 'rb', is_aux: false, is_subagent: false, files: ['00.request.md'] },
+            ],
+          }),
+        )
+      return Promise.reject(new Error('unexpected ' + cmd))
+    })
+    return { releaseRa, releaseRb }
+  }
+
+  it('同会话连点两轮：旧轮晚到响应只进缓存，不覆写新轮展示', async () => {
+    const g = installGatedMock()
+    const wrapper = await mountPanel()
+    await wrapper.find('.panel-toggle').trigger('click')
+    await flushPromises()
+    let rows = wrapper.findAll('.round-row')
+    // 点 ra（在途挂起）→ 连点 rb（也在途）。
+    await rows[0].find('.round-head').trigger('click')
+    await rows[1].find('.round-head').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.round-detail .panel-hint').text()).toContain('加载中')
+    // rb 先回 → 展示 B。
+    g.releaseRb()
+    await flushPromises()
+    expect(wrapper.find('.round-detail').text()).toContain('CONTENT-B')
+    // ra 此刻才晚到——过期代次不得覆写（缺陷形态：A 的内容挂在 rb 标题下）。
+    g.releaseRa()
+    await flushPromises()
+    expect(wrapper.find('.round-detail').text()).toContain('CONTENT-B')
+    expect(wrapper.find('.round-detail').text()).not.toContain('CONTENT-A')
+    // 回点 ra：A 的响应已入库（缓存按轮名键控），命中直出、不再发请求。
+    rows = wrapper.findAll('.round-row')
+    await rows[0].find('.round-head').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.round-detail').text()).toContain('CONTENT-A')
+    expect(wrapper.find('.round-detail').text()).not.toContain('CONTENT-B')
+    expect(wrapper.find('.round-detail .panel-hint').exists()).toBe(false)
+    const detailCalls = requestMock.mock.calls.filter((c: any[]) => c[2]?.dir)
+    expect(detailCalls.length).toBe(2)
+    wrapper.unmount()
+  })
+
+  it('在途期间连点缓存轮 + 切会话回切：loading 不卡死，缓存直出', async () => {
+    const g = installGatedMock()
+    const wrapper = await mountPanel()
+    await wrapper.find('.panel-toggle').trigger('click')
+    await flushPromises()
+    let rows = wrapper.findAll('.round-row')
+    // rb 先点先回 → 进缓存。
+    await rows[1].find('.round-head').trigger('click')
+    g.releaseRb()
+    await flushPromises()
+    expect(wrapper.find('.round-detail').text()).toContain('CONTENT-B')
+    // ra 发出后不放行（在途挂起，loading=true）→ 连点缓存轮 rb：必须立即
+    // 熄灯直出（缓存命中熄灯回归锁；缺陷形态：loading 卡死 → 永远「加载中」，
+    // 缓存内容永不渲染）。
+    rows = wrapper.findAll('.round-row')
+    await rows[0].find('.round-head').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.round-detail .panel-hint').text()).toContain('加载中')
+    rows = wrapper.findAll('.round-row')
+    await rows[1].find('.round-head').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.round-detail').text()).toContain('CONTENT-B')
+    expect(wrapper.find('.round-detail .panel-hint').exists()).toBe(false)
+    // 切会话再回切：在途 ra 仍挂着，缓存命中路径依旧直出（切会话重置加载态）。
+    await wrapper.setProps({ session: 's2' })
+    await flushPromises()
+    await wrapper.setProps({ session: 's1' })
+    await flushPromises()
+    rows = wrapper.findAll('.round-row')
+    await rows[1].find('.round-head').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.round-detail').text()).toContain('CONTENT-B')
+    expect(wrapper.find('.round-detail .panel-hint').exists()).toBe(false)
+    wrapper.unmount()
+    g.releaseRa() // 收尾放行，避免句柄悬挂
+  })
+})

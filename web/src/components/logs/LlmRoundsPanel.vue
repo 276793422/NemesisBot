@@ -36,6 +36,9 @@ const openRound = ref<string | null>(null)
 const detailLoading = ref(false)
 const detailFiles = ref<RoundFile[]>([])
 const openFiles = ref<Record<string, boolean>>({})
+// BUG-20261228-105：同会话快速连点两轮的乱序响应守卫（WSAPI 逐请求并发
+// 派发，响应到达顺序不保证；kbLoadSeq 同款代次闸）。
+let detailToken = 0
 
 async function loadList() {
   if (listCache.has(props.session)) {
@@ -63,26 +66,34 @@ async function openRoundDetail(name: string) {
     return
   }
   openRound.value = name
+  const token = ++detailToken
   if (detailCache.has(`${props.session}:${name}`)) {
-    detailFiles.value = detailCache.get(`${props.session}:${name}`)!
+    const files = detailCache.get(`${props.session}:${name}`)!
+    detailFiles.value = files
+    // 与拉取路径同构：首文件默认展开（切会话回来 openFiles 已被重置）。
+    openFiles.value = files.length ? { [files[0].name]: true } : {}
+    // 缓存命中也要熄灯：前一轮在途期间连点本轮，在途 finally 不归本代次管。
+    detailLoading.value = false
     return
   }
   const sess = props.session
   detailLoading.value = true
   try {
     const data = await request('sessions', 'llm_logs', { session_id: sess, dir: name })
-    if (sess !== props.session) return
-    detailFiles.value = (data?.files ?? []) as RoundFile[]
-    detailCache.set(`${sess}:${name}`, detailFiles.value)
+    if (sess !== props.session) return // 会话已切换：在途响应丢弃
+    const files = (data?.files ?? []) as RoundFile[]
+    detailCache.set(`${sess}:${name}`, files)
+    if (openRound.value !== name) return // 轮已切换：晚到响应只进缓存，不覆写展示
+    detailFiles.value = files
     // 默认展开第一个文件（00.request.md 通常是用户消息，最有信息量）。
-    openFiles.value = detailFiles.value.length
-      ? { [detailFiles.value[0].name]: true }
-      : {}
+    openFiles.value = files.length ? { [files[0].name]: true } : {}
   } catch {
-    if (sess !== props.session) return
+    if (sess !== props.session || openRound.value !== name) return
     detailFiles.value = []
   } finally {
-    if (sess === props.session) detailLoading.value = false
+    // 代次独占熄灯：旧代次不得熄灭新代次的 loading，会话闸在此不够用
+    // （切换会话后在途响应的 finally 仍会跑，但不得卡死新会话的加载态）。
+    if (token === detailToken) detailLoading.value = false
   }
 }
 
@@ -94,6 +105,7 @@ watch(
     openRound.value = null
     detailFiles.value = []
     openFiles.value = {}
+    detailLoading.value = false // 切会话不留跨代次加载态（BUG-20261228-105）
     if (expanded.value) void loadList()
   },
 )

@@ -968,3 +968,80 @@ describe('TiangongView · TAB3 配对（knowledge.get/set 一等编辑面）', (
     w.unmount()
   })
 })
+
+// ── TAB2 任务态乱序响应守卫（BUG-20261228-105 回归锁）─────────────────
+// loadStatus 与 loadKb 同族：root 在 await 前捕获，晚到的旧根 status 响应
+// 不得覆写新根任务态（meta/taskRunning 与选择卡错位——取消按钮冒出、
+// 缺口清单串根）。WSAPI 逐请求并发派发，响应到达顺序不保证。
+describe('TiangongView · TAB2 任务态乱序响应守卫（BUG-20261228-105）', () => {
+  it('任务根快速连切：旧根晚到 status 不得覆写新根任务态（成功臂）', async () => {
+    let releaseB: () => void = () => {}
+    const gateB = new Promise<void>(r => { releaseB = r })
+    requestMock.mockImplementation(async (_m: string, cmd: string, data?: any) => {
+      if (cmd === 'list') return { pairs: [pair(), pair({ code_root: 'C:\\proj-b', info_root: 'C:\\kb-b' })] }
+      if (cmd === 'get') return { scope: 'main', config_path: 'x', config: { enabled: false, pairs: [] } }
+      if (cmd === 'status') {
+        if (data?.code_root === 'C:\\proj-b') {
+          await gateB
+          return statusEnvelope({
+            is_running: true,
+            meta: { ...statusEnvelope().meta, status: 'running', files: { done: ['x.md'], gap: [], synth_done: [] } },
+          })
+        }
+        return statusEnvelope() // proj-a：done / 未运行 / 1 缺口
+      }
+      return {}
+    })
+    const w = await mountView()
+    // load() 自动选首个配对 a，status(a) 立即就绪。
+    await w.find('[data-testid="tiangong-tab-task"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="task-status"]').text()).toContain('已完成')
+    // 切到 b：status(b) 挂起（慢）；再切回 a：status(a) 立即回。
+    await w.find('[data-testid="task-root-select"]').setValue('C:\\proj-b')
+    await w.find('[data-testid="task-root-select"]').setValue('C:\\proj-a')
+    await flushPromises()
+    expect(w.find('[data-testid="task-status"]').text()).toContain('已完成')
+    expect(w.find('[data-testid="task-cancel"]').exists()).toBe(false)
+    // b 的响应此刻才晚到——过期 root 不得覆写（缺陷形态：a 的界面挂上 b 的
+    // running 态 → 取消按钮冒出、缺口清单串根）。
+    releaseB()
+    await flushPromises()
+    expect(w.find('[data-testid="task-cancel"]').exists()).toBe(false)
+    expect(w.find('[data-testid="task-status"]').text()).toContain('已完成')
+    expect(w.find('[data-testid="task-gap-count"]').text()).toBe('1')
+    w.unmount()
+  })
+
+  it('任务根快速连切：旧根晚到 status 错误不得覆写新根任务态（失败臂）', async () => {
+    let rejectB: (e: unknown) => void = () => {}
+    const gateB = new Promise<void>((_r, rej) => { rejectB = rej })
+    requestMock.mockImplementation(async (_m: string, cmd: string, data?: any) => {
+      if (cmd === 'list') return { pairs: [pair(), pair({ code_root: 'C:\\proj-b', info_root: 'C:\\kb-b' })] }
+      if (cmd === 'get') return { scope: 'main', config_path: 'x', config: { enabled: false, pairs: [] } }
+      if (cmd === 'status') {
+        if (data?.code_root === 'C:\\proj-b') {
+          await gateB
+          return statusEnvelope()
+        }
+        return statusEnvelope()
+      }
+      return {}
+    })
+    const w = await mountView()
+    await w.find('[data-testid="tiangong-tab-task"]').trigger('click')
+    await flushPromises()
+    // 切到 b（挂起）再切回 a（就绪）→ b 的错误此刻才到——不得把 a 的任务态
+    // 打成「未生成过」空态/错误文案。
+    await w.find('[data-testid="task-root-select"]').setValue('C:\\proj-b')
+    await w.find('[data-testid="task-root-select"]').setValue('C:\\proj-a')
+    await flushPromises()
+    expect(w.find('[data-testid="task-status"]').exists()).toBe(true)
+    rejectB(new Error('b 根爆炸'))
+    await flushPromises()
+    expect(w.find('[data-testid="task-status"]').exists()).toBe(true)
+    expect(w.find('[data-testid="task-not-generated"]').exists()).toBe(false)
+    expect(w.text()).not.toContain('b 根爆炸')
+    w.unmount()
+  })
+})
