@@ -336,8 +336,11 @@ impl MetricsCollector {
 
     /// Prune (remove) samples older than the given duration from all providers.
     pub fn prune(&self, older_than: std::time::Duration) {
+        // BUG-20261228-097：from_std 失败回落 seconds(0) 方向反转（cutoff=now
+        // = 清光全部样本）——回落改 200 年界内值（语义不变：荒谬大
+        // older_than = 不剪任何样本）。
         let cutoff = chrono::Local::now()
-            - chrono::Duration::from_std(older_than).unwrap_or(chrono::Duration::seconds(0));
+            - chrono::Duration::from_std(older_than).unwrap_or(chrono::Duration::days(365 * 200));
         let providers: Vec<String> = self.samples.iter().map(|e| e.key().clone()).collect();
         for provider in providers {
             if let Some(mut entry) = self.samples.get_mut(&provider) {

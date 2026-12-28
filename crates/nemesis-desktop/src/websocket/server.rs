@@ -194,8 +194,11 @@ impl KeyGenerator {
     /// Returns the number of keys removed. Keys are considered expired
     /// based on their `created_at` timestamp.
     pub fn cleanup(&self, max_age: Duration) -> usize {
+        // BUG-20261228-097：from_std 失败回落 chrono::Duration::MAX 会让
+        // now-MAX 越出 chrono 表示域 panic（Sub checked expect）——回落改
+        // 200 年界内值（语义不变：荒谬大 max_age = 不清任何键）。
         let cutoff = chrono::Local::now()
-            - chrono::Duration::from_std(max_age).unwrap_or(chrono::Duration::MAX);
+            - chrono::Duration::from_std(max_age).unwrap_or(chrono::Duration::days(365 * 200));
         let mut map = self.keys.lock();
         let before = map.len();
         map.retain(|_, v| v.created_at > cutoff);

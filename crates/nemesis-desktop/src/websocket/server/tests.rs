@@ -990,3 +990,18 @@ async fn test_bug036_silent_tcp_peer_upgrade_is_bounded() {
         started.elapsed()
     );
 }
+
+/// BUG-20261228-097 回归锁：cleanup 收到荒谬大 max_age（Duration::MAX，
+/// from_std 转换失败）时必须走界内回落——修复前回落 chrono::Duration::MAX
+/// 会让 now-MAX 越出 chrono 表示域 panic；修复后回落 200 年界内值，
+/// 语义 = 不清任何键，既有 key 仍有效。
+#[test]
+fn keygen_cleanup_absurd_max_age_keeps_keys_without_panic() {
+    let kg = KeyGenerator::new();
+    let key = kg.generate("child-1", 1234);
+    assert!(kg.validate(&key).is_ok());
+
+    let removed = kg.cleanup(Duration::MAX);
+    assert_eq!(removed, 0, "荒谬大 max_age 不应清掉任何键");
+    assert!(kg.validate(&key).is_ok(), "cleanup 后原 key 必须仍有效");
+}

@@ -1326,3 +1326,23 @@ fn test_metrics_hostile_tokens_sum_saturates_no_panic() {
     // 分母），经饱和折叠后钳在 i64::MAX、均值分母有限。
     assert!(m.avg_cost_per_1k.is_finite());
 }
+
+// BUG-20261228-097 回归锁：prune 收到荒谬大 older_than（Duration::MAX，
+// from_std 转换失败）必须走界内回落——修复前回落 seconds(0) 方向反转
+// （cutoff=now = 清光全部样本）；修复后回落 200 年界内值，语义 = 不剪任何样本。
+#[test]
+fn prune_absurd_older_than_keeps_all_samples() {
+    let c = MetricsCollector::new(8);
+    c.record(Metric {
+        provider: "p".to_string(),
+        latency_ms: 1,
+        success: true,
+        tokens_used: 0,
+        cost: 0.0,
+        timestamp: chrono::Local::now(),
+    });
+
+    c.prune(std::time::Duration::MAX);
+    let m = c.get_metrics("p");
+    assert_eq!(m.total_requests, 1, "荒谬大 older_than 不应剪掉任何样本");
+}
