@@ -5773,3 +5773,41 @@ async fn test_s11b_run_add_vendor_flags_persist() {
     );
     assert_eq!(e["model_tier"], "auto", "兄弟 extra 不受 vendor 键影响");
 }
+
+#[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+#[tokio::test]
+async fn test_s11b_run_add_scalar_top_config_bails() {
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let th = s11b_temp_home_env();
+    // BUG-20261228-091：标量顶层此前静默跳过整个 mutate 块并照常打印
+    // Model added（假成功，config 未写）。
+    fs::write(th.home.join("config.json"), "\"scalar\"").unwrap();
+    let result = super::run(
+        super::ModelAction::Add {
+            model: Some("zhipu/glm-4.7".into()),
+            provider: None,
+            key: None,
+            base: None,
+            proxy: None,
+            auth: None,
+            protocol: None,
+            role: None,
+            stream: None,
+            vision: None,
+            data_class: None,
+            region: None,
+            vendor_filing: None,
+            vendor_agreement: None,
+            vendor_data_source: None,
+            default: false,
+        },
+        false,
+    )
+    .await;
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("顶层不是 JSON 对象"), "got: {err}");
+    let raw = fs::read_to_string(th.home.join("config.json")).unwrap();
+    assert_eq!(raw, "\"scalar\"", "拒绝后文件必须原样");
+}

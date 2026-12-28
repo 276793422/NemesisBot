@@ -607,6 +607,11 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
             }
 
             // Add to model list
+            // BUG-20261228-091：顶层 null 升格（044 口径）；标量 loud 拒
+            // （此前静默跳过整个 mutate 块并照常打印 Model added=假成功）。
+            if cfg.is_null() {
+                cfg = serde_json::json!({});
+            }
             if let Some(obj) = cfg.as_object_mut() {
                 if let Some(models) = obj.get_mut("model_list") {
                     if let Some(arr) = models.as_array_mut() {
@@ -673,6 +678,8 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
 
                 // 统一原子写入。
                 write_config_atomic(&cfg_path, &cfg)?;
+            } else {
+                anyhow::bail!("config.json 顶层不是 JSON 对象（写拒绝，文件未动）");
             }
 
             println!("Model added: {}", model);

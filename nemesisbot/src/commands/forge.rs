@@ -385,9 +385,15 @@ fn sync_forge_side_file_enabled(forge_dir: &std::path::Path, enabled: bool) -> R
         if cfg.get("enabled").and_then(|v| v.as_bool()) == Some(enabled) {
             return Ok(());
         }
-        if let Some(obj) = cfg.as_object_mut() {
-            obj.insert("enabled".to_string(), serde_json::Value::Bool(enabled));
+        // BUG-20261228-091：null 升格（044 口径），标量 loud 拒且不落盘
+        // （此前静默跳过 mutate 原样写回返回 Ok=假成功）。
+        if cfg.is_null() {
+            cfg = serde_json::json!({});
         }
+        let obj = cfg.as_object_mut().ok_or_else(|| {
+            anyhow::anyhow!("config.forge.json 顶层不是 JSON 对象（写拒绝，文件未动）")
+        })?;
+        obj.insert("enabled".to_string(), serde_json::Value::Bool(enabled));
         let s = serde_json::to_string_pretty(&cfg)?;
         nemesis_utils::write_file_atomic(&forge_config_path.to_string_lossy(), s.as_bytes(), 0o600)
             .map_err(anyhow::Error::msg)?;

@@ -2536,3 +2536,62 @@ fn master_switch_allows_env_pin_matrix() {
     }
     assert!(!master_switch_allows(&cfg), "文件不可读时 env 钉关仍须拦");
 }
+
+// ── BUG-20261228-091: sync_forge_side_file_enabled 形状闸 ───────────────
+// side file = <forge_dir>/../config/config.forge.json。
+
+fn side_file_091_setup() -> (tempfile::TempDir, std::path::PathBuf) {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let forge_dir = tmp.path().join("forge");
+    std::fs::create_dir_all(forge_dir.parent().unwrap().join("config")).unwrap();
+    (tmp, forge_dir)
+}
+
+fn side_file_091_path(tmp: &std::path::Path) -> std::path::PathBuf {
+    tmp.join("config").join("config.forge.json")
+}
+
+#[test]
+fn test_side_file_scalar_root_rejected_and_untouched() {
+    let (tmp, forge_dir) = side_file_091_setup();
+    let path = side_file_091_path(tmp.path());
+    std::fs::write(&path, "\"scalar\"").unwrap();
+    let err = super::sync_forge_side_file_enabled(&forge_dir, true).unwrap_err();
+    assert!(err.to_string().contains("顶层不是 JSON 对象"), "got: {err}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "\"scalar\"",
+        "标量顶层拒绝后文件必须原样（此前原样写回返回 Ok=假成功）"
+    );
+}
+
+#[test]
+fn test_side_file_null_root_upgraded_and_enabled_written() {
+    let (tmp, forge_dir) = side_file_091_setup();
+    let path = side_file_091_path(tmp.path());
+    std::fs::write(&path, "null").unwrap();
+    super::sync_forge_side_file_enabled(&forge_dir, true).unwrap();
+    let cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        cfg["enabled"],
+        serde_json::json!(true),
+        "null 顶层升格后 enabled 必须真写（044 口径）"
+    );
+}
+
+#[test]
+fn test_side_file_flip_preserves_sibling_fields() {
+    let (tmp, forge_dir) = side_file_091_setup();
+    let path = side_file_091_path(tmp.path());
+    std::fs::write(&path, r#"{"enabled": false, "collect_interval_sec": 300}"#).unwrap();
+    super::sync_forge_side_file_enabled(&forge_dir, true).unwrap();
+    let cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(cfg["enabled"], serde_json::json!(true));
+    assert_eq!(
+        cfg["collect_interval_sec"],
+        serde_json::json!(300),
+        "翻转只动 enabled，兄弟字段必须保留"
+    );
+}

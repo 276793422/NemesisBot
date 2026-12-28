@@ -1017,39 +1017,38 @@ fn set_channel_config_value(
     let data = nemesis_utils::fsutil::read_config_string(cfg_path)?;
     let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
 
-    // Ensure the path channels.<channel> exists as an object
-    if let Some(channels) = cfg
-        .as_object_mut()
-        .and_then(|o| o.get_mut("channels"))
-        .and_then(|v| v.as_object_mut())
-    {
-        match channels.entry(channel.to_string()) {
-            serde_json::map::Entry::Vacant(vac) => {
-                vac.insert(serde_json::json!({ key: value }));
-            }
-            serde_json::map::Entry::Occupied(mut occ) => {
-                let entry = occ.get_mut();
-                let obj = entry.as_object_mut().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "config.json 中 channels.{} 不是 JSON 对象（配置已损坏），\
-                         拒绝覆盖以免丢失数据；请手工修正该条目后重试",
-                        channel
-                    )
-                })?;
-                obj.insert(key.to_string(), value);
-            }
+    // Ensure the path channels.<channel> exists as an object.
+    // BUG-20261228-091：顶层/channels 段 null 升格（044 口径），标量 loud 拒
+    // （此前静默跳过 mutate 原样写回返回 Ok，或损坏段被静默整段替换）。
+    if cfg.is_null() {
+        cfg = serde_json::json!({});
+    }
+    let Some(top) = cfg.as_object_mut() else {
+        anyhow::bail!("config.json 顶层不是 JSON 对象（写拒绝，文件未动）");
+    };
+    let channels_slot = top
+        .entry("channels".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if channels_slot.is_null() {
+        *channels_slot = serde_json::json!({});
+    }
+    let channels = channels_slot.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!("config.json 的 channels 段不是 JSON 对象（写拒绝，文件未动）")
+    })?;
+    match channels.entry(channel.to_string()) {
+        serde_json::map::Entry::Vacant(vac) => {
+            vac.insert(serde_json::json!({ key: value }));
         }
-    } else {
-        // No "channels" key at all; create the full path
-        let mut ch_map = serde_json::Map::new();
-        ch_map.insert(key.to_string(), value);
-        let mut channels_map = serde_json::Map::new();
-        channels_map.insert(channel.to_string(), serde_json::Value::Object(ch_map));
-        if let Some(obj) = cfg.as_object_mut() {
-            obj.insert(
-                "channels".to_string(),
-                serde_json::Value::Object(channels_map),
-            );
+        serde_json::map::Entry::Occupied(mut occ) => {
+            let entry = occ.get_mut();
+            let entry_obj = entry.as_object_mut().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "config.json 中 channels.{} 不是 JSON 对象（配置已损坏），\
+                     拒绝覆盖以免丢失数据；请手工修正该条目后重试",
+                    channel
+                )
+            })?;
+            entry_obj.insert(key.to_string(), value);
         }
     }
 

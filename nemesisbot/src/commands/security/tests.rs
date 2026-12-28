@@ -3263,3 +3263,125 @@ fn status_scanner_section_never_reads_dead_restrict_key() {
          （BUG-20261226-022：死键显示=误导；围栏真相键走 resolve_restrict_to_workspace_raw）"
     );
 }
+
+// ── BUG-20261228-091: set_security_switch_flags 形状闸 ──────────────────
+// enable=(true,false) / disable=(false,true)；断言顶/段形状 + 同伴键真写。
+
+fn switch_kernel_write(path: &std::path::Path, v: &serde_json::Value) {
+    std::fs::write(path, serde_json::to_string_pretty(v).unwrap()).unwrap();
+}
+
+fn switch_kernel_read(path: &std::path::Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn switch_kernel_rejects_scalar_top_and_leaves_file_untouched() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    std::fs::write(&cfg, "\"just a string\"").unwrap();
+    let err = super::set_security_switch_flags(&cfg, true, false).unwrap_err();
+    assert!(err.to_string().contains("顶层不是 JSON 对象"), "got: {err}");
+    assert_eq!(
+        std::fs::read_to_string(&cfg).unwrap(),
+        "\"just a string\"",
+        "标量顶层拒绝后文件必须原样"
+    );
+}
+
+#[test]
+fn switch_kernel_upgrades_null_agents_section_and_writes_companion() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    switch_kernel_write(
+        &cfg,
+        &serde_json::json!({"security": {"enabled": true}, "agents": null}),
+    );
+    super::set_security_switch_flags(&cfg, true, false).unwrap();
+    let v = switch_kernel_read(&cfg);
+    assert_eq!(v["security"]["enabled"], serde_json::json!(true));
+    assert_eq!(
+        v["agents"]["defaults"]["restrict_to_workspace"],
+        serde_json::json!(false),
+        "null agents 段升格后同伴键必须真写（typed-save 可达形状）"
+    );
+}
+
+#[test]
+fn switch_kernel_creates_missing_agents_defaults_companion() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    switch_kernel_write(&cfg, &serde_json::json!({"security": {"enabled": false}}));
+    super::set_security_switch_flags(&cfg, true, false).unwrap();
+    let v = switch_kernel_read(&cfg);
+    assert_eq!(
+        v["agents"]["defaults"]["restrict_to_workspace"],
+        serde_json::json!(false),
+        "agents 缺席时同伴键必须补建（此前静默跳过=谎报 disabled）"
+    );
+}
+
+#[test]
+fn switch_kernel_disable_writes_both_flags() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    switch_kernel_write(
+        &cfg,
+        &serde_json::json!({"security": {"enabled": true},
+                            "agents": {"defaults": {"restrict_to_workspace": false}}}),
+    );
+    super::set_security_switch_flags(&cfg, false, true).unwrap();
+    let v = switch_kernel_read(&cfg);
+    assert_eq!(v["security"]["enabled"], serde_json::json!(false));
+    assert_eq!(
+        v["agents"]["defaults"]["restrict_to_workspace"],
+        serde_json::json!(true)
+    );
+}
+
+#[test]
+fn switch_kernel_replaces_null_security_section() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    switch_kernel_write(&cfg, &serde_json::json!({"security": null}));
+    super::set_security_switch_flags(&cfg, true, false).unwrap();
+    let v = switch_kernel_read(&cfg);
+    assert_eq!(
+        v["security"]["enabled"],
+        serde_json::json!(true),
+        "null security 段升格写入（044 口径）"
+    );
+}
+
+#[test]
+fn switch_kernel_rejects_scalar_security_section() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    switch_kernel_write(&cfg, &serde_json::json!({"security": false}));
+    let err = super::set_security_switch_flags(&cfg, true, false).unwrap_err();
+    assert!(
+        err.to_string().contains("security 段不是 JSON 对象"),
+        "got: {err}"
+    );
+    let v = switch_kernel_read(&cfg);
+    assert_eq!(
+        v["security"],
+        serde_json::json!(false),
+        "标量段拒绝后不得被静默替换"
+    );
+}
+
+#[test]
+fn switch_kernel_rejects_scalar_defaults_section() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    switch_kernel_write(
+        &cfg,
+        &serde_json::json!({"security": {"enabled": true}, "agents": {"defaults": 5}}),
+    );
+    let err = super::set_security_switch_flags(&cfg, true, false).unwrap_err();
+    assert!(
+        err.to_string().contains("agents.defaults 段不是 JSON 对象"),
+        "got: {err}"
+    );
+}

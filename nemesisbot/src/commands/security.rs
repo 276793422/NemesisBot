@@ -1256,6 +1256,67 @@ fn cmd_config_reset(security_cfg: &std::path::Path) -> Result<()> {
 // Main dispatch
 // ---------------------------------------------------------------------------
 
+/// security 总开关 CLI 写点内核（Enable/Disable 两向共用）：config.json
+/// `security.enabled` 与 `agents.defaults.restrict_to_workspace` 同事务落盘。
+/// 调用方须先验 cfg_path.exists()（缺席不代建，保持旧行为）。
+/// BUG-20261228-091：顶层/段 null 升格（044 口径），标量 loud 拒且不落盘
+/// （此前 if-let 静默跳过 mutate 照常打印成功；agents 同伴键缺席/null 静默
+/// 跳过=谎报 restrict 状态）。
+fn set_security_switch_flags(
+    cfg_path: &std::path::Path,
+    security_enabled: bool,
+    restrict_value: bool,
+) -> Result<()> {
+    let data = nemesis_utils::fsutil::read_config_string(cfg_path)?;
+    let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
+    if cfg.is_null() {
+        cfg = serde_json::json!({});
+    }
+    let obj = cfg
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("config.json 顶层不是 JSON 对象（写拒绝，文件未动）"))?;
+    let sec_slot = obj
+        .entry("security".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if sec_slot.is_null() {
+        *sec_slot = serde_json::json!({});
+    }
+    let sec = sec_slot.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!("config.json 的 security 段不是 JSON 对象（写拒绝，文件未动）")
+    })?;
+    sec.insert(
+        "enabled".to_string(),
+        serde_json::Value::Bool(security_enabled),
+    );
+    let agents_slot = obj
+        .entry("agents".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if agents_slot.is_null() {
+        *agents_slot = serde_json::json!({});
+    }
+    let agents = agents_slot.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!("config.json 的 agents 段不是 JSON 对象（写拒绝，文件未动）")
+    })?;
+    let defaults_slot = agents
+        .entry("defaults".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if defaults_slot.is_null() {
+        *defaults_slot = serde_json::json!({});
+    }
+    let defaults = defaults_slot.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!("config.json 的 agents.defaults 段不是 JSON 对象（写拒绝，文件未动）")
+    })?;
+    defaults.insert(
+        "restrict_to_workspace".to_string(),
+        serde_json::Value::Bool(restrict_value),
+    );
+    // 统一原子写入（security enable/disable 改主配置）。
+    let body = serde_json::to_string_pretty(&cfg)?;
+    nemesis_utils::write_file_atomic(&cfg_path.to_string_lossy(), body.as_bytes(), 0o600)
+        .map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
 pub async fn run(action: SecurityAction, local: bool) -> Result<()> {
     let home = common::resolve_home(local);
     let cfg_path = common::config_path(&home);
@@ -1594,40 +1655,7 @@ pub async fn run(action: SecurityAction, local: bool) -> Result<()> {
         }
         SecurityAction::Enable => {
             if cfg_path.exists() {
-                let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
-                let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
-                if let Some(obj) = cfg.as_object_mut() {
-                    if let Some(sec) = obj.get_mut("security").and_then(|v| v.as_object_mut()) {
-                        sec.insert("enabled".to_string(), serde_json::Value::Bool(true));
-                    } else {
-                        obj.insert("security".to_string(), serde_json::json!({"enabled": true}));
-                    }
-                    // Set RestrictToWorkspace = false when security is enabled
-                    if let Some(agents) = obj.get_mut("agents").and_then(|v| v.as_object_mut()) {
-                        if let Some(defaults) =
-                            agents.get_mut("defaults").and_then(|v| v.as_object_mut())
-                        {
-                            defaults.insert(
-                                "restrict_to_workspace".to_string(),
-                                serde_json::Value::Bool(false),
-                            );
-                        } else {
-                            agents.insert(
-                                "defaults".to_string(),
-                                serde_json::json!({"restrict_to_workspace": false}),
-                            );
-                        }
-                    }
-                    // 统一原子写入（security enable/disable 改主配置）。
-                    nemesis_utils::write_file_atomic(
-                        &cfg_path.to_string_lossy(),
-                        serde_json::to_string_pretty(&cfg)
-                            .unwrap_or_default()
-                            .as_bytes(),
-                        0o600,
-                    )
-                    .map_err(anyhow::Error::msg)?;
-                }
+                set_security_switch_flags(&cfg_path, true, false)?;
             }
 
             // Ensure security config file exists with proper defaults (do not overwrite if it exists)
@@ -1646,43 +1674,7 @@ pub async fn run(action: SecurityAction, local: bool) -> Result<()> {
             println!("WARNING: Disabling security removes all safety checks.");
             println!("This allows the bot to access the entire system.");
             if cfg_path.exists() {
-                let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
-                let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
-                if let Some(obj) = cfg.as_object_mut() {
-                    if let Some(sec) = obj.get_mut("security").and_then(|v| v.as_object_mut()) {
-                        sec.insert("enabled".to_string(), serde_json::Value::Bool(false));
-                    } else {
-                        obj.insert(
-                            "security".to_string(),
-                            serde_json::json!({"enabled": false}),
-                        );
-                    }
-                    // Set RestrictToWorkspace = true when security is disabled
-                    if let Some(agents) = obj.get_mut("agents").and_then(|v| v.as_object_mut()) {
-                        if let Some(defaults) =
-                            agents.get_mut("defaults").and_then(|v| v.as_object_mut())
-                        {
-                            defaults.insert(
-                                "restrict_to_workspace".to_string(),
-                                serde_json::Value::Bool(true),
-                            );
-                        } else {
-                            agents.insert(
-                                "defaults".to_string(),
-                                serde_json::json!({"restrict_to_workspace": true}),
-                            );
-                        }
-                    }
-                    // 统一原子写入（security enable/disable 改主配置）。
-                    nemesis_utils::write_file_atomic(
-                        &cfg_path.to_string_lossy(),
-                        serde_json::to_string_pretty(&cfg)
-                            .unwrap_or_default()
-                            .as_bytes(),
-                        0o600,
-                    )
-                    .map_err(anyhow::Error::msg)?;
-                }
+                set_security_switch_flags(&cfg_path, false, true)?;
             }
             println!("🔓 Security module disabled");
             println!("  Workspace restriction: enabled (all operations restricted to workspace)");

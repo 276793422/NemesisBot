@@ -389,6 +389,24 @@ impl ModuleHandler for ForgeHandler {
     }
 }
 
+/// config.forge.json `enabled` 键同步内核（纯函数；set_enabled side-file
+/// best-effort 臂共用）。BUG-20261228-091：null 升格（044 口径），标量
+/// loud 拒——此前静默跳过返回 Ok（形状怪异不在「读/解析失败跳过」豁免
+/// 语义内，同步假成功）。
+pub(super) fn sync_enabled_into_json_value(
+    fc: &mut serde_json::Value,
+    enabled: bool,
+) -> Result<(), String> {
+    if fc.is_null() {
+        *fc = serde_json::json!({});
+    }
+    let obj = fc
+        .as_object_mut()
+        .ok_or("config.forge.json 顶层不是 JSON 对象（写拒绝，文件未动）")?;
+    obj.insert("enabled".to_string(), serde_json::Value::Bool(enabled));
+    Ok(())
+}
+
 fn forge_dir(workspace: &str) -> PathBuf {
     PathBuf::from(workspace).join("forge")
 }
@@ -1050,13 +1068,13 @@ impl ForgeHandler {
         let forge_config_path =
             nemesis_path::resolve_forge_config_path_in_workspace(Path::new(workspace));
         if forge_config_path.exists() {
-            // Best-effort 同步（存量语义：读/解析失败跳过，不阻断主流程）。
-            let _ = super::config::update_json_file(&forge_config_path, |fc| {
-                if let Some(obj) = fc.as_object_mut() {
-                    obj.insert("enabled".to_string(), serde_json::Value::Bool(enabled));
-                }
-                Ok(())
-            });
+            // Best-effort 同步（存量语义：读/解析失败跳过，不阻断主流程）；
+            // 形状不合法 = WARN 留痕不静默（BUG-20261228-091）。
+            if let Err(e) = super::config::update_json_file(&forge_config_path, |fc| {
+                sync_enabled_into_json_value(fc, enabled)
+            }) {
+                tracing::warn!("[Forge] config.forge.json enabled 同步跳过（best-effort）: {e}");
+            }
         } else {
             // Auto-create from defaults with the current enabled value.
             if let Some(parent) = forge_config_path.parent() {

@@ -1843,3 +1843,22 @@ async fn test_learn_run_no_models_reports_honest_error() {
     // 失败路径零留痕（trace 目录都不该出现）。
     assert!(!forge_dir(dir.path()).join("learn").exists());
 }
+
+// BUG-20261228-091: sync_enabled_into_json_value 形状闸（set_enabled
+// side-file best-effort 臂共用内核）。
+#[test]
+fn sync_enabled_into_json_value_shape_gate() {
+    // 标量顶层 → loud Err，值原样（此前静默跳过返回 Ok）。
+    let mut v = serde_json::json!("scalar");
+    assert!(super::forge::sync_enabled_into_json_value(&mut v, true).is_err());
+    assert_eq!(v, serde_json::json!("scalar"), "拒绝后值必须原样");
+    // null 顶层 → 升格后真写（044 口径）。
+    let mut v = serde_json::Value::Null;
+    super::forge::sync_enabled_into_json_value(&mut v, true).unwrap();
+    assert_eq!(v["enabled"], serde_json::json!(true));
+    // 对象顶层 → 翻转保兄弟。
+    let mut v = serde_json::json!({"enabled": false, "auto_ingest": true});
+    super::forge::sync_enabled_into_json_value(&mut v, true).unwrap();
+    assert_eq!(v["enabled"], serde_json::json!(true));
+    assert_eq!(v["auto_ingest"], serde_json::json!(true), "兄弟字段保留");
+}

@@ -3519,3 +3519,55 @@ fn web_port_valid_still_written_as_number() {
     let body = std::fs::read_to_string(&cfg_dir).unwrap();
     assert!(body.contains("\"port\": 44610"), "数字形态落盘: {body}");
 }
+
+// ── BUG-20261228-091: set_channel_config_value 形状闸 ───────────────────
+
+#[test]
+fn test_set_value_rejects_scalar_top_config() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    std::fs::write(&cfg_path, "\"scalar\"").unwrap();
+    let err =
+        set_channel_config_value(&cfg_path, "web", "port", serde_json::json!(9000)).unwrap_err();
+    assert!(err.to_string().contains("顶层不是 JSON 对象"), "got: {err}");
+    assert_eq!(
+        std::fs::read_to_string(&cfg_path).unwrap(),
+        "\"scalar\"",
+        "拒绝后文件必须原样（此前静默跳过原样写回返回 Ok=假成功）"
+    );
+}
+
+#[test]
+fn test_set_value_upgrades_null_top_and_creates_entry() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    std::fs::write(&cfg_path, "null").unwrap();
+    set_channel_config_value(&cfg_path, "web", "port", serde_json::json!(9000)).unwrap();
+    let cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        cfg["channels"]["web"]["port"],
+        serde_json::json!(9000),
+        "null 顶层升格后完整路径必须建出（044 口径）"
+    );
+}
+
+#[test]
+fn test_set_value_rejects_scalar_channels_section() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    std::fs::write(&cfg_path, r#"{"channels": "corrupt"}"#).unwrap();
+    let err =
+        set_channel_config_value(&cfg_path, "web", "port", serde_json::json!(9000)).unwrap_err();
+    assert!(
+        err.to_string().contains("channels 段不是 JSON 对象"),
+        "got: {err}"
+    );
+    let cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        cfg["channels"],
+        serde_json::json!("corrupt"),
+        "损坏段拒绝后不得被静默整段替换（channels.<channel> 损坏臂同款纪律）"
+    );
+}
