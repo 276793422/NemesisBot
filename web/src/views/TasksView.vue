@@ -113,22 +113,26 @@ function buildCronExpr(f: CronForm): string {
 }
 
 // Reverse: detect a preset from a stored cron expression (best-effort; falls
-// back to 'custom' showing the raw expr).
+// back to 'custom' showing the raw expr). BUG-20261228-103: 可变字段必须是纯
+// 整数才认领 preset——区间（1-5）/步进（*/2）/列表（1,3）/名称（MON）表单
+// 表示不了，逆解析强认领会在保存时静默改写调度（如 `0 * * * *` 被改写成
+// 每日 0 点、`30 8 * * 1-5` 被改写成每周一）；不满足 → 诚实落 custom 展示原文。
 function detectPreset(expr: string): Partial<CronForm> {
   const parts = (expr || '').trim().split(/\s+/)
+  const plain = (s: string) => /^\d+$/.test(s)
   if (parts.length === 5) {
     const [min, hour, day, month, dow] = parts
     if (min.startsWith('*/') && hour === '*' && day === '*' && month === '*' && dow === '*') {
       return { preset: 'minutes', everyMinutes: parseInt(min.slice(2)) || 1 }
     }
-    if (day === '*' && month === '*' && dow === '*') {
+    if (plain(hour) && plain(min) && day === '*' && month === '*' && dow === '*') {
       return { preset: 'daily', time: `${pad(hour)}:${pad(min)}` }
     }
-    if (day === '*' && month === '*' && dow !== '*') {
+    if (plain(hour) && plain(min) && plain(dow) && day === '*' && month === '*') {
       const wd = parseInt(dow)
       return { preset: 'weekly', time: `${pad(hour)}:${pad(min)}`, weekday: isNaN(wd) ? 1 : wd }
     }
-    if (day !== '*' && month === '*' && dow === '*') {
+    if (plain(hour) && plain(min) && plain(day) && month === '*' && dow === '*') {
       const md = parseInt(day)
       return { preset: 'monthly', time: `${pad(hour)}:${pad(min)}`, monthDay: isNaN(md) ? 1 : md }
     }

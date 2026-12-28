@@ -253,7 +253,9 @@ function saveNum(path: string, e: any, fallback: number, min = -Infinity, max = 
 /** 通用整数保存（整数语义 + 同款回退；BUG-20261127-015：与 saveNum 同族
  * 补齐——温度/最大 Tokens 两输入此前裸 parseFloat/parseInt 直传 set_field，
  * 清空/非法输入 NaN 序列化成 null，后端 typed f64/i64 诚实拒绝成一条
- * serde 原始错误 toast；saveTtlFamily 的整数校验形态同源）。 */
+ * serde 原始错误 toast；saveTtlFamily 的整数校验形态同源。
+ * BUG-20261228-104：gc/disk_watermark 五输入 `parseInt||0` 只合并 NaN/空，
+ * 负数穿透后端 usize/u64 serde 硬拒——全部改走本助手 min=0）。 */
 function saveInt(path: string, e: any, fallback: number, min = -Infinity, max = Infinity) {
   const n = parseInt(e.target.value, 10)
   if (Number.isNaN(n) || n < min || n > max) {
@@ -1080,14 +1082,14 @@ onMounted(async () => {
                   <label class="form-label">按轮数保留</label>
                   <input class="form-input" type="number" min="0" style="max-width: 140px;" :value="gcField('keep_turns')" data-test="gc-keep-turns"
                     :disabled="!gcField('enabled')"
-                    @change="(e: any) => saveField('checkpoint.gc.keep_turns', parseInt(e.target.value) || 0)">
+                    @change="(e: any) => saveInt('checkpoint.gc.keep_turns', e, gcField('keep_turns') ?? 0, 0)">
                   <span class="form-hint">最近 N 个 turn（0=关闭该维）</span>
                 </div>
                 <div class="form-group" :style="!gcField('enabled') ? 'opacity: 0.5;' : ''">
                   <label class="form-label">按天数保留</label>
                   <input class="form-input" type="number" min="0" style="max-width: 140px;" :value="gcField('keep_days')"
                     :disabled="!gcField('enabled')"
-                    @change="(e: any) => saveField('checkpoint.gc.keep_days', parseInt(e.target.value) || 0)">
+                    @change="(e: any) => saveInt('checkpoint.gc.keep_days', e, gcField('keep_days') ?? 0, 0)">
                   <span class="form-hint">最近 N 天（0=关闭该维）</span>
                 </div>
               </div>
@@ -1108,18 +1110,18 @@ onMounted(async () => {
                 <div class="form-group">
                   <label class="form-label">警告阈值（GB）</label>
                   <input class="form-input" type="number" min="0" style="max-width: 140px;" :value="wmField('warn_gb')" data-test="wm-warn-gb"
-                    @change="(e: any) => saveField('health.disk_watermark.warn_gb', parseInt(e.target.value) || 0)">
+                    @change="(e: any) => saveInt('health.disk_watermark.warn_gb', e, wmField('warn_gb') ?? 0, 0)">
                 </div>
                 <div class="form-group">
                   <label class="form-label">严重阈值（GB）</label>
                   <input class="form-input" type="number" min="0" style="max-width: 140px;" :value="wmField('critical_gb')"
-                    @change="(e: any) => saveField('health.disk_watermark.critical_gb', parseInt(e.target.value) || 0)">
+                    @change="(e: any) => saveInt('health.disk_watermark.critical_gb', e, wmField('critical_gb') ?? 0, 0)">
                   <span class="form-hint">低于此值 = 回退网/历史落盘即将失效</span>
                 </div>
                 <div class="form-group">
                   <label class="form-label">监测周期（秒）</label>
                   <input class="form-input" type="number" min="1" style="max-width: 140px;" :value="wmField('interval_secs')"
-                    @change="(e: any) => saveField('health.disk_watermark.interval_secs', parseInt(e.target.value) || 0)">
+                    @change="(e: any) => saveInt('health.disk_watermark.interval_secs', e, wmField('interval_secs') ?? 0, 0)">
                   <span class="form-hint">默认 60；0 视作缺省</span>
                 </div>
               </div>

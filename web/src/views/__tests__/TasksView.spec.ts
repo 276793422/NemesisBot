@@ -130,3 +130,77 @@ describe('TasksView 轮次预算（P1-2）', () => {
     expect(call[2].max_rounds).toBe(null)
   })
 })
+
+// BUG-20261228-103：detectPreset 逆解析过度认领——可变字段含区间/步进/列表
+// 时仍认领 preset，编辑→保存链路（openEditCron→buildCronExpr→cron.update）
+// 静默改写调度（`0 * * * *`→每日 0 点、`0 */2 * * *`→hour NaN 回落 9 点、
+// `30 8 * * 1-5`→dow 截断成周一）。修复：可变字段必须纯整数才认领，
+// 不满足落 custom 展示原文。
+describe('TasksView cron 逆解析认领（BUG-20261228-103）', () => {
+  async function editCron(cronExpr: string) {
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'cron.list') return Promise.resolve({ jobs: [job({ cron: cronExpr })] })
+      if (cmd === 'cron.preview') return Promise.resolve({ valid: true, description: 'x' })
+      return Promise.resolve({})
+    })
+    const w = await mountView()
+    await w.findAll('button').find(b => b.attributes('title') === '编辑')!.trigger('click')
+    await flushPromises()
+    return w
+  }
+
+  function activeChip(w: any, label: string): boolean {
+    const chip = w.findAll('button.preset-chip').find((b: any) => b.text() === label)!
+    return chip.classes().includes('btn-primary')
+  }
+
+  async function saveFrom(w: any) {
+    const nameInput = w.findAll('input.form-input').find((i: any) => i.attributes('placeholder')?.includes('每天9点'))!
+    await nameInput.setValue('x')
+    await w.findAll('button').find((b: any) => b.text() === '保存')!.trigger('click')
+    await flushPromises()
+    return requestMock.mock.calls.find(c => c[1] === 'cron.update')!
+  }
+
+  it('每小时 `0 * * * *`：不认领 daily（此前被改写成每日 0 点）', async () => {
+    const w = await editCron('0 * * * *')
+    expect(activeChip(w, '自定义')).toBe(true)
+    const call = await saveFrom(w)
+    expect(call![2].cron).toBe('0 * * * *')
+  })
+
+  it('步进小时 `0 */2 * * *`：不认领 daily（此前 hour NaN 回落 9 点）', async () => {
+    const w = await editCron('0 */2 * * *')
+    expect(activeChip(w, '自定义')).toBe(true)
+    const call = await saveFrom(w)
+    expect(call![2].cron).toBe('0 */2 * * *')
+  })
+
+  it('工作日 `30 8 * * 1-5`：不认领 weekly（此前 dow 区间截断成周一）', async () => {
+    const w = await editCron('30 8 * * 1-5')
+    expect(activeChip(w, '自定义')).toBe(true)
+    const call = await saveFrom(w)
+    expect(call![2].cron).toBe('30 8 * * 1-5')
+  })
+
+  it('每月步进 `0 9 */2 * *`：不认领 monthly（此前 day NaN 回落 1 号）', async () => {
+    const w = await editCron('0 9 */2 * *')
+    expect(activeChip(w, '自定义')).toBe(true)
+    const call = await saveFrom(w)
+    expect(call![2].cron).toBe('0 9 */2 * *')
+  })
+
+  it('合法每日 `0 9 * * *`：仍正常认领 daily，保存不改写', async () => {
+    const w = await editCron('0 9 * * *')
+    expect(activeChip(w, '每天')).toBe(true)
+    const call = await saveFrom(w)
+    expect(call![2].cron).toBe('0 9 * * *')
+  })
+
+  it('合法每月 `30 8 15 * *`：仍正常认领 monthly，保存不改写', async () => {
+    const w = await editCron('30 8 15 * *')
+    expect(activeChip(w, '每月')).toBe(true)
+    const call = await saveFrom(w)
+    expect(call![2].cron).toBe('30 8 15 * *')
+  })
+})

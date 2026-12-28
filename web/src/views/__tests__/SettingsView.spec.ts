@@ -1083,3 +1083,66 @@ describe('SettingsView Agent TAB 数字输入校验（BUG-20261127-015）', () =
     w.unmount()
   })
 })
+
+// BUG-20261228-104：gc/disk_watermark 五输入 `parseInt||0` 只合并 NaN/空串，
+// 负数 truthy 穿透 set_field → 后端 usize/u64 serde 硬拒成一条原始错误
+// toast（015 同族 UX 缺陷）。修复：全部改走 saveInt min=0。
+describe('SettingsView gc/水位数字输入负数穿透（BUG-20261228-104）', () => {
+  const setFieldCalls = (path: string) =>
+    requestMock.mock.calls.filter((c: any[]) => c[1] === 'set_field' && c[2].path === path)
+
+  function cardInput(w: ReturnType<typeof mount>, cardText: string, label: string) {
+    const card = w.findAll('.card').find(c => c.text().includes(cardText))!
+    const group = card.findAll('.form-group').find(g => g.find('label.form-label').text() === label)!
+    return group.find('input.form-input')
+  }
+
+  it('checkpoint.gc 两键：负数不落盘、回退展示缺省 + error toast；合法值照常落盘', async () => {
+    const w = await mountView()
+    await toTab(w, '数据治理')
+    await w.find('[data-test="gc-enable-toggle"]').trigger('click')
+    await flushPromises()
+    // keep_turns：-3 此前 parseInt||0 穿透成 -3 → 后端 usize serde 硬拒
+    const turns = cardInput(w, 'checkpoint.gc', '按轮数保留')
+    await turns.setValue('-3')
+    expect(setFieldCalls('checkpoint.gc.keep_turns')).toHaveLength(0)
+    expect((turns.element as HTMLInputElement).value).toBe('200')
+    expect(useToast().toasts.some(t => t.message.includes('已回退'))).toBe(true)
+    await turns.setValue('150')
+    const calls = setFieldCalls('checkpoint.gc.keep_turns')
+    expect(calls).toHaveLength(1)
+    expect(calls[0][2].value).toBe(150)
+    // keep_days 同款
+    const days = cardInput(w, 'checkpoint.gc', '按天数保留')
+    await days.setValue('-1')
+    expect(setFieldCalls('checkpoint.gc.keep_days')).toHaveLength(0)
+    expect((days.element as HTMLInputElement).value).toBe('7')
+    await days.setValue('14')
+    expect(setFieldCalls('checkpoint.gc.keep_days')[0][2].value).toBe(14)
+    w.unmount()
+  })
+
+  it('磁盘水位三键：负数全拒；interval_secs 0=缺省仍合法', async () => {
+    const w = await mountView()
+    await toTab(w, '数据治理')
+    const warn = cardInput(w, 'disk_watermark', '警告阈值（GB）')
+    await warn.setValue('-5')
+    expect(setFieldCalls('health.disk_watermark.warn_gb')).toHaveLength(0)
+    expect((warn.element as HTMLInputElement).value).toBe('5')
+    expect(useToast().toasts.some(t => t.message.includes('已回退'))).toBe(true)
+    await warn.setValue('10')
+    expect(setFieldCalls('health.disk_watermark.warn_gb')[0][2].value).toBe(10)
+    const crit = cardInput(w, 'disk_watermark', '严重阈值（GB）')
+    await crit.setValue('-1')
+    expect(setFieldCalls('health.disk_watermark.critical_gb')).toHaveLength(0)
+    expect((crit.element as HTMLInputElement).value).toBe('1')
+    const interval = cardInput(w, 'disk_watermark', '监测周期（秒）')
+    await interval.setValue('-30')
+    expect(setFieldCalls('health.disk_watermark.interval_secs')).toHaveLength(0)
+    expect((interval.element as HTMLInputElement).value).toBe('60')
+    // 提示「0 视作缺省」→ min=0 放行
+    await interval.setValue('0')
+    expect(setFieldCalls('health.disk_watermark.interval_secs')[0][2].value).toBe(0)
+    w.unmount()
+  })
+})
