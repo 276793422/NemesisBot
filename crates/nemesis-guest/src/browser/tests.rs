@@ -145,6 +145,28 @@ async fn navigate_requires_url() {
 }
 
 #[tokio::test]
+async fn navigate_rejects_file_scheme_before_page_target() {
+    // BUG-20261228-106 接线回归锁：file:// 在 page_target（CDP 接触）
+    // 之前被 scheme 闸拒绝；闸若被摘，本测试撞的是 page_target 的
+    // chromium 探测错误而非 scheme 文案——红。
+    let err = super::navigate(
+        &serde_json::json!({"url": "file:///etc/passwd"}),
+        Path::new("/tmp/ws"),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("scheme 不受支持"), "got: {err}");
+    // 白名单形态不被闸拦（放行后撞 chromium 探测错误——/tmp/ws 无浏览器）。
+    let err = super::navigate(
+        &serde_json::json!({"url": "https://a.com"}),
+        Path::new("/tmp/ws"),
+    )
+    .await
+    .unwrap_err();
+    assert!(!err.contains("scheme 不受支持"), "got: {err}");
+}
+
+#[tokio::test]
 async fn click_requires_selector() {
     let val = serde_json::json!({"action": "click"});
     let err = super::click(&val).await.unwrap_err();

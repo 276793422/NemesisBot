@@ -73,6 +73,10 @@ pub mod regex_cache;
 #[cfg(feature = "http")]
 pub mod media;
 pub mod message;
+// 浏览器导航 URL scheme 白名单闸（BUG-20261228-106）：file:// 形态经
+// Page.navigate 让浏览器进程读任意本地文件回流 agent = 工作区围栏旁路；
+// nemesis-browser driver 与 nemesis-guest browser 两漏斗体共同消费。
+pub mod navigate_gate;
 // 有界管道排干（横扫角度 B）：子进程 stdout/stderr 收集
 // 的统一定义——1 MiB 丢头保尾，防高吞吐输出 OOM。
 pub mod pipe_cap;
@@ -166,6 +170,7 @@ pub use media::{
     download_file_with_opts, is_audio_file, sanitize_filename,
 };
 pub use message::{format_message, sanitize_for_log, split_message};
+pub use navigate_gate::validate_browser_navigate_url;
 pub use platform::{
     find_plugin_library, find_plugin_library_in, plugin_library_filename, plugin_library_label,
     plugin_library_stem, plugin_library_stem_on,

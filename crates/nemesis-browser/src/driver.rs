@@ -745,6 +745,11 @@ impl BrowserDriver for ChromiumCdpDriver {
     }
 
     async fn open_tab(&self, url: Option<&str>) -> Result<TabInfo, String> {
+        // BUG-20261228-106：scheme 白名单闸（同 Navigate 臂——URL 进浏览器
+        // 的两个入口同源；缺省 about:blank 天然在白名单内）。
+        if let Some(u) = url {
+            nemesis_utils::validate_browser_navigate_url(u)?;
+        }
         let browser = self.browser().await?;
         let res = browser
             .call(
@@ -798,6 +803,12 @@ impl BrowserDriver for ChromiumCdpDriver {
     async fn act(&self, target_id: &str, action: &WebAction) -> Result<Value, String> {
         match action {
             WebAction::Navigate { url, timeout_ms } => {
+                // BUG-20261228-106：scheme 白名单闸——file:// 形态让浏览器
+                // 进程（用户权限）读任意本地文件，内容经 extract_text 回流
+                // agent（工作区围栏旁路；8 层管线的 scheme 校验只挂
+                // network_download，navigate 投影 network_request 不查）。
+                // page_conn 连接前拒绝，错误串不回显 URL。
+                nemesis_utils::validate_browser_navigate_url(url)?;
                 let conn = self.page_conn(target_id).await?;
                 // 同族（六轮复核 2026-11-18）：对话框开着时锚点
                 // evaluate 撞满 30s 超时被 `.ok()` 吞错 → same_doc 保守

@@ -696,3 +696,37 @@ fn same_doc_navigation_fragment_only_vs_reload() {
         "https://a.com/page?x=2"
     ));
 }
+
+// --- BUG-20261228-106 导航 scheme 白名单闸（接线回归锁）---
+
+#[tokio::test]
+async fn navigate_rejects_file_scheme_before_connect() {
+    // file:// 形态必须在 page_conn 连接前被闸拒绝（闸若被摘，本测试
+    // 撞的是死端口的 connect error 而非 scheme 文案——红）；驱动用死
+    // 端口构造，全程无浏览器依赖。
+    use super::{BrowserDriver, ChromiumCdpDriver};
+    let d = ChromiumCdpDriver::new(1, crate::detect::DriverKind::Edge, String::new());
+    let err = d
+        .act(
+            "t1",
+            &super::WebAction::Navigate {
+                url: "file:///C:/Users/x/secret.txt".to_string(),
+                timeout_ms: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("scheme 不受支持"), "got: {err}");
+    // 白名单形态不被闸拦（放行后才会撞连接错误——死端口即证）。
+    let err = d
+        .act(
+            "t1",
+            &super::WebAction::Navigate {
+                url: "https://a.com".to_string(),
+                timeout_ms: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(!err.contains("scheme 不受支持"), "got: {err}");
+}

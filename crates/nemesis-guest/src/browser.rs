@@ -474,6 +474,10 @@ async fn navigate(args: &serde_json::Value, _workspace: &Path) -> Result<String,
         .get("url")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "navigate: missing 'url'".to_string())?;
+    // BUG-20261228-106：scheme 白名单闸（同宿主侧 driver Navigate 臂——
+    // VM 内浏览器同样可用 file:// 读 VM 本地文件回流 agent，绕过 guest
+    // 工具面边界；单一真相源在 nemesis-utils）。
+    nemesis_utils::validate_browser_navigate_url(url)?;
     let wait_ms = args
         .get("timeout_ms")
         .and_then(|v| v.as_u64())
