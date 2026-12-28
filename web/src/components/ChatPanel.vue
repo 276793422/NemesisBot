@@ -244,9 +244,9 @@ function syncSessionEffort() {
   syncComposerEffort(effectiveSid.value ?? '', () => effectiveSid.value ?? '')
 }
 
-/** 输入以 ! 开头且处于 steer 模式 → 提示将以插队发送。 */
+/** 输入以插队标记（⚡ 主标记 / `!` 隐藏别名）开头且处于 steer 模式 → 提示将以插队发送。 */
 const showSteerHint = computed(
-  () => steerEnabled.value && /^[!！]/.test(chatStore.input.trimStart()),
+  () => steerEnabled.value && /^[!！⚡]/u.test(chatStore.input.trimStart()),
 )
 
 // --- Full Access 编辑器放行开关（2026-09-20 用户裁决）---
@@ -296,17 +296,18 @@ watch(
   { immediate: true }
 )
 
-/** 一键插队：给输入加 `!` 前缀（已有前缀则不动）。 */
+/** 一键插队：给输入加 `⚡ ` 标记（已有标记则不动；`!` 是后端隐藏别名，
+ *  同样不重复加）。 */
 function prefixSteer() {
-  if (!/^[!！]/.test(chatStore.input.trimStart())) {
-    chatStore.input = '! ' + chatStore.input
+  if (!/^[!！⚡]/u.test(chatStore.input.trimStart())) {
+    chatStore.input = '⚡ ' + chatStore.input
   }
   chatInput.value?.focus()
 }
 
 // --- P4（能力扩展 WS8）：发送三态选择器 ------------------------------
-// 立即发送（默认）/ ⚡插队（steer，`!` 前缀语义）/ ⏭排队（followUp，
-// 现有队列机制）。纯发送侧路由变换，不改后端协议。
+// 立即发送（默认）/ ⚡插队（steer，⚡ 标记语义，`!` 为后端隐藏别名）/
+// ⏭排队（followUp，现有队列机制）。纯发送侧路由变换，不改后端协议。
 
 /** 本次发送的投递方式；跨会话保持（用户偏好，粘滞到手动切换）。
  *  2026-11-24 三键迁移资源窗：状态真值迁 chat store（资源窗「发送方式」
@@ -337,10 +338,11 @@ function openResourcesPanel() {
 const steerOptionAvailable = computed(() => isDefaultChat.value && steerEnabled.value)
 
 /** BUG-1（2026-10-23）：【立即】按钮忙碌时的**实际路由**展示。后端插队
- *  通道只在 steer 模式存在（admission.rs 仅 ConcurrentMode::Steer 认 `!`，
- *  queue 模式一律入队），所以忙碌时「立即」的字面必须跟着降级：
- *  steer 模式 → 立即→插队（发送侧自动补 `!`）；queue 模式 → 立即→排队。
- *  空闲恢复「立即」。按钮高亮 = 用户偏好，字面 = 实际通道，两者不再相反。 */
+ *  通道只在 steer 模式存在（admission.rs 仅 ConcurrentMode::Steer 认插队
+ *  标记 ⚡/`!`，queue 模式一律入队），所以忙碌时「立即」的字面必须跟着
+ *  降级：steer 模式 → 立即→插队（发送侧自动补 `⚡ `）；queue 模式 →
+ *  立即→排队。空闲恢复「立即」。按钮高亮 = 用户偏好，字面 = 实际通道，
+ *  两者不再相反。 */
 const nowLabel = computed(() => {
   if (!streaming.value) return '立即'
   return steerOptionAvailable.value ? '立即→插队' : '立即→排队'
@@ -354,25 +356,27 @@ const nowTitle = computed(() =>
 )
 
 /** 按三态归约上行文本：
- *  - steer：确保 `! ` 前缀（已带 `!`/`！` 不重复加）。
- *  - queue：剥掉行首 `!`/`！` 标记——显式选择「排队」压过文本里的
- *    路由标记（否则用户选了排队仍会被后端路由成插队）。
- *  - now：原样；但忙碌时按字面语义升级为 steer（自动补 `!` 注入当前
+ *  - steer：确保 `⚡ ` 标记（已带 ⚡/`!`/`！` 不重复加；`!` 是后端
+ *    隐藏别名，照样命中）。
+ *  - queue：剥掉行首 ⚡/`!`/`！` 标记——显式选择「排队」压过文本里的
+ *    路由标记（否则用户选了排队仍会被后端路由成插队）；⚡ 后的变体
+ *    选择符 VS16 一并剥除（⚡️ 两码元形态，残留会污染排队文本）。
+ *  - now：原样；但忙碌时按字面语义升级为 steer（自动补 `⚡ ` 注入当前
  *    轮）——旧行为被服务端排队、徽章盖「已排队」，按钮高亮【立即】
  *    行为却是【排队】（BUG 2026-10-23 对话链路三缺陷 BUG-1）。空闲时
- *    `!` 会被后端剥掉（admission 空闲态剥标记），补前缀无害。 */
+ *    标记会被后端剥掉（admission 空闲态剥标记），补前缀无害。 */
 function applySendMode(text: string): string {
   if (sendMode.value === 'steer') {
-    return /^[!！]/.test(text.trimStart()) ? text : '! ' + text
+    return /^[!！⚡]/u.test(text.trimStart()) ? text : '⚡ ' + text
   }
   if (sendMode.value === 'queue') {
     // 剥除与检测同口径（后端 is_steer_message 容许行首空白）——否则
     // 「 ！ xx」检测说有前缀、剥除剥不掉，显式排队出列后仍被后端
     // 路由成插队。
-    return text.replace(/^\s*[!！]\s*/, '')
+    return text.replace(/^\s*[!！⚡]\u{fe0f}?\s*/u, '')
   }
   if (streaming.value && steerOptionAvailable.value) {
-    return /^[!！]/.test(text.trimStart()) ? text : '! ' + text
+    return /^[!！⚡]/u.test(text.trimStart()) ? text : '⚡ ' + text
   }
   return text
 }
@@ -3519,8 +3523,8 @@ function sendMessage() {
   // U7: queue/steer 模式下 busy 发送是合法操作（后端排队/插队）；reject 模式维持原样。
   if (streaming.value && !canQueueWhileBusy.value) return
 
-  // P4（能力扩展 WS8）：三态路由归约（插队补 `!` 前缀 / 排队剥 `!` 标记）。
-  // 归约后可能为空（输入恰好只有 `!` 且选了排队）→ 无内容无图诚实不发。
+  // P4（能力扩展 WS8）：三态路由归约（插队补 `⚡ ` 标记 / 排队剥标记）。
+  // 归约后可能为空（输入恰好只有标记且选了排队）→ 无内容无图诚实不发。
   // BUG-1（2026-10-23）：忙碌时「立即」自动升级 steer——发送后 toast 回显
   // 实际通道，按钮语义与实际路由一致（排队模式 toast「已排队」）。
   const busySteerUpgrade = streaming.value && sendMode.value === 'now' && steerOptionAvailable.value
@@ -3536,7 +3540,7 @@ function sendMessage() {
   if (busySteerUpgrade) {
     toast.info('忙碌中：【立即】已插队注入当前轮（不想打断请选 ⏭排队）')
   } else if (wasStreaming && sendMode.value === 'steer') {
-    toast.info('已发送插队（! 前缀），将注入当前轮的下一步')
+    toast.info('已发送插队（⚡ 标记），将注入当前轮的下一步')
   } else if (wasStreaming) {
     // 显式排队，或 queue 模式下「立即」的降级路由（BUG-1 主场景：
     // 此前这里静默——按钮高亮【立即】、实际排队，用户零反馈）。
@@ -4686,10 +4690,10 @@ onUnmounted(() => {
       <button
         v-if="steerEnabled"
         class="voice-btn steer-btn"
-        title="一键插队：给输入加 ! 前缀，agent 忙碌时立即送达当前轮"
+        title="一键插队：给输入加 ⚡ 标记，agent 忙碌时立即送达当前轮"
         @click="prefixSteer"
       >
-        <span class="steer-mark">!</span>
+        <span class="steer-mark">⚡</span>
         插队
       </button>
       <!-- Full Access 放行开关（2026-09-20 用户裁决；运行时态，
@@ -5019,14 +5023,14 @@ onUnmounted(() => {
           class="sm-opt sm-steer"
           :class="{ active: sendMode === 'steer' }"
           type="button"
-          title="插队（steer）：发送时自动加 ! 前缀，agent 处理中时立即送达当前轮（工具间隙即中断剩余工具）"
+          title="插队（steer）：发送时自动加 ⚡ 标记，agent 处理中时立即送达当前轮（工具间隙即中断剩余工具）"
           @click="sendMode = 'steer'"
         >⚡插队</button>
         <button
           class="sm-opt sm-queue"
           :class="{ active: sendMode === 'queue' }"
           type="button"
-          title="排队（followUp）：发送时剥掉 ! 标记，agent 处理中时在本轮结束后处理"
+          title="排队（followUp）：发送时剥掉插队标记（⚡/!），agent 处理中时在本轮结束后处理"
           @click="sendMode = 'queue'"
         >⏭排队</button>
       </div>
@@ -5038,8 +5042,8 @@ onUnmounted(() => {
         class="send-mode-badge"
         type="button"
         :title="sendMode === 'steer'
-          ? '当前发送方式：插队（发送时自动加 ! 前缀，agent 忙碌时立即送达当前轮）。点击打开会话资源窗修改'
-          : '当前发送方式：排队（发送时剥掉 ! 标记，agent 忙碌时在本轮结束后处理）。点击打开会话资源窗修改'"
+          ? '当前发送方式：插队（发送时自动加 ⚡ 标记，agent 忙碌时立即送达当前轮）。点击打开会话资源窗修改'
+          : '当前发送方式：排队（发送时剥掉插队标记，agent 忙碌时在本轮结束后处理）。点击打开会话资源窗修改'"
         @click="openResourcesPanel"
       >{{ sendModeBadgeLabel }}</button>
       <!-- 批 2 第二轮横扫补齐（2026-11-20）：刷新/切走切回的恢复态（悬空

@@ -132,11 +132,12 @@ async function toggleAgentMode() {
   }
 }
 
-/** 一键插队：给输入加 `!` 前缀（已有前缀则不动）。输入框本体在 ChatPanel
- *  ——面板只改共享 store；不抢焦点（用户下一步本来要回输入框）。 */
+/** 一键插队：给输入加 `⚡ ` 标记（已有标记则不动；`!` 是后端隐藏别名，
+ *  同样不重复加）。输入框本体在 ChatPanel——面板只改共享 store；不抢
+ *  焦点（用户下一步本来要回输入框）。 */
 function prefixSteer() {
-  if (!/^[!！]/.test(chatStore.input.trimStart())) {
-    chatStore.input = '! ' + chatStore.input
+  if (!/^[!！⚡]/u.test(chatStore.input.trimStart())) {
+    chatStore.input = '⚡ ' + chatStore.input
   }
 }
 
@@ -1060,7 +1061,7 @@ function subagentElapsed(row: Record<string, unknown>): string {
         <button
           v-if="panelSteerEnabled"
           class="srp-tool-btn"
-          title="一键插队：给输入加 ! 前缀，agent 忙碌时立即送达当前轮"
+          title="一键插队：给输入加 ⚡ 标记，agent 忙碌时立即送达当前轮"
           @click="prefixSteer"
         >⚡ 插队</button>
         <button
@@ -1193,14 +1194,14 @@ function subagentElapsed(row: Record<string, unknown>): string {
           class="srp-tool-btn"
           :class="{ active: chatStore.sendMode === 'steer' }"
           type="button"
-          title="插队（steer）：发送时自动加 ! 前缀，agent 处理中时立即送达当前轮（工具间隙即中断剩余工具）"
+          title="插队（steer）：发送时自动加 ⚡ 标记，agent 处理中时立即送达当前轮（工具间隙即中断剩余工具）"
           @click="setSendMode('steer')"
         >⚡插队</button>
         <button
           class="srp-tool-btn"
           :class="{ active: chatStore.sendMode === 'queue' }"
           type="button"
-          title="排队（followUp）：发送时剥掉 ! 标记，agent 处理中时在本轮结束后处理"
+          title="排队（followUp）：发送时剥掉插队标记（⚡/!），agent 处理中时在本轮结束后处理"
           @click="setSendMode('queue')"
         >⏭排队</button>
       </div>

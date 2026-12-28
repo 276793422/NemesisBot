@@ -50,6 +50,10 @@ const FIELDS: Record<string, Omit<SchemaField, 'key' | 'default'>> = {
   'agents.defaults.max_tool_iterations': { label: '工具迭代上限（0=不限）', type: 'number', range: { min: 0, max: 1000, step: 1 } },
   'agents.defaults.session_token_budget': { label: '会话 token 预算（0=关）', type: 'number', range: { min: 0, max: 100_000_000, step: 1000 } },
   'agents.defaults.rate_limit_retries': { label: '限流重试次数', type: 'number', range: { min: 0, max: 100, step: 1 } },
+  // ---- B66 网络等待环（2026-12-28 补映射：6abc9007c 加键漏登记本 schema，
+  // contract 防漂移闸红出；0=禁环 / 0=不限 见 Rust 侧语义注释）----
+  'agents.defaults.network_wait_retries': { label: '网络等待探测次数（0=禁环）', type: 'number', range: { min: 0, max: 100, step: 1 } },
+  'agents.defaults.network_wait_budget_secs': { label: '网络等待总预算（秒，0=不限）', type: 'number', range: { min: 0, max: 86_400, step: 60 } },
   'agents.defaults.concurrent_request_mode': { label: '并发消息模式', type: 'enum', options: ['queue', 'reject', 'steer'] },
   'agents.defaults.queue_size': { label: '队列长度', type: 'number', range: { min: 1, max: 256, step: 1 } },
   'agents.defaults.max_continuation_permits': { label: '续行并发许可（0=不限）', type: 'number', range: { min: 0, max: 64, step: 1 } },

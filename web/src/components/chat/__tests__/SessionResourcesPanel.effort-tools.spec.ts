@@ -265,7 +265,7 @@ describe('九键全迁 · 构建/计划与插队', () => {
     w.unmount()
   })
 
-  it('插队键默认在场（inbox 快照缺席回落 steer）；点击给输入加 ! 前缀，已有前缀不动', async () => {
+  it('插队键默认在场（inbox 快照缺席回落 steer）；点击给输入加 ⚡ 标记，已有标记不动', async () => {
     const store = useChatStore()
     const w = mountPanel('s1')
     await flushPromises()
@@ -276,12 +276,15 @@ describe('九键全迁 · 构建/计划与插队', () => {
       w.findAll('.srp-card').find((c) => c.find('.srp-card-title').text() === '会话工具')!
     const steer = () => toolsCard().findAll('.srp-tool-btn').filter((b) => b.text().includes('插队'))
     expect(steer().length).toBe(1)
-    // 无前缀 → 加；已有半角/全角前缀 → 不动（单前缀，不叠加）。
+    // 无标记 → 加；已有 ⚡/半角/全角标记 → 不动（单标记，不叠加）。
     store.input = '修复登录 bug'
     await steer()[0].trigger('click')
-    expect(store.input).toBe('! 修复登录 bug')
+    expect(store.input).toBe('⚡ 修复登录 bug')
     await steer()[0].trigger('click')
-    expect(store.input).toBe('! 修复登录 bug')
+    expect(store.input).toBe('⚡ 修复登录 bug')
+    store.input = '!已半角'
+    await steer()[0].trigger('click')
+    expect(store.input).toBe('!已半角')
     store.input = '！已全角'
     await steer()[0].trigger('click')
     expect(store.input).toBe('！已全角')

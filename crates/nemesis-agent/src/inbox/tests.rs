@@ -145,9 +145,14 @@ fn test_steer_detection() {
     assert!(is_steer_message("!stop"));
     assert!(is_steer_message("！别删"));
     assert!(is_steer_message("  ! trim first"));
+    // ⚡ 主标记（2026-12-28 换标）：裸 ⚡ 与 ⚡️（带 VS16 两码元形态）都命中。
+    assert!(is_steer_message("⚡ 停一下"));
+    assert!(is_steer_message("⚡️ 带变体选择符"));
+    assert!(is_steer_message("  ⚡ trim first"));
     assert!(!is_steer_message("hello"));
     assert!(!is_steer_message("what?!")); // mid-text ! is not a prefix
-    assert!(!is_steer_message(""));
+    assert!(!is_steer_message("")); // ⚡ 在句中不是前缀
+    assert!(!is_steer_message("看看这个 ⚡ emoji"));
 }
 
 // Round-5 fix: the marker-strip rule lives in ONE place beside the
@@ -157,13 +162,28 @@ fn test_strip_steer_marker() {
     assert_eq!(strip_steer_marker("!stop"), "stop");
     assert_eq!(strip_steer_marker("！别删"), "别删");
     assert_eq!(strip_steer_marker("  !  spaced"), "spaced");
+    // ⚡ 主标记：剥一位；VS16 变体选择符随标记一起吃掉（不残留内容开头）。
+    assert_eq!(strip_steer_marker("⚡ 停一下"), "停一下");
+    assert_eq!(strip_steer_marker("⚡️ 带变体选择符"), "带变体选择符");
+    assert_eq!(strip_steer_marker("  ⚡  spaced"), "spaced");
     // Non-steer content comes back unchanged (including leading spaces).
     assert_eq!(strip_steer_marker("hello"), "hello");
     assert_eq!(strip_steer_marker("what?!"), "what?!");
     assert_eq!(strip_steer_marker(""), "");
+    assert_eq!(strip_steer_marker("看看这个 ⚡ emoji"), "看看这个 ⚡ emoji");
     // Every message classified steer strips exactly one marker CHAR; every
-    // non-steer message is a fixed point.
-    for c in ["!x", "！中文", "plain", "?q", "!!double"] {
+    // non-steer message is a fixed point. （⚡️ 两码元形态剥两位：标记 +
+    // VS16，单独断言，不进单字符循环。）
+    for c in [
+        "!x",
+        "！中文",
+        "plain",
+        "?q",
+        "!!double",
+        "⚡x",
+        "⚡中文",
+        "⚡⚡双闪",
+    ] {
         let stripped = strip_steer_marker(c);
         if is_steer_message(c) {
             assert_eq!(
@@ -175,6 +195,9 @@ fn test_strip_steer_marker() {
             assert_eq!(stripped, c);
         }
     }
+    assert_eq!(strip_steer_marker("⚡️x"), "x");
+    // ⚡⚡ 转义：剥一位 → 字面 ⚡（shell `!!` 惯例同构）。
+    assert_eq!(strip_steer_marker("⚡⚡字面闪电"), "⚡字面闪电");
 }
 
 #[test]

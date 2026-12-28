@@ -137,21 +137,25 @@ describe('ChatPanel P4 发送路由归约', () => {
     return vi.mocked(send).mock.calls[0][0] as string
   }
 
-  it('选「⚡插队」：上行文本自动补 ! 前缀', async () => {
-    expect(await sendWithMode('steer', '停一下，先别删')).toBe('! 停一下，先别删')
+  it('选「⚡插队」：上行文本自动补 ⚡ 标记', async () => {
+    expect(await sendWithMode('steer', '停一下，先别删')).toBe('⚡ 停一下，先别删')
   })
 
-  it('选「⚡插队」：已带 ! 前缀不重复加', async () => {
-    expect(await sendWithMode('steer', '! 已带标记')).toBe('! 已带标记')
+  it('选「⚡插队」：已带 ⚡/! 标记不重复加（! 为后端隐藏别名）', async () => {
+    expect(await sendWithMode('steer', '⚡ 已带标记')).toBe('⚡ 已带标记')
+    expect(await sendWithMode('steer', '! 已带别名')).toBe('! 已带别名')
   })
 
-  it('选「⏭排队」：剥掉行首 ! 标记（显式排队压过文本路由标记）', async () => {
+  it('选「⏭排队」：剥掉行首 ⚡/! 标记（显式排队压过文本路由标记；⚡️ 含 VS16 一并剥净）', async () => {
     expect(await sendWithMode('queue', '! 本想插队，改排队')).toBe('本想插队，改排队')
+    expect(await sendWithMode('queue', '⚡ 本想插队，改排队')).toBe('本想插队，改排队')
+    expect(await sendWithMode('queue', '⚡️本想插队，改排队')).toBe('本想插队，改排队')
   })
 
-  it('默认「立即」：文本原样上行（! 前缀语义交后端裁决）', async () => {
+  it('默认「立即」：文本原样上行（标记语义交后端裁决）', async () => {
     expect(await sendWithMode('now', '普通消息')).toBe('普通消息')
     expect(await sendWithMode('now', '! 手写插队')).toBe('! 手写插队')
+    expect(await sendWithMode('now', '⚡ 手写插队')).toBe('⚡ 手写插队')
   })
 })
 

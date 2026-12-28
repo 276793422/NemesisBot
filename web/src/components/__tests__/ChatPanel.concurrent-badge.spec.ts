@@ -61,7 +61,7 @@ describe('ChatPanel 并发回执徽章（E2）', () => {
 
   it('⚡ 插话回执 → 「插话」徽章', async () => {
     const w = await mountWithMessages([
-      { role: 'assistant', content: '⚡ 已接收为紧急插话（消息以 ! 开头），将在 AI 的下一步思考前注入。非紧急消息请去掉 ! 前缀排队等待。' },
+      { role: 'assistant', content: '⚡ 已接收为紧急插话（消息以 ⚡ 开头），将在 AI 的下一步思考前注入。非紧急消息请去掉 ⚡ 标记排队等待。' },
     ])
     expect(badgesOf(w)).toEqual(['插话'])
     expect(w.find('.concurrency-badge').classes()).toContain('badge-warning')

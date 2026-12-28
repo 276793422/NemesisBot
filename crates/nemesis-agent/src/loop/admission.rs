@@ -1412,7 +1412,7 @@ impl AgentLoop {
                             );
                             return GateOutcome::Immediate {
                                 agent_id,
-                                response: "⚡ 已接收为紧急插话（消息以 ! 开头），将在 AI 的下一步思考前注入。非紧急消息请去掉 ! 前缀排队等待。".to_string(),
+                                response: "⚡ 已接收为紧急插话（消息以 ⚡ 开头），将在 AI 的下一步思考前注入。非紧急消息请去掉 ⚡ 标记排队等待。".to_string(),
                                 // 瞬态回执：不落盘（插话 jsonl 行在注入时落，无回声帧
                                 // ——前端本地回显已对账）。
                                 occupies: Some(false),
@@ -1583,15 +1583,15 @@ impl AgentLoop {
         // 点显式 drop（= 旧 release_session），panic 路径由展开 Drop 兜底。
         let _busy_guard = SessionBusyGuard::new(self, &session_key);
 
-        // 空闲态 steer 信号剥除——`!`/`！` 前缀是路由信
+        // 空闲态 steer 信号剥除——`⚡`/`!`/`！` 前缀是路由信
         // 号不是内容，busy 态的两条消费路径（回合内 claim / 迟到 transfer）
-        // 都已剥标记，唯独空闲直进 turn 的第三条时序把 `!` 字面量随内容送
+        // 都已剥标记，唯独空闲直进 turn 的第三条时序把标记字面量随内容送
         // 进模型：同一条消息因到达时机不同模型看到两个形态。这里 mode-aware
-        // 补齐（仅 Steer 模式——Queue/Reject 下 `!` 从来不是信号，busy 时
+        // 补齐（仅 Steer 模式——Queue/Reject 下标记从来不是信号，busy 时
         // 同样不剥，两边一致保持字面量）；剥除走单一真相源
-        // strip_steer_marker（剥一位：`!!x` → `!x` 即字面 `!` 转义，与
-        // shell 惯例同构）。剥除在早落盘之前：jsonl user 行与模型所见
-        // 同为无标记形态，不产生「历史带 `!`、上下文没有」的漂移。
+        // strip_steer_marker（剥一位：`!!x` → `!x`、`⚡⚡x` → `⚡x` 即字面
+        // 标记转义，与 shell 惯例同构）。剥除在早落盘之前：jsonl user 行与
+        // 模型所见同为无标记形态，不产生「历史带标记、上下文没有」的漂移。
         let raw = msg;
         let msg: std::borrow::Cow<'_, nemesis_types::channel::InboundMessage>;
         if self.concurrent_mode == ConcurrentMode::Steer

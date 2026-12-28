@@ -352,6 +352,50 @@ async fn f2_steer_mode_idle_admission_strips_marker() {
     );
 }
 
+/// ⚡ 主标记（2026-12-28 换标）空闲剥除：模型与 jsonl user 行同为无标记；
+/// ⚡️（带 VS16 两码元形态）同样剥净，变体选择符不残留。
+#[tokio::test]
+async fn f2_steer_mode_idle_admission_strips_lightning_marker() {
+    for (raw, expected) in [
+        ("⚡ 紧急：先跑测试", "紧急：先跑测试"),
+        ("⚡️ 紧急：先跑测试", "紧急：先跑测试"),
+    ] {
+        let seen: std::sync::Arc<parking_lot::Mutex<Vec<String>>> = Default::default();
+        let mut al = AgentLoop::new(
+            Box::new(F2CapturingProvider { seen: seen.clone() }),
+            test_config(),
+        );
+        al.concurrent_mode = ConcurrentMode::Steer;
+        let (model_saw, user_row) =
+            f2_run_and_observe(&al, &seen, raw, "agent:main:session:f2steer1a").await;
+        assert_eq!(model_saw, expected, "模型所见必须无标记（⚡/⚡️ 两形态）");
+        assert_eq!(
+            user_row["content"], expected,
+            "B1 早落盘的 user 行同为无标记（VS16 随标记剥除）"
+        );
+    }
+}
+
+/// ⚡⚡ 转义：剥一位 → 字面 ⚡ 进模型（shell `!!` 惯例同构；两条时序同源）。
+#[tokio::test]
+async fn f2_steer_mode_idle_double_lightning_escapes_to_literal() {
+    let seen: std::sync::Arc<parking_lot::Mutex<Vec<String>>> = Default::default();
+    let mut al = AgentLoop::new(
+        Box::new(F2CapturingProvider { seen: seen.clone() }),
+        test_config(),
+    );
+    al.concurrent_mode = ConcurrentMode::Steer;
+    let (model_saw, user_row) = f2_run_and_observe(
+        &al,
+        &seen,
+        "⚡⚡ 字面闪电开头的内容",
+        "agent:main:session:f2steer3",
+    )
+    .await;
+    assert_eq!(model_saw, "⚡ 字面闪电开头的内容");
+    assert_eq!(user_row["content"], "⚡ 字面闪电开头的内容");
+}
+
 /// `!!` 转义：剥一位 → 字面 `!` 进模型（shell 惯例；与 busy 态 claim 的
 /// 单剥规则同源，转义在两条时序下行为一致）。
 #[tokio::test]

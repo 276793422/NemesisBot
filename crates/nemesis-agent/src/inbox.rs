@@ -73,33 +73,45 @@ pub fn priority_of(msg: &nemesis_types::channel::InboundMessage) -> MessagePrior
 }
 
 /// Whether a message is a steer (in-turn interjection) candidate.
+///
+/// Marker set (2026-12-28): `⚡` (U+26A1) is the primary user-facing marker
+/// (matches the UI: 插队 buttons, queue rows, timeline notes all use ⚡);
+/// `!` and `！` (U+FF01) remain accepted hidden aliases for typed input.
+/// Must stay in sync with [`strip_steer_marker`] — same marker set.
 pub fn is_steer_message(content: &str) -> bool {
     let t = content.trim_start();
-    t.starts_with('!') || t.starts_with('\u{ff01}')
+    t.starts_with('\u{26a1}') || t.starts_with('!') || t.starts_with('\u{ff01}')
 }
 
 /// Strip the steer marker from a message's content (round-5 fix).
 ///
-/// The `!`/`！` prefix is a ROUTING signal, never content — the same user
-/// message must reach the model marker-free on ALL three arrival timings:
-/// injected in-turn (steer claim, run_loop.rs), replayed post-turn
+/// The `⚡`/`!`/`！` prefix is a ROUTING signal, never content — the same
+/// user message must reach the model marker-free on ALL three arrival
+/// timings: injected in-turn (steer claim, run_loop.rs), replayed post-turn
 /// (transfer to next-turn, inbox.rs), and admitted while idle
 /// (`process_admitted` pre-persist strip, — Steer mode only;
 /// in Queue/Reject modes the prefix has never been a signal, busy or idle,
 /// so it stays literal there). This is the SINGLE owner of the strip rule:
 /// `is_steer_message` and this fn share the marker set, so classification
 /// and stripping cannot drift apart. Stripping exactly one marker doubles
-/// as the escape hatch: `!!x` → `!x` (literal `!`, shell convention).
+/// as the escape hatch: `!!x` → `!x` and `⚡⚡x` → `⚡x` (literal marker,
+/// shell convention). A trailing VS16 (U+FE0F, the emoji variation selector
+/// some platforms append to ⚡) is consumed with the marker so it never
+/// leaks into the model-visible content.
 /// Returns the content unchanged for non-steer messages.
 pub fn strip_steer_marker(content: &str) -> &str {
     let t = content.trim_start();
-    if let Some(r) = t.strip_prefix('!') {
-        r.trim_start()
+    let r = if let Some(r) = t.strip_prefix('\u{26a1}') {
+        // ⚡ 可带 emoji 变体选择符 VS16（⚡️ 两码元形态）——随标记一起吃掉。
+        r.strip_prefix('\u{fe0f}').unwrap_or(r)
+    } else if let Some(r) = t.strip_prefix('!') {
+        r
     } else if let Some(r) = t.strip_prefix('\u{ff01}') {
-        r.trim_start()
+        r
     } else {
-        content
-    }
+        return content;
+    };
+    r.trim_start()
 }
 
 /// Inbound outcome for a busy session.
@@ -149,7 +161,8 @@ fn truncate_peek_content(content: &str) -> String {
 /// 等待队列 peek 单条（2026-11-24 资源看板「等待队列」气泡）。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct QueuePeekEntry {
-    /// 消息内容（8000 字上限截断 + 注记；steer 条目保留 `!` 前缀原样）。
+    /// 消息内容（8000 字上限截断 + 注记；steer 条目保留标记前缀原样——
+    /// `⚡`（或隐藏别名 `!`/`！`），剥除发生在 claim/注入时）。
     pub content: String,
     /// 发送者 id。
     pub sender_id: String,

@@ -63,7 +63,7 @@ beforeEach(() => {
 })
 
 describe('ChatPanel U7 可见性', () => {
-  it('steer 模式：工具栏出现「插队」按钮，点击给输入加 ! 前缀', async () => {
+  it('steer 模式：工具栏出现「插队」按钮，点击给输入加 ⚡ 标记', async () => {
     requestMock.mockResolvedValue(status({ mode: 'steer' }))
     const wrapper = await mountPanel()
     const chat = useChatStore()
@@ -73,14 +73,17 @@ describe('ChatPanel U7 可见性', () => {
 
     chat.input = '别删那行'
     await btn.trigger('click')
-    expect(chat.input).toBe('! 别删那行')
-    // 已有前缀时不重复加
+    expect(chat.input).toBe('⚡ 别删那行')
+    // 已有标记时不重复加（⚡ 与隐藏别名 `!` 都算已带）
     await btn.trigger('click')
-    expect(chat.input).toBe('! 别删那行')
+    expect(chat.input).toBe('⚡ 别删那行')
+    chat.input = '! 手写别名'
+    await btn.trigger('click')
+    expect(chat.input).toBe('! 手写别名')
     wrapper.unmount()
   })
 
-  it('steer 模式：busy 中输入 ! 开头 → steer hint 出现', async () => {
+  it('steer 模式：busy 中输入 ⚡/! 开头 → steer hint 出现', async () => {
     requestMock.mockResolvedValue(status({ mode: 'steer', busy: true }))
     const wrapper = await mountPanel()
     const chat = useChatStore()
@@ -89,10 +92,15 @@ describe('ChatPanel U7 可见性', () => {
     await nextTick()
     expect(wrapper.find('.steer-hint').exists()).toBe(false)
 
-    chat.input = '! 停一下，别删'
+    chat.input = '⚡ 停一下，别删'
     await nextTick()
     expect(wrapper.find('.steer-hint').exists()).toBe(true)
     expect(wrapper.find('.steer-hint').text()).toContain('插队')
+
+    // `!` 隐藏别名同样点亮 hint
+    chat.input = '! 停一下，别删'
+    await nextTick()
+    expect(wrapper.find('.steer-hint').exists()).toBe(true)
     wrapper.unmount()
   })
 
@@ -114,10 +122,10 @@ describe('ChatPanel U7 可见性', () => {
     await sendBtn!.trigger('click')
     await flushPromises()
     expect(vi.mocked(send)).toHaveBeenCalledTimes(1)
-    // busy 时【立即】按字面语义升级 steer——发送侧自动补 `! ` 标记
+    // busy 时【立即】按字面语义升级 steer——发送侧自动补 `⚡ ` 标记
     // （后端 admission 只认带标记的插队；空闲发送后端剥标记，补前缀
     // 无害）。旧断言停在补标记前的裸文本契约。
-    expect(vi.mocked(send).mock.calls[0][0]).toBe('! 插队消息')
+    expect(vi.mocked(send).mock.calls[0][0]).toBe('⚡ 插队消息')
     wrapper.unmount()
   })
 

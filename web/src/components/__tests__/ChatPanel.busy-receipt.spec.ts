@@ -88,7 +88,7 @@ describe('忙碌回执徽标（busy_receipt）', () => {
     receive({
       role: 'system',
       note_kind: 'busy_receipt',
-      content: '⚡ 已接收为紧急插话（消息以 ！ 开头），将在本轮思考中一并处理。',
+      content: '⚡ 已接收为紧急插话（消息以 ⚡ 开头），将在 AI 的下一步思考前注入。非紧急消息请去掉 ⚡ 标记排队等待。',
     })
     await flushPromises()
     const badge = w.find('.busy-receipt-note')
@@ -110,7 +110,7 @@ describe('忙碌回执徽标（busy_receipt）', () => {
     receive({
       role: 'system',
       note_kind: 'busy_receipt',
-      content: '⚡ 已接收为紧急插话（消息以 ！ 开头），将在本轮思考中一并处理。',
+      content: '⚡ 已接收为紧急插话（消息以 ⚡ 开头），将在 AI 的下一步思考前注入。非紧急消息请去掉 ⚡ 标记排队等待。',
     })
     await flushPromises()
     receive({
@@ -138,7 +138,7 @@ describe('忙碌回执徽标（busy_receipt）', () => {
     receive({
       role: 'system',
       note_kind: 'busy_receipt',
-      content: '⚡ 已接收为紧急插话（消息以 ！ 开头），将在本轮思考中一并处理。',
+      content: '⚡ 已接收为紧急插话（消息以 ⚡ 开头），将在 AI 的下一步思考前注入。非紧急消息请去掉 ⚡ 标记排队等待。',
     })
     receive({
       role: 'system',
@@ -162,7 +162,7 @@ describe('忙碌回执徽标（busy_receipt）', () => {
     receive({
       role: 'system',
       note_kind: 'busy_receipt',
-      content: '⚡ 已接收为紧急插话（消息以 ！ 开头），将在本轮思考中一并处理。',
+      content: '⚡ 已接收为紧急插话（消息以 ⚡ 开头），将在 AI 的下一步思考前注入。非紧急消息请去掉 ⚡ 标记排队等待。',
     })
     await flushPromises()
     expect(w.find('.busy-receipt-note').exists()).toBe(true)
@@ -306,7 +306,7 @@ describe('chat.sync 重放窗口', () => {
     receive({
       role: 'system',
       note_kind: 'busy_receipt',
-      content: '⚡ 已接收为紧急插话（消息以 ！ 开头），将在本轮思考中一并处理。',
+      content: '⚡ 已接收为紧急插话（消息以 ⚡ 开头），将在 AI 的下一步思考前注入。非紧急消息请去掉 ⚡ 标记排队等待。',
     })
     receive({
       role: 'system',
@@ -324,7 +324,7 @@ describe('chat.sync 重放窗口', () => {
               seq: 2,
               role: 'system',
               note_kind: 'busy_receipt',
-              content: '⚡ 已接收为紧急插话（消息以 ！ 开头），将在本轮思考中一并处理。',
+              content: '⚡ 已接收为紧急插话（消息以 ⚡ 开头），将在 AI 的下一步思考前注入。非紧急消息请去掉 ⚡ 标记排队等待。',
               ts: '2026-11-20T10:00:03+08:00',
             },
             { seq: 3, role: 'assistant', content: '最终回复。', ts: '2026-11-20T10:00:04+08:00' },
