@@ -1275,6 +1275,45 @@ impl Channel for FailingStubChannel {
     }
 }
 
+/// 派发阻塞至放行、放行后失败的桩（BUG-20261228-094：确定性复现「派发
+/// 在飞行中 + stop_all 落在其间」的入箱 TOCTOU 窗口——显式通知门控，
+/// 无时序依赖）。
+struct BlockingFailChannel {
+    name: String,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl BlockingFailChannel {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl Channel for BlockingFailChannel {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    async fn start(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn stop(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn send(&self, _msg: OutboundMessage) -> Result<()> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Err(NemesisError::Channel(
+            "send fails after in-flight block".to_string(),
+        ))
+    }
+}
+
 // === Channel that fails to start ===
 
 struct FailStartChannel {
@@ -3026,6 +3065,103 @@ async fn b60_outbox_wants_gates() {
         ..Default::default()
     });
     assert!(!mgr3.outbox_wants(&plain));
+}
+
+/// 停机后失败臂入箱必须被入箱漏斗诚实拒绝（BUG-20261228-094）：
+/// outbox_wants 在派发前判别，失败臂入箱发生在派发之后——stop_all
+/// 落在两者之间时重投环已退出（终局 leftover warn 已发），此时入箱 =
+/// 死信蒸发（无环消费、无计数、无 warn）。回归锁直接驱动漏斗本体，
+/// 与前置判别无关（调用方绕过 outbox_wants 也拦得住）；停机前已入箱
+/// 的条目不受闸影响（留给重投环终局清点）。
+#[tokio::test]
+async fn b60_outbox_enqueue_after_shutdown_drops_honestly() {
+    let mgr = Arc::new(ChannelManager::new());
+    mgr.start_dispatch_loop().unwrap();
+
+    mgr.outbox_enqueue(OutboundMessage::new("fail", "c0", "before stop"));
+    assert_eq!(mgr.outbox_len(), 1);
+    assert_eq!(
+        mgr.metrics()
+            .outbox_enqueued
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        mgr.metrics()
+            .outbox_dropped_shutdown
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+
+    mgr.stop_all().await.unwrap();
+    mgr.outbox_enqueue(OutboundMessage::new("fail", "c1", "late failure"));
+
+    assert_eq!(mgr.outbox_len(), 1);
+    assert_eq!(
+        mgr.metrics()
+            .outbox_enqueued
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        mgr.metrics()
+            .outbox_dropped_shutdown
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}
+
+/// 真实竞态形态（BUG-20261228-094）：派发在飞行中（前置判别
+/// outbox_wants 已过、重投环存活）→ stop_all 置位（重投环退出、终局
+/// 清点此刻箱空）→ 失败落地。旧形态此刻无条件入箱 = 死信蒸发（无环
+/// 消费、逃过终局清点、零计数）。桩通道用显式通知门控派发时序。
+#[tokio::test]
+async fn b60_outbox_in_flight_failure_after_stop_not_enqueued() {
+    let mgr = Arc::new(ChannelManager::new());
+    let ch = Arc::new(BlockingFailChannel::new("blockfail"));
+    mgr.register(ch.clone()).await.unwrap();
+    mgr.start_dispatch_loop().unwrap();
+
+    mgr.outbound_sender()
+        .send(OutboundMessage::new("blockfail", "c1", "in-flight"))
+        .await
+        .unwrap();
+    // 派发已进入通道 send（入箱资格的前置判别已在此前通过）。
+    ch.entered.notified().await;
+
+    mgr.stop_all().await.unwrap();
+    ch.release.notify_one();
+
+    // 主环失败臂在通道 send 返回后的同一段同步码内跑完（期间无 await
+    // 点）：send_errors 落计数即失败臂已决。current_thread 运行时下
+    // 本任务恢复时主环已让出到下一个 recv。
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while mgr
+        .metrics()
+        .send_errors
+        .load(std::sync::atomic::Ordering::Relaxed)
+        == 0
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "dispatch loop never observed the in-flight failure"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(mgr.outbox_len(), 0);
+    assert_eq!(
+        mgr.metrics()
+            .outbox_enqueued
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        mgr.metrics()
+            .outbox_dropped_shutdown
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
 }
 
 /// 通道缺席（永久配置错误）不入箱：主环 dropped_not_found 照旧、

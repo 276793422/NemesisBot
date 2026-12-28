@@ -49,6 +49,8 @@ pub struct ManagerMetrics {
     pub outbox_dropped_expired: std::sync::atomic::AtomicU64,
     /// B60 档 1：箱满丢新数（队列容量保险丝触发；诚实下界）。
     pub outbox_dropped_full: std::sync::atomic::AtomicU64,
+    /// B60 档 1：停机后才到达的入箱被拒数（重投环已退出；诚实留痕）。
+    pub outbox_dropped_shutdown: std::sync::atomic::AtomicU64,
 }
 
 /// Shutdown flush 冲刷窗口（秒）。**契约：必须 < main.rs 的
@@ -418,8 +420,9 @@ impl ChannelManager {
                     // OutboundMessage clone（聊天回复体量可接受，成功路径
                     // 副本即弃）；通道缺席是永久配置错误不入箱
                     // （outbox_enqueue 前判别）。停机冲刷窗口的失败不入箱
-                    // （outbox_wants 看 shutdown 旗标——重投环已停，入箱 =
-                    // 死信蒸发违背「丢失必须留痕」，flush 的 warn 即终局）。
+                    // （outbox_wants 看 shutdown 旗标做前置判别；终局闸在
+                    // outbox_enqueue 箱锁内复查——重投环已停，入箱 = 死信
+                    // 蒸发违背「丢失必须留痕」，BUG-20261228-094）。
                     // 通知钩子声明接管（项 C 持久化箱已收下这条消息）时
                     // 同样不入箱——同一义务只许在一个箱里。
                     let retry_copy = self.outbox_wants(&msg).then(|| msg.clone());
@@ -774,7 +777,9 @@ impl ChannelManager {
 
     /// 入箱（主派发环失败臂调用；容量保险丝 = 丢**新到**消息并计数，
     /// 箱内存量保序不破坏）。首次可重投时刻 = 首档退避后（刚失败的
-    /// 消息立即重试大概率再失败）。
+    /// 消息立即重试大概率再失败）。停机终局闸在本体箱锁内复查旗标
+    /// （BUG-20261228-094：前置判别在派发前、入箱在派发后，stop_all
+    /// 落其间即死信蒸发；锁内复查与重投环终局清点互斥，两序皆留痕）。
     fn outbox_enqueue(&self, msg: OutboundMessage) {
         let policy = self.outbox_policy.lock().clone();
         let ladder = policy.effective_ladder();
@@ -784,6 +789,18 @@ impl ChannelManager {
         let channel = msg.channel.clone();
         let chat_id = msg.chat_id.clone();
         let mut q = self.outbox.lock();
+        if self.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+            drop(q);
+            self.metrics
+                .outbox_dropped_shutdown
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            warn!(
+                channel = %channel,
+                chat_id = %chat_id,
+                "[ChannelManager] outbound retry enqueue refused after shutdown (retry loop stopped), dropping with honest counter)"
+            );
+            return;
+        }
         if q.len() >= OUTBOX_QUEUE_CAP {
             drop(q);
             self.metrics
