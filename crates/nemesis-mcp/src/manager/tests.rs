@@ -983,6 +983,150 @@ fn r033_deleted_config_file_reloads_to_empty_and_reconciles() {
     assert!(!mgr.check_config_changed(), "删除态稳定，不逐轮重复触发");
 }
 
+/// BUG-20261229-002 回归锁①：load_config consumed 契约——在盘文件返回
+/// `Ok(Some(剥 BOM 原文))`（= 记账读同源真文）；解析失败 Err 上抛且内存
+/// 配置不动；删除后 `Ok(None)` + 内存清空（读探测 NotFound 臂，不再前置
+/// `exists()` stat——stat 瞬时失败会把在盘文件误判缺席误清内存）。
+#[test]
+fn r885_load_config_consumed_contract() {
+    let tmp = TempDir::new().unwrap();
+    let path = make_config_path(&tmp);
+    write_config(
+        &path,
+        &McpConfig {
+            enabled: true,
+            servers: vec![ServerConfig::new("srv-a", "cmd_a")],
+            timeout: 30,
+        },
+    );
+    let mut mgr = McpManager::new(path.clone());
+    let consumed = mgr.load_config().unwrap();
+    let on_disk = nemesis_utils::fsutil::read_config_string(&path).unwrap();
+    assert_eq!(
+        consumed.as_deref(),
+        Some(on_disk.as_str()),
+        "consumed = 盘上真文（记账真相源）"
+    );
+
+    std::fs::write(&path, "{ broken json").unwrap();
+    assert!(mgr.load_config().is_err(), "解析失败 Err 上抛");
+    assert_eq!(mgr.list_servers().len(), 1, "解析失败内存配置不动");
+
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(mgr.load_config().unwrap(), None, "删除态 = Ok(None)");
+    assert!(mgr.list_servers().is_empty(), "删除态内存清空");
+    assert!(!mgr.is_enabled());
+}
+
+/// BUG-20261229-002 回归锁②：记账真相源 = 装载实际消费的内容。
+/// 修复前 `check_config_changed` 把外层探测读结果 `current` 落账——外层
+/// 单发读瞬时失败（AV 风暴）折叠成 None 且内层装载成功时，None 被烧进
+/// 账本；随后用户真删除配置 → None==None 恒 false → ghost 工具与孤儿
+/// stdio 子进程永不收敛（BUG-20261221-033 失明形态经记账洞复活）。
+/// CI 无法确定性复现「外层读败 + 内层读成」的同调用竞态（R6882 AV 风暴
+/// 同款诚实边界），以毒化态字段注入（同模块测试可触私有字段）钉不变量：
+/// 正常流记账恒等于盘上真文 + 复检不重触发 + 毒化态自愈归正。
+#[test]
+fn r885_accounting_records_consumed_content_and_heals_from_poison() {
+    let tmp = TempDir::new().unwrap();
+    let path = make_config_path(&tmp);
+    write_config(
+        &path,
+        &McpConfig {
+            enabled: true,
+            servers: vec![ServerConfig::new("srv-a", "cmd_a")],
+            timeout: 30,
+        },
+    );
+    let mut mgr = McpManager::new(path.clone());
+    assert!(!mgr.check_config_changed(), "初载落账，无变化");
+
+    // 真变更：记账必须精确等于盘上真文（= consumed），立即复检不重触发。
+    write_config(
+        &path,
+        &McpConfig {
+            enabled: true,
+            servers: vec![
+                ServerConfig::new("srv-a", "cmd_a"),
+                ServerConfig::new("srv-b", "cmd_b"),
+            ],
+            timeout: 30,
+        },
+    );
+    assert!(mgr.check_config_changed());
+    let on_disk = nemesis_utils::fsutil::read_config_string(&path).unwrap();
+    assert_eq!(
+        mgr.last_content.as_deref(),
+        Some(on_disk.as_str()),
+        "记账 = 装载消费内容（修复前落外层读结果，瞬时失败时为 None）"
+    );
+    assert!(!mgr.check_config_changed(), "正常记账后复检恒 false");
+
+    // 毒化态模拟（旧缺陷终端态：账本 None + 文件在盘）必须自愈：复检判
+    // changed、装载成功、记账归正为盘上真文。
+    mgr.last_content = None;
+    assert!(
+        mgr.check_config_changed(),
+        "None≠盘上文必判 changed（自愈）"
+    );
+    assert_eq!(
+        mgr.last_content.as_deref(),
+        Some(on_disk.as_str()),
+        "自愈后记账归正（修复后该态不可由 check_config_changed 产出）"
+    );
+}
+
+/// BUG-20261229-002 回归锁③：瞬时读失败（AV/索引器独占句柄形态）不得
+/// 判「文件变化」、不得污染记账。share_mode(0) 独占打开 = 生产 AV 风暴
+/// 的确定性镜像（sharing violation ≠ NotFound，读退避重试耗尽 ~8.8s：
+/// 探测读 + load 内层读各 ~4.4s）。释放后记账不变、不补触发，真变更
+/// 仍能检出。Windows 形态（OpenOptionsExt 为平台 API）。
+#[cfg(windows)]
+#[test]
+fn r885_locked_config_transient_read_failure_no_false_change() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = TempDir::new().unwrap();
+    let path = make_config_path(&tmp);
+    write_config(
+        &path,
+        &McpConfig {
+            enabled: true,
+            servers: vec![ServerConfig::new("srv-a", "cmd_a")],
+            timeout: 30,
+        },
+    );
+    let mut mgr = McpManager::new(path.clone());
+    assert!(!mgr.check_config_changed(), "初载落账，无变化");
+
+    // AV 风暴镜像：独占句柄（share_mode(0) = 不共享读）持住配置文件。
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    assert!(
+        !mgr.check_config_changed(),
+        "读失败（非 NotFound）不得判 changed，记账不得落毒"
+    );
+    drop(lock);
+
+    // 释放后记账不变、不补触发；真变更仍能检出。
+    assert!(!mgr.check_config_changed(), "风暴过后不补触发");
+    write_config(
+        &path,
+        &McpConfig {
+            enabled: true,
+            servers: vec![
+                ServerConfig::new("srv-a", "cmd_a"),
+                ServerConfig::new("srv-b", "cmd_b"),
+            ],
+            timeout: 30,
+        },
+    );
+    assert!(mgr.check_config_changed());
+    assert_eq!(mgr.list_servers().len(), 2);
+}
+
 #[test]
 fn test_add_server_enables_mcp() {
     let tmp = TempDir::new().unwrap();

@@ -33,7 +33,10 @@ use crate::types::{McpTool, Resource, ServerConfig, ServerInfo};
 pub struct McpManager {
     config_path: PathBuf,
     config: McpConfig,
-    /// 上次记账的盘上文本（read_config_string 同源剥 BOM；None = 缺失/不可读）。
+    /// 上次记账的盘上文本（read_config_string 同源剥 BOM；None = 确认缺席
+    /// 或装载失败未记账）。记账真相源 = `load_config` 实际消费的内容
+    /// （BUG-20261229-002：外层探测读可能瞬时失败折叠成 None，把外层结果
+    /// 落账会在真删除后 None==None 漏检——删除态对账失明复活）。
     last_content: Option<String>,
     /// per-agent 浏览器 profile 显式覆盖（gateway
     /// agent loop 装配时注入；None = 连接时回落进程 env——执行体子进程
@@ -71,10 +74,13 @@ impl McpManager {
             working_dir: None,
             acked_servers: std::collections::HashMap::new(),
         };
-        if let Err(e) = mgr.load_config() {
-            warn!("[McpManager] Failed to load config on init: {}", e);
+        match mgr.load_config() {
+            Ok(consumed) => mgr.last_content = consumed,
+            Err(e) => {
+                warn!("[McpManager] Failed to load config on init: {}", e);
+                mgr.last_content = Self::read_config_text(&mgr.config_path);
+            }
         }
-        mgr.last_content = Self::read_config_text(&mgr.config_path);
         mgr
     }
 
@@ -115,21 +121,29 @@ impl McpManager {
     // Config I/O
     // -----------------------------------------------------------------------
 
-    /// Load config from disk. Returns Ok() even if the file doesn't exist.
-    pub fn load_config(&mut self) -> Result<(), String> {
-        if !self.config_path.exists() {
-            // BUG-20261221-033：文件被删除（而非清空 servers）= 配置真相为空，
-            // 内存态必须同步清空。否则 check_config_changed 落账 None 后
-            // stale_servers/find_new_servers 拿陈旧 self.config 对账双空——
-            // 「Config file changed, reloaded」日志照打，但 ghost 工具与
-            // 孤儿 stdio 子进程永不收敛（热重载对账对删除形态结构性失明）。
-            // 启动臂（new）本就自 default 起步，行为不变；只修正热重载臂
-            // 的陈旧滞留。
-            self.config = McpConfig::default();
-            return Ok(());
-        }
-        let data = nemesis_utils::fsutil::read_config_string(&self.config_path)
-            .map_err(|e| format!("Failed to read MCP config: {}", e))?;
+    /// Load config from disk. Returns `Ok(consumed)` where `consumed` is the
+    /// text actually parsed（或 None = 文件确认缺席，内存已重置为空配置）。
+    /// 该返回值就是 `last_content` 记账的真相源（BUG-20261229-002）。
+    pub fn load_config(&mut self) -> Result<Option<String>, String> {
+        let data = match nemesis_utils::fsutil::read_config_string_retry(&self.config_path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // BUG-20261221-033：文件被删除（而非清空 servers）= 配置真相为空，
+                // 内存态必须同步清空。否则 check_config_changed 落账 None 后
+                // stale_servers/find_new_servers 拿陈旧 self.config 对账双空——
+                // 「Config file changed, reloaded」日志照打，但 ghost 工具与
+                // 孤儿 stdio 子进程永不收敛（热重载对账对删除形态结构性失明）。
+                // 启动臂（new）本就自 default 起步，行为不变；只修正热重载臂
+                // 的陈旧滞留。
+                // BUG-20261229-002：缺席判定改由读探测 NotFound 确认（单发读
+                // 退避重试），不再前置 `exists()` stat——stat 瞬时失败会把在盘
+                // 文件误判缺席、误清内存配置（对账把已挂载 server 全判 ghost
+                // 的全量拆挂-重挂风暴）。
+                self.config = McpConfig::default();
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("Failed to read MCP config: {}", e)),
+        };
         self.config = serde_json::from_str(&data)
             .map_err(|e| format!("Failed to parse MCP config: {}", e))?;
         // 缺陷 17：sanitize 前缀碰撞可观测（加载面单一 warn 点，
@@ -145,7 +159,7 @@ impl McpManager {
                 self.config_path.display()
             );
         }
-        Ok(())
+        Ok(Some(data))
     }
 
     /// Save current config to disk.
@@ -227,14 +241,22 @@ impl McpManager {
     pub fn check_config_changed(&mut self) -> bool {
         let current = Self::read_config_text(&self.config_path);
         if current != self.last_content {
-            if let Err(e) = self.load_config() {
-                warn!("[McpManager] Failed to reload config: {}", e);
-                // Do NOT update last_content — will retry next round
-                return false;
+            match self.load_config() {
+                Ok(consumed) => {
+                    // BUG-20261229-002：记账 = 装载实际消费的内容，不是外层
+                    // 探测读结果——外层读瞬时失败折叠成 None 时把 None 落账，
+                    // 后续真删除 None==None 漏检（BUG-20261221-033 失明形态
+                    // 经记账洞复活）。
+                    self.last_content = consumed;
+                    info!("[McpManager] Config file changed, reloaded");
+                    return true;
+                }
+                Err(e) => {
+                    warn!("[McpManager] Failed to reload config: {}", e);
+                    // Do NOT update last_content — will retry next round
+                    return false;
+                }
             }
-            self.last_content = current;
-            info!("[McpManager] Config file changed, reloaded");
-            return true;
         }
         false
     }
@@ -543,9 +565,11 @@ impl McpManager {
     // Helpers
     // -----------------------------------------------------------------------
 
-    /// 读取盘上文本（read_config_string 同源剥 BOM）作为热更记账。
+    /// 读取盘上文本（read_config_string_retry 同源剥 BOM + 退避重试）作为
+    /// 热更探测/记账读（BUG-20261229-002：NotFound 即 None=真缺席；瞬时
+    /// 读失败退避重试，不再单发折叠成「文件缺席」触发假变更/假重载）。
     fn read_config_text(path: &PathBuf) -> Option<String> {
-        nemesis_utils::fsutil::read_config_string(path).ok()
+        nemesis_utils::fsutil::read_config_string_retry(path).ok()
     }
 
     /// 自写落盘后回读记账（消除下一次 `check_config_changed` 对自写内容

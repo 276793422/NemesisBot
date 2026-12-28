@@ -293,5 +293,21 @@ pub fn read_config_string(path: impl AsRef<Path>) -> std::io::Result<String> {
     Ok(strip_bom(&content).to_string())
 }
 
+/// [`read_config_string`] 的退避重试变体（BUG-20261229-002）：`NotFound`
+/// 不重试（真缺席是语义结果，立即返回），其余错误（Windows 上 AV/索引器
+/// 瞬时持有句柄等）按 [`read_file_retry`] 同款退避重试，耗尽返回最后错误。
+///
+/// 「热更探测/装载探测」类调用点用本变体替代裸 [`read_config_string`]：
+/// 单发读失败被调用方折叠成「文件缺席/内容变化」会把合法在盘内容误分类
+/// （实录：MCP 热更记账把瞬时读失败落成假 None，后续真删除时 None==None
+/// 漏检——删除态对账结构性失明复活）。启动期一次性装载仍用
+/// [`read_config_string`]（失败向上抛报，无记账语义）。
+pub fn read_config_string_retry(path: impl AsRef<Path>) -> std::io::Result<String> {
+    let bytes = read_file_retry(path)?;
+    let content = String::from_utf8(bytes)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid UTF-8"))?;
+    Ok(strip_bom(&content).to_string())
+}
+
 #[cfg(test)]
 mod tests;

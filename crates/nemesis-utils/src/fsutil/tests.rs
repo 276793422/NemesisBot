@@ -3,9 +3,9 @@
 use std::fs;
 
 use super::{
-    read_config_string, remove_dir_all_resilient, remove_dir_all_retry, remove_dir_all_retry_async,
-    remove_dir_resilient, remove_dir_resilient_async, remove_dir_retry, remove_file_resilient,
-    remove_file_resilient_async, remove_file_retry, remove_file_retry_async,
+    read_config_string, read_config_string_retry, remove_dir_all_resilient, remove_dir_all_retry,
+    remove_dir_all_retry_async, remove_dir_resilient, remove_dir_resilient_async, remove_dir_retry,
+    remove_file_resilient, remove_file_resilient_async, remove_file_retry, remove_file_retry_async,
 };
 
 #[test]
@@ -226,6 +226,29 @@ fn read_config_string_errors_on_missing_file() {
     let tmp = tempfile::tempdir().unwrap();
     let err = read_config_string(tmp.path().join("nope.json")).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+}
+
+// ---- BUG-20261229-002：read_config_string_retry（热更探测读的退避重试变体） ----
+
+#[test]
+fn read_config_string_retry_matches_read_config_string_semantics() {
+    let tmp = tempfile::tempdir().unwrap();
+    // BOM 剥除 + 非 BOM 透传 + NotFound 即时返回（真缺席是语义结果，不重试）。
+    let bom = tmp.path().join("bom.json");
+    fs::write(&bom, "\u{feff}{\"a\":1}").unwrap();
+    assert_eq!(read_config_string_retry(&bom).unwrap(), "{\"a\":1}");
+
+    let plain = tmp.path().join("plain.json");
+    fs::write(&plain, "{\"a\":2}").unwrap();
+    assert_eq!(read_config_string_retry(&plain).unwrap(), "{\"a\":2}");
+
+    let t0 = std::time::Instant::now();
+    let err = read_config_string_retry(tmp.path().join("nope.json")).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(500),
+        "NotFound 必须即时返回，不得进入退避重试（否则真删除探测白等 ~4.4s）"
+    );
 }
 
 // ---- BUG-20261109-036：strip_bom 字符串级原语（BOM 非 whitespace，trim 不剥） ----

@@ -91,3 +91,44 @@ fn check_reloads_when_content_changes_with_pinned_mtime() {
     assert!(r.check());
     assert_eq!(r.get(), vec!["v4".to_string()]);
 }
+
+/// BUG-20261229-002 回归钉：非 NotFound 读失败必须**跳过而不记账**——
+/// 旧 `.ok()` 把瞬时读失败折叠成 None 落账并触发 load（状态被换成缺省
+/// 一轮），毒化 None 遇真删除时 None==None 漏检（与 MCP 记账同族）。
+/// 独占句柄（share_mode(0)）确定性模拟 AV/索引器瞬时锁。
+#[cfg(windows)]
+#[test]
+fn check_transient_read_failure_skips_without_accounting_poison() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("hot.json");
+    write_json(&path, &["v1"]);
+    let r = HotReloader::new(path.clone(), load_vec);
+    assert_eq!(r.get(), vec!["v1".to_string()]);
+
+    // 锁定期 check：退避重试耗尽后诚实跳过——不记账、不触发 load。
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    assert!(!r.check(), "非 NotFound 读失败必须跳过而非触发重载");
+    assert!(
+        t0.elapsed() >= std::time::Duration::from_millis(100),
+        "应经历退避重试而非单发读直接返回"
+    );
+    assert_eq!(r.get(), vec!["v1".to_string()], "锁定期状态不得被换成缺省");
+    drop(held);
+
+    // 解锁后内容未变：无补触发（记账未被读失败毒化——旧缺陷此处 None≠Some
+    // 会假变化重载一轮）。
+    assert!(!r.check(), "解锁后无变化不得补触发（记账未被毒化）");
+    assert_eq!(r.get(), vec!["v1".to_string()]);
+
+    // 真实内容变化照常检测（账本健康）。
+    write_json(&path, &["v2"]);
+    assert!(r.check());
+    assert_eq!(r.get(), vec!["v2".to_string()]);
+}
