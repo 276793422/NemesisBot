@@ -78,12 +78,16 @@ function openContext(n: Notification) {
 
 async function load(silent = false) {
   if (!silent) loading.value = true
+  const filter = unreadOnly.value
   try {
-    const r = await request('board', 'inbox.list', { unread_only: unreadOnly.value })
+    const r = await request('board', 'inbox.list', { unread_only: filter })
+    // 筛选已切：晚到列表不得覆写当前筛选视图（BUG-20261228-107）。
+    if (unreadOnly.value !== filter) return
     notifications.value = r?.notifications || []
     unread.value = r?.unread || 0
     await resolveIssueTitles()
   } catch (e: any) {
+    if (unreadOnly.value !== filter) return
     if (silent) console.warn('[InboxPanel] silent refresh failed:', e)
     else toast.error('加载收件箱失败: ' + e)
   } finally {

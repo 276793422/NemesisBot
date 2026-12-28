@@ -31,8 +31,11 @@ async function runTests() {
   if (!selected.value || running.value) return
   running.value = true
   lastResult.value = null
+  const name = selected.value
   try {
-    const data = await request('forge', 'test', { name: selected.value })
+    const data = await request('forge', 'test', { name })
+    // 已切目标：晚到结果不得挂到当前选择名下（结论徽标串 skill，BUG-20261228-107）。
+    if (selected.value !== name) return
     lastResult.value = data || null
     if (data?.skipped) {
       toast.info('该 skill 未声明行为测试（无 tests 段）')
@@ -42,6 +45,7 @@ async function runTests() {
       toast.error(`行为回归未过（${data.failed} 例失败）——部署闸不通过`)
     }
   } catch (e: any) {
+    if (selected.value !== name) return
     toast.error('执行失败: ' + e)
   } finally {
     running.value = false

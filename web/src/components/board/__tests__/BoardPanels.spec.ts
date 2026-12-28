@@ -2263,3 +2263,88 @@ describe('IssueDetailModal 时间线页签（U-C）', () => {
     expect(requestMock.mock.calls.some((c) => c[1] === 'issue.timeline' && c[2].id === 2)).toBe(false)
   })
 })
+
+describe('乱序响应守卫第二批（BUG-20261228-107）', () => {
+  function auditRowLocal(over: Record<string, unknown> = {}) {
+    return {
+      id: 1,
+      issue_id: 11,
+      actor: { kind: 'agent', id: 'node-review' },
+      action: 'auto_decide',
+      details: JSON.stringify({ decision: 'auto_accept', verdict: 'PASS', note: '锚点全过' }),
+      created_at: 1700000000,
+      issue_number: 'NB-11',
+      issue_title: '任务十一',
+      ...over,
+    }
+  }
+  function notif(over: Record<string, unknown> = {}) {
+    return {
+      id: 9,
+      recipient: { kind: 'admin', id: 'admin' },
+      kind: 'commented',
+      title: 'NB-9 未读视图',
+      content: '',
+      issue_id: 9,
+      read: false,
+      created_at: 1700000002,
+      ...over,
+    }
+  }
+
+  it('AuditPanel 旧过滤的 audit.list 晚到 → 不得覆写当前过滤视图', async () => {
+    let resolveAll!: (v: any) => void
+    const allDeferred = new Promise<any>((r) => { resolveAll = r })
+    requestMock.mockReset()
+    requestMock.mockImplementation((_m: string, cmd: string, d: any) => {
+      if (cmd === 'audit.list') {
+        if (d?.action === undefined) return allDeferred
+        return Promise.resolve({
+          decisions: [auditRowLocal({ issue_number: 'NB-20', action: 'auto_decide' })],
+        })
+      }
+      return Promise.resolve({})
+    })
+    const w = mount(AuditPanel)
+    await flushPromises()
+    // 首屏（全部决策）挂起 → 切过滤「自动处置决策」立即回。
+    await w.find('.filter-select').setValue('auto_decide')
+    await flushPromises()
+    expect(w.text()).toContain('NB-20')
+    // 「全部决策」的响应晚到 → 只丢弃，不得覆写。
+    resolveAll({ decisions: [auditRowLocal({ issue_number: 'NB-10', action: 'merge_parked' })] })
+    await flushPromises()
+    expect(w.text()).toContain('NB-20')
+    expect(w.text()).not.toContain('NB-10')
+    w.unmount()
+  })
+
+  it('InboxPanel 旧筛选的 inbox.list 晚到 → 不得覆写当前筛选视图', async () => {
+    let resolveAll!: (v: any) => void
+    const allDeferred = new Promise<any>((r) => { resolveAll = r })
+    requestMock.mockReset()
+    requestMock.mockImplementation((_m: string, cmd: string, d: any) => {
+      if (cmd === 'inbox.list') {
+        if (!d?.unread_only) return allDeferred
+        return Promise.resolve({ notifications: [notif()], unread: 1 })
+      }
+      return Promise.resolve({})
+    })
+    const w = mount(InboxPanel)
+    await flushPromises()
+    // 首屏（全部）挂起 → 勾「仅看未读」立即回。
+    await w.find('input[type="checkbox"]').setValue(true)
+    await flushPromises()
+    expect(w.text()).toContain('NB-9 未读视图')
+    // 「全部」的响应晚到 → 只丢弃，不得覆写。
+    resolveAll({
+      notifications: [notif({ id: 1, title: 'NB-1 全部视图', read: true })],
+      unread: 5,
+    })
+    await flushPromises()
+    expect(w.text()).toContain('NB-9 未读视图')
+    expect(w.text()).not.toContain('NB-1 全部视图')
+    expect(w.text()).not.toContain('未读 5')
+    w.unmount()
+  })
+})

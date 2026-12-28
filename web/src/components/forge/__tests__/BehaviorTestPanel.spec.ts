@@ -116,3 +116,42 @@ describe('BehaviorTestPanel（A 线回归结果表）', () => {
     w.unmount()
   })
 })
+
+describe('BehaviorTestPanel 目标连切乱序守卫（BUG-20261228-107）', () => {
+  it('旧 skill 的 forge.test 晚到 → 结果/徽标不得挂到当前选择名下，按钮恢复可运行', async () => {
+    let resolveAaa!: (v: any) => void
+    const aaaDeferred = new Promise<any>((r) => { resolveAaa = r })
+    requestMock.mockReset()
+    requestMock.mockImplementation(async (_m: string, cmd: string, data: any) => {
+      if (cmd === 'registry.list') {
+        return {
+          skill_directories: [
+            { name: 'aaa', has_skill_md: true },
+            { name: 'bbb', has_skill_md: true },
+          ],
+        }
+      }
+      if (cmd === 'test' && data?.name === 'aaa') return aaaDeferred
+      if (cmd === 'test' && data?.name === 'bbb') {
+        return { skill: 'bbb', passed: 1, failed: 0, gate: true, results: [caseResult({ name: 'bbb用例' })] }
+      }
+      return {}
+    })
+    const w = mount(BehaviorTestPanel)
+    await flushPromises()
+    // 默认选中 aaa → 点运行（挂起中，按钮禁用）。
+    await w.find('[data-testid="run-btn"]').trigger('click')
+    await flushPromises()
+    expect((w.find('[data-testid="run-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    // 切到 bbb，aaa 的响应晚到 → 只丢弃。
+    await w.find('select').setValue('bbb')
+    resolveAaa({ skill: 'aaa', passed: 1, failed: 0, gate: true, results: [caseResult({ name: 'aaa用例' })] })
+    await flushPromises()
+    expect(w.find('[data-testid="case-row-aaa用例"]').exists()).toBe(false)
+    expect(w.find('[data-testid="gate-badge"]').exists()).toBe(false)
+    expect(w.text()).not.toContain('aaa用例')
+    // running 单飞旗标照常复位（与目标无关）——bbb 可立即运行。
+    expect((w.find('[data-testid="run-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+    w.unmount()
+  })
+})

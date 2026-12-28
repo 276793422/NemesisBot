@@ -67,14 +67,18 @@ async function loadIssues(silent = false) {
     issues.value = []
     return
   }
+  const pid = selectedProjectId.value
   try {
     // 已取消单保留（灰 ✕ 完整叙事）；hidden 单后端 issue.list 恒排除。
     const r = await request('board', 'issue.list', {
-      project_id: selectedProjectId.value,
+      project_id: pid,
       include_cancelled: true,
     })
+    // 项目已切换：晚到响应不得覆写当前项目的流程图（BUG-20261228-107）。
+    if (selectedProjectId.value !== pid) return
     issues.value = r?.issues || []
   } catch (e) {
+    if (selectedProjectId.value !== pid) return
     if (!silent) toast.error('加载流程图数据失败: ' + e)
   }
 }

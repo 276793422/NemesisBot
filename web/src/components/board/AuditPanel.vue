@@ -146,14 +146,18 @@ async function doRetryMerge(row: AuditRow) {
 
 async function load(silent = false) {
   if (!silent) loading.value = true
+  const action = actionFilter.value.trim() === '' ? undefined : actionFilter.value.trim()
   try {
     const r = await request('board', 'audit.list', {
       limit: 200,
-      action: actionFilter.value.trim() === '' ? undefined : actionFilter.value.trim(),
+      action,
     })
+    // 过滤已改：晚到列表不得覆写当前过滤视图（BUG-20261228-107）。
+    if (actionFilter.value.trim() !== (action ?? '')) return
     rows.value = r?.decisions || []
     expanded.value = {}
   } catch (e: any) {
+    if (actionFilter.value.trim() !== (action ?? '')) return
     if (silent) console.warn('[AuditPanel] silent refresh failed:', e)
     else toast.error('加载决策流失败: ' + e)
   } finally {

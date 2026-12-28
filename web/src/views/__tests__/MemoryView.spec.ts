@@ -912,3 +912,45 @@ describe('MemoryView 注入 TAB：条目管理错误分支与守卫（gap 补测
     w.unmount()
   })
 })
+
+// BUG-20261228-107：测试区查询连发乱序守卫——旧查询的 entries.search 晚到
+// 不得覆写当前查询的 testResults（searchEntries/searchMgmtEntries 已有
+// seq 守卫，runTestSearch 补齐同族形态）。
+describe('MemoryView 测试区搜索乱序守卫（BUG-20261228-107）', () => {
+  it('旧查询的 entries.search 晚到 → testResults 不得覆写当前查询结果', async () => {
+    let resolveA!: (v: any) => void
+    const deferredA = new Promise<any>((r) => { resolveA = r })
+    requestMock.mockImplementation((_m: string, cmd: string, d?: any) => {
+      if (cmd === 'config.get') {
+        return Promise.resolve({
+          main_enabled: true, sub_enabled: true, active_tier: 'high',
+          similarity_threshold: 0.7, max_results: 10,
+          auto_inject: true, auto_inject_top_k: 5,
+        })
+      }
+      if (cmd === 'entries.search') {
+        if (d?.query === '查询甲') return deferredA
+        return Promise.resolve({ results: [{ id: 2, content: '乙查询结果' }] })
+      }
+      return Promise.resolve({})
+    })
+    const w = await mountView('强化记忆')
+    // 同 pane 有两个「搜索」按钮（向量条目搜索 + 测试区搜索）——按 placeholder
+    // 定位测试区输入框，用其 @keydown.enter 直接触发 runTestSearch，避开按钮歧义。
+    const input = w.findAll('input').find(i => i.attributes('placeholder') === '输入搜索查询...')!
+    await input.setValue('查询甲')
+    await input.trigger('keydown.enter')
+    await flushPromises() // 查询甲仍在飞
+    expect(w.text()).not.toContain('乙查询结果')
+    await input.setValue('查询乙')
+    await input.trigger('keydown.enter')
+    await flushPromises() // 查询乙立即回
+    expect(w.text()).toContain('乙查询结果')
+    // 查询甲晚到 → 不得覆写
+    resolveA({ results: [{ id: 1, content: '甲查询结果' }] })
+    await flushPromises()
+    expect(w.text()).not.toContain('甲查询结果')
+    expect(w.text()).toContain('乙查询结果')
+    w.unmount()
+  })
+})

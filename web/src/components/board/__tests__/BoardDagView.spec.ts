@@ -162,3 +162,46 @@ describe('BoardDagView 全景流程图（需求②③）', () => {
     w.unmount()
   })
 })
+
+describe('BoardDagView 项目连切乱序守卫（BUG-20261228-107）', () => {
+  it('旧项目 issue.list 晚到 → 不得覆写当前项目流程图', async () => {
+    let resolveP1!: (v: any) => void
+    const p1Deferred = new Promise<any>((r) => { resolveP1 = r })
+    requestMock.mockReset()
+    requestMock.mockImplementation((_m: string, cmd: string, d: any) => {
+      if (cmd === 'project.list')
+        return Promise.resolve({
+          projects: [
+            { id: 1, name: '项目一', status: 'in_progress', created_at: 0 },
+            { id: 2, name: '项目二', status: 'in_progress', created_at: 0 },
+          ],
+        })
+      if (cmd === 'issue.list') {
+        if (d?.project_id === 1) return p1Deferred
+        return Promise.resolve({
+          issues: [iss(901, { project_id: 2, number: 'NB-901', title: '项目二单' })],
+          total: 1,
+        })
+      }
+      if (cmd === 'issue.get') return Promise.resolve({ issue: iss(901) })
+      if (cmd === 'nodes.list') return Promise.resolve({ nodes: [] })
+      return Promise.resolve({})
+    })
+    const w = mount(BoardDagView)
+    await flushPromises()
+    // 首屏自动选中项目 1 → issue.list(1) 挂起中，画布空。
+    expect(w.findAll('g.dag-node').length).toBe(0)
+    // 切到项目 2 → 立即响应渲染 NB-901。
+    await w.find('select').setValue('2')
+    await flushPromises()
+    expect(w.findAll('g.dag-node').length).toBe(1)
+    expect(w.text()).toContain('NB-901')
+    // 项目 1 的响应晚到 → 只丢弃，不得覆写当前项目流程图。
+    resolveP1({ issues: [iss(101, { number: 'NB-101', title: '项目一单' })], total: 1 })
+    await flushPromises()
+    expect(w.findAll('g.dag-node').length).toBe(1)
+    expect(w.text()).toContain('NB-901')
+    expect(w.text()).not.toContain('NB-101')
+    w.unmount()
+  })
+})

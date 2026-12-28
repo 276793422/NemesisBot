@@ -267,15 +267,21 @@ async function storeTestEntry() {
   testStoring.value = false
 }
 
+let testSearchSeq = 0
+
 async function runTestSearch() {
   if (!testSearchQuery.value.trim()) return
+  const seq = ++testSearchSeq
   try {
     const data = await request('memory', 'entries.search', {
       query: testSearchQuery.value,
       limit: 5,
     })
+    // 查询已改：晚到结果不得覆写当前查询的测试视图（BUG-20261228-107）。
+    if (seq !== testSearchSeq) return
     testResults.value = data?.results || []
   } catch (e: any) {
+    if (seq !== testSearchSeq) return
     toast.error('测试搜索失败: ' + e)
   }
 }
