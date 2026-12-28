@@ -383,7 +383,8 @@ fn jsonl_persists_emitted_events() {
         "tamper suspect",
     );
     // 行存在且可反序列化回事件。
-    let date = chrono::Utc::now().format("%Y-%m-%d");
+    // BUG-20261228-101：布景跟随写者钟（append_jsonl 已改 Local 日命名）。
+    let date = chrono::Local::now().format("%Y-%m-%d");
     let path = dir.join(format!("{date}.jsonl"));
     let content = std::fs::read_to_string(&path).expect("jsonl written");
     let ev: SecurityAlertEvent =
@@ -694,7 +695,9 @@ fn jsonl_append_after_torn_tail_glue_loss_is_bounded() {
     let cfg = minimal_cfg(Vec::new());
     configure(&cfg, dir.clone());
     // 布景：好一行 + 无换行撕裂尾（模拟上一会话 write 中途断头）。
-    let date = chrono::Utc::now().format("%Y-%m-%d");
+    // BUG-20261228-101：布景跟随写者钟（append_jsonl 已改 Local 日命名），
+    // 否则日期偏移窗内 emit 落另一日文件、本测试读错文件假红。
+    let date = chrono::Local::now().format("%Y-%m-%d");
     let path = dir.join(format!("{date}.jsonl"));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(&path, "{\"kind\":\"good\"}\n{\"kind\":\"torn\"").unwrap();
@@ -730,6 +733,46 @@ fn jsonl_append_after_torn_tail_glue_loss_is_bounded() {
     assert_eq!(parsed[1]["tool"], "tool-t");
 
     reset_for_tests();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// BUG-20261228-101：轮转命名钟 = Local 日。态势页 alerts_summary 的
+/// by_day 桶键取文件名日期段；Utc 命名在非 UTC 时区与同页 audit_trends
+/// （Local 窗，BUG-20261222-020 同族教义「窗口钟必须与写者同钟」）分桶
+/// 分叉（UTC+8 本地 00:00–08:00 告警落昨天标签）。判别力受时钟不可注入
+/// 限制（Local==Utc 同日窗口恒绿；仅「Utc 命名 + 日期偏移窗内」才红）
+/// ——契约由本断言 + 代码评审锚定（020 锁同款口径）。
+#[test]
+fn jsonl_rotation_names_file_by_local_day() {
+    let dir = std::env::temp_dir().join(format!(
+        "alert-test-rotclock-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let event = SecurityAlertEvent {
+        kind: "pipeline_intercept".into(),
+        level: "high".into(),
+        ts_ms: 1,
+        session_key: String::new(),
+        tool: String::new(),
+        summary: "rotclock".into(),
+        tool_name: String::new(),
+        target: String::new(),
+    };
+    append_jsonl(&dir, &event);
+    let local_day = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let expected = dir.join(format!("{local_day}.jsonl"));
+    assert!(
+        expected.exists(),
+        "轮转文件必须按 Local 日命名（BUG-20261228-101）：期望 {expected:?}"
+    );
+    // 落盘内容健全性顺带钉一行（写的就是传入事件本体）。
+    let raw = std::fs::read(&expected).unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.contains("\"rotclock\""), "事件本体落盘: {text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

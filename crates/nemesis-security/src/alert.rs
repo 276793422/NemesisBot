@@ -663,7 +663,12 @@ fn dispatch_webhook(client: &Option<reqwest::Client>, urls: &[String], event: &S
 // ---------------------------------------------------------------------------
 
 fn append_jsonl(dir: &PathBuf, event: &SecurityAlertEvent) {
-    let date = chrono::Utc::now().format("%Y-%m-%d");
+    // BUG-20261228-101：轮转命名钟 = Local 日。态势页 alerts_summary 的
+    // by_day 桶键取文件名日期段，Utc 命名在非 UTC 时区与同页 audit_trends
+    // （Local 窗，BUG-20261222-020 同族教义「窗口钟必须与写者同钟」）分桶
+    // 分叉：UTC+8 本地 00:00–08:00 的告警落昨天标签。全产品按日分桶
+    // （cluster_log/audit_log/usage_store）均 Local，此处对齐。
+    let date = chrono::Local::now().format("%Y-%m-%d");
     let path = dir.join(format!("{date}.jsonl"));
     // 目录按需创建（模块文档承诺的形态；首次发射时 logs/security_alerts
     // 尚不存在。失败不提前返回——open 的错误照常走 degraded 报告）。
