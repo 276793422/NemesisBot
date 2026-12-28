@@ -108,7 +108,10 @@ pub async fn finish_handshake(
     let hs = parse_handshake(&text);
     link.handshake = hs.clone();
 
-    if hs.token != expect_token {
+    // BUG-20261229-004：裸比较→verify_token 恒时 + 空 expected 前置闸
+    // fail-closed（BUG-20261226-030/031 同族纪律；生成方 session.rs 用
+    // OsRng 128-bit 恒非空，空闸是防生成方漂移的结构性兜底）。
+    if expect_token.is_empty() || !nemesis_utils::verify::verify_token(&hs.token, expect_token) {
         return Err(PipeError::TokenMismatch);
     }
     if hs.proto != PROTO_VERSION {
@@ -305,3 +308,8 @@ fn verify_client_pid(
 #[cfg(all(test, windows))]
 #[path = "pipe/review_oct24_tests.rs"]
 mod review_oct24_tests;
+
+// BUG-20261229-004 回归锁（Windows 形态——具名管道握手）。
+#[cfg(all(test, windows))]
+#[path = "pipe/token_gate_tests.rs"]
+mod token_gate_tests;
