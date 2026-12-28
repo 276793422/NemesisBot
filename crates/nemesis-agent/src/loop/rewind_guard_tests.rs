@@ -528,3 +528,312 @@ fn r963_gc_inflight_refcount_same_tree_two_holders() {
     assert!(!refs.contains(&tree_a), "引用归零后保护解除（tree_a）");
     assert!(!refs.contains(&tree_b), "引用归零后保护解除（tree_b）");
 }
+
+// —— BUG-20261229-001 回归锁：redo 写回凭证（rewind→redo→更早区间 rewind
+//    不再被 redo 自己的合法写回误报「外部修改」逼 force）——
+
+/// assistant 行带 file_changes 声明（生产形态：AgentLoop 落盘 assistant
+/// 最终回复时 preview_all 收集随行；JSON 形态 redo 的 forward_files 载体
+/// 从被截行 file_changes 并集采集，无声明的行 redo 不回放文件）。
+fn r882_append_fc(key: &str, content: &str, turn: Option<usize>, fcs: &[FileChange]) {
+    crate::chat_log::append_chat_log_meta(
+        key,
+        "assistant",
+        content,
+        &crate::chat_log::ChatLogMeta {
+            checkpoint_turn: turn,
+            file_changes: fcs,
+            ..Default::default()
+        },
+    )
+}
+
+/// 密封 JSON 形态两轮摆法（同 stage_two_turns 时序：begin → snapshot 捕
+/// pre-edit 基线 → 写盘 → seal_turn 封印 → 行落盘；无 git init → Json
+/// backend。封印是冲突预检比对的前提——未封印条目走 unchecked 不冲突）。
+/// turn1 完成态 code.txt=v2、turn2 完成态 v3（均已封印）。
+async fn stage_sealed_json(tag: &str) -> (AgentLoop, String, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ws");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("code.txt"), "v1").unwrap();
+
+    let al = AgentLoop::new(Box::new(R840NoopProvider), r840_config());
+    al.set_checkpoint_store(Arc::new(crate::checkpoint::CheckpointStore::new(
+        None,
+        root.clone(),
+    )));
+    let key = r840_uniq_key(tag);
+    delete_chat_log(&key);
+
+    let cp = al.attached_checkpoint().unwrap();
+
+    // turn 1：begin → snapshot 捕 v1 基线 → 写 v2 → 封印 → 行落盘。
+    cp.begin(1, "turn 1");
+    cp.snapshot(&r840_modify("code.txt")).await;
+    std::fs::write(dir.path().join("ws").join("code.txt"), "v2").unwrap();
+    cp.seal_turn(1);
+    r840_append(&key, "user", "turn 1 q", Some(1));
+    r882_append_fc(&key, "turn 1 a", None, &[r840_modify("code.txt")]);
+
+    // turn 2：begin → snapshot 捕 v2 基线 → 写 v3 → 封印 → 行落盘。
+    cp.begin(2, "turn 2");
+    cp.snapshot(&r840_modify("code.txt")).await;
+    std::fs::write(dir.path().join("ws").join("code.txt"), "v3").unwrap();
+    cp.seal_turn(2);
+    r840_append(&key, "user", "turn 2 q", Some(2));
+    r882_append_fc(&key, "turn 2 a", None, &[r840_modify("code.txt")]);
+
+    (al, key, dir)
+}
+
+/// 回归锁 A（git 影子形态主链）：rewind→redo→更早区间 rewind 全程免 force。
+/// 修复前第 3 步：redo 不重建索引（2026-11-25 用户裁决边界），存活 turn-1
+/// 条目的陈旧封印指纹（v2）对不上 redo 写回的盘面（v3）→ 误报「外部修改
+/// 冲突」逼 force（注记 ③「区间之前的点完全不受影响」被破坏，R6882 实机
+/// 复现 gateway log 543 行）。修复后：redo 消费条目时落写回凭证（盘面指纹
+/// + 施用时刻），预检指纹不等时先问凭证。
+#[tokio::test]
+async fn r882_rewind_redo_earlier_window_no_false_conflict() {
+    let (al, key, dir) = stage_sealed_git("r882a").await;
+    let ws = dir.path().join("ws");
+
+    // 1) rewind before user2 行（cut=2，保留 turn-1 两行）：盘面回 v2，
+    //    undo 条目入栈（drive P8-P10 同款 mode=before 语义）。
+    let out = al
+        .rewind_before_message(&key, 2, false, None)
+        .await
+        .unwrap();
+    assert_ne!(out["blocked"], true, "{out}");
+    assert_eq!(std::fs::read_to_string(ws.join("code.txt")).unwrap(), "v2");
+
+    // 2) redo：盘面回 v3、4 行回填，undo 条目被消费（索引不重建）。
+    let out = al.redo_rewind(&key).await.unwrap();
+    assert_ne!(out["blocked"], true, "{out}");
+    assert_eq!(std::fs::read_to_string(ws.join("code.txt")).unwrap(), "v3");
+
+    // 3) 修复点：rewind before user1 行（cut=0，drive P15-P17 同款）——
+    //    凭证豁免，不再要求 force。
+    let out = al
+        .rewind_before_message(&key, 0, false, None)
+        .await
+        .unwrap();
+    assert_ne!(
+        out["blocked"], true,
+        "redo 写回凭证必须豁免更早区间回退的误报冲突: {out}"
+    );
+    assert_eq!(std::fs::read_to_string(ws.join("code.txt")).unwrap(), "v1");
+
+    // 4) 闭环：redo-2 消费第 3 步的 undo 条目——盘面回 v3、行数回 4。
+    let out = al.redo_rewind(&key).await.unwrap();
+    assert_ne!(out["blocked"], true, "{out}");
+    assert_eq!(std::fs::read_to_string(ws.join("code.txt")).unwrap(), "v3");
+    let (_, total, _, _) = read_chat_log(&key, 100, None);
+    assert_eq!(total, 4, "redo-2 必须把 4 行对话原样回填");
+
+    delete_chat_log(&key);
+}
+
+/// 回归锁 B（JSON 快照形态）：同一序列走 JSON backend（R6882 实机复现的
+/// 生产形态）——forward_files 回放臂同样落凭证、同样豁免。
+#[tokio::test]
+async fn r882_rewind_redo_earlier_window_json_form() {
+    let (al, key, dir) = stage_sealed_json("r882b").await;
+    let ws = dir.path().join("ws");
+
+    let out = al
+        .rewind_before_message(&key, 2, false, None)
+        .await
+        .unwrap();
+    assert_ne!(out["blocked"], true, "{out}");
+    assert_eq!(std::fs::read_to_string(ws.join("code.txt")).unwrap(), "v2");
+
+    let out = al.redo_rewind(&key).await.unwrap();
+    assert_ne!(out["blocked"], true, "{out}");
+    assert_eq!(std::fs::read_to_string(ws.join("code.txt")).unwrap(), "v3");
+
+    let out = al
+        .rewind_before_message(&key, 0, false, None)
+        .await
+        .unwrap();
+    assert_ne!(out["blocked"], true, "JSON 形态凭证豁免必须同样生效: {out}");
+    assert_eq!(std::fs::read_to_string(ws.join("code.txt")).unwrap(), "v1");
+
+    let out = al.redo_rewind(&key).await.unwrap();
+    assert_ne!(out["blocked"], true, "{out}");
+    assert_eq!(std::fs::read_to_string(ws.join("code.txt")).unwrap(), "v3");
+    let (_, total, _, _) = read_chat_log(&key, 100, None);
+    assert_eq!(total, 4);
+
+    delete_chat_log(&key);
+}
+
+/// 回归锁 C（负例）：redo 之后外部真的改了同路径 → 盘面指纹 ≠ 凭证指纹
+/// → 豁免不成立，冲突照拦（凭证不得掩盖真外部漂移——本修复不弱化冲突面
+/// 语义的锚）。
+#[tokio::test]
+async fn r882_voucher_does_not_mask_real_external_drift() {
+    let (al, key, dir) = stage_sealed_git("r882c").await;
+    let ws = dir.path().join("ws");
+
+    let out = al
+        .rewind_before_message(&key, 2, false, None)
+        .await
+        .unwrap();
+    assert_ne!(out["blocked"], true, "{out}");
+    let out = al.redo_rewind(&key).await.unwrap();
+    assert_ne!(out["blocked"], true, "{out}");
+
+    // redo 之后的真外部修改（IDE 手改等）。
+    std::fs::write(ws.join("code.txt"), "v4-ext").unwrap();
+
+    let out = al
+        .rewind_before_message(&key, 0, false, None)
+        .await
+        .unwrap();
+    assert_eq!(out["blocked"], true, "真外部漂移必须照拦: {out}");
+    assert_eq!(out["reason"], "conflict");
+    let conflicts = out["conflicts"].as_array().unwrap();
+    assert!(
+        conflicts
+            .iter()
+            .any(|c| c["path"].as_str().unwrap().ends_with("code.txt")),
+        "冲突清单必须点名 code.txt: {out}"
+    );
+
+    // 零副作用：盘面保持外部内容、对话行不截。
+    assert_eq!(
+        std::fs::read_to_string(ws.join("code.txt")).unwrap(),
+        "v4-ext",
+        "被拒回退不得动盘面"
+    );
+    let (_, total, _, _) = read_chat_log(&key, 100, None);
+    assert_eq!(total, 4);
+
+    delete_chat_log(&key);
+}
+
+/// 回归锁 D（权威退位）：redo 之后新 turn 封印了同路径（新权威），随后
+/// 外部把盘面改回**恰好等于凭证指纹**的内容——begin 晚于 redo 施用时刻的
+/// 新封印是权威，凭证退位，不得按内容等值骗过豁免（at_ms 闸的存在性锚）。
+#[tokio::test]
+async fn r882_voucher_retires_when_newer_seal_declares_path() {
+    let (al, key, dir) = stage_sealed_json("r882d").await;
+    let ws = dir.path().join("ws");
+
+    let out = al
+        .rewind_before_message(&key, 2, false, None)
+        .await
+        .unwrap();
+    assert_ne!(out["blocked"], true, "{out}");
+    let out = al.redo_rewind(&key).await.unwrap();
+    assert_ne!(out["blocked"], true, "{out}");
+
+    // 新 turn-3 封印 code.txt=v4（间隔纪律：begin 时刻必须晚于 redo 施用
+    // 时刻——同 ms 落在闸的安全侧（不豁免），50ms 拉开保证语义成立）。
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let cp = al.attached_checkpoint().unwrap();
+    cp.begin(3, "turn 3");
+    cp.snapshot(&r840_modify("code.txt")).await;
+    std::fs::write(ws.join("code.txt"), "v4").unwrap();
+    cp.seal_turn(3);
+    r840_append(&key, "user", "turn 3 q", Some(3));
+    r840_append(&key, "assistant", "turn 3 a", None);
+
+    // 外部把盘面改回恰好等于 redo 凭证内容（v3）——指纹等值豁免若不
+    // 带 at_ms 权威闸，这里会被骗过。
+    std::fs::write(ws.join("code.txt"), "v3").unwrap();
+
+    let out = al
+        .rewind_before_message(&key, 0, false, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        out["blocked"], true,
+        "新封印声明同路径后凭证必须退位（内容等值不得骗豁免）: {out}"
+    );
+    assert_eq!(out["reason"], "conflict");
+
+    delete_chat_log(&key);
+}
+
+/// 回归锁 E（持久化 + 重载）：凭证落盘 redo_seal.json，store 重建（模拟
+/// 网关重启）后 load 分流不进 Checkpoint 解析、凭证继续生效；指纹等值闸
+/// 重载后依然强制。
+#[tokio::test]
+async fn r882_voucher_persists_across_store_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ws");
+    let cpstore = dir.path().join("cpstore");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("code.txt"), "v1").unwrap();
+
+    let al = AgentLoop::new(Box::new(R840NoopProvider), r840_config());
+    al.set_checkpoint_store(Arc::new(crate::checkpoint::CheckpointStore::new(
+        Some(cpstore.clone()),
+        root.clone(),
+    )));
+    assert_eq!(
+        al.attached_checkpoint().unwrap().backend(),
+        crate::checkpoint::CheckpointBackend::Json,
+        "无 .git → JSON backend"
+    );
+    let key = r840_uniq_key("r882e");
+    delete_chat_log(&key);
+
+    // 两轮密封摆法（同 stage_sealed_json，store 带 dir）。
+    let cp = al.attached_checkpoint().unwrap();
+    cp.begin(1, "turn 1");
+    cp.snapshot(&r840_modify("code.txt")).await;
+    std::fs::write(root.join("code.txt"), "v2").unwrap();
+    cp.seal_turn(1);
+    r840_append(&key, "user", "turn 1 q", Some(1));
+    r882_append_fc(&key, "turn 1 a", None, &[r840_modify("code.txt")]);
+    cp.begin(2, "turn 2");
+    cp.snapshot(&r840_modify("code.txt")).await;
+    std::fs::write(root.join("code.txt"), "v3").unwrap();
+    cp.seal_turn(2);
+    r840_append(&key, "user", "turn 2 q", Some(2));
+    r882_append_fc(&key, "turn 2 a", None, &[r840_modify("code.txt")]);
+
+    // rewind → redo → 凭证落盘。
+    let out = al
+        .rewind_before_message(&key, 2, false, None)
+        .await
+        .unwrap();
+    assert_ne!(out["blocked"], true, "{out}");
+    let out = al.redo_rewind(&key).await.unwrap();
+    assert_ne!(out["blocked"], true, "{out}");
+    let seal_path = cpstore.join("redo_seal.json");
+    assert!(seal_path.exists(), "redo_seal.json 必须落盘");
+
+    // 外部改写 → store 重建（模拟重启）→ 凭证从盘上加载但指纹不等 → 照拦。
+    std::fs::write(root.join("code.txt"), "v3-tampered").unwrap();
+    al.set_checkpoint_store(Arc::new(crate::checkpoint::CheckpointStore::new(
+        Some(cpstore.clone()),
+        root.clone(),
+    )));
+    let out = al
+        .rewind_before_message(&key, 0, false, None)
+        .await
+        .unwrap();
+    assert_eq!(out["blocked"], true, "重载后指纹等值闸必须依然强制: {out}");
+    assert_eq!(out["reason"], "conflict");
+
+    // 外部改写撤回（盘面回到 redo 凭证内容）→ 重载后的凭证豁免生效。
+    std::fs::write(root.join("code.txt"), "v3").unwrap();
+    let out = al
+        .rewind_before_message(&key, 0, false, None)
+        .await
+        .unwrap();
+    assert_ne!(
+        out["blocked"], true,
+        "重载后凭证豁免必须生效（注记 ③ 跨重启保持）: {out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("code.txt")).unwrap(),
+        "v1"
+    );
+
+    delete_chat_log(&key);
+}

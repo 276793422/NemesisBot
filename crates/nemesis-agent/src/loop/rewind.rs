@@ -80,9 +80,14 @@ fn kept_rows_fingerprint(rows: &[serde_json::Value]) -> String {
 /// R2 复评整改：路径在**当前盘面**的内容指纹（sha256 hex；缺席/读不出 =
 /// None 哨兵——deleted 臂路径的自然形态）。redo 自恢复面豁免判定的
 /// 「还栈时刻」锚点：还栈时记录、重试时对比，相等才豁免。
+///
+/// 读取走 `read_file_retry`（BUG-20261229-001）：redo 前向恢复刚写回的
+/// 文件，落 redo 写回凭证时立即读盘——Windows 上瞬时句柄会让单发读失败
+/// 被当成「缺席」，凭证指纹落 None、预检豁免闸失明；NotFound 仍即时
+/// None（真缺席语义不变），其余错误退避重试后再判。
 fn disk_fingerprint(root: &std::path::Path, rel: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(root.join(rel)).ok()?;
+    let bytes = nemesis_utils::fsutil::read_file_retry(root.join(rel)).ok()?;
     let mut h = Sha256::new();
     h.update(&bytes);
     Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
@@ -730,7 +735,10 @@ impl AgentLoop {
                 }
                 rels.sort();
                 for rel in rels {
-                    let content = std::fs::read(cp.root().join(&rel)).ok();
+                    // BUG-20261229-001：读的是 agent 刚写完的文件——瞬时句柄
+                    // 单发读失败会把 None 当删除臂（redo 从恢复翻成删除）；
+                    // NotFound 即时 None，其余错误退避重试后再判。
+                    let content = nemesis_utils::fsutil::read_file_retry(cp.root().join(&rel)).ok();
                     out.push((rel, content));
                 }
             }
@@ -1539,6 +1547,26 @@ impl AgentLoop {
 
         // R7：redo 全部生效——条目显式消费（不再回栈）。
         let entry = popped.consume();
+
+        // BUG-20261229-001：redo 写回凭证——被重做区间的封印条目已随更早
+        // 回退退役（redo 不重建索引，2026-11-25 用户裁决边界），前向恢复刚
+        // 写回的路径在索引里无活条目背书；更早区间再次 rewind 的冲突预检
+        // 会拿陈旧封印指纹把这份合法写回误判「外部修改」逼 force（注记 ③
+        // 「区间之前的点完全不受影响」被破坏，R6882 实机复现）。施用完成
+        // 时刻的盘面指纹落 store 凭证层（仅预检豁免证据，不重建索引）；
+        // 落盘失败只降级（凭证缺席=冲突预检维持既有拦截，安全侧），不影
+        // 响 redo 成败。
+        if (!written.is_empty() || !deleted.is_empty())
+            && let Some(cp) = self.attached_checkpoint()
+        {
+            let root = cp.root().to_path_buf();
+            let vouched = written
+                .iter()
+                .chain(deleted.iter())
+                .map(|p| (p.clone(), disk_fingerprint(&root, p)))
+                .collect();
+            cp.record_redo_seal(session_key, vouched);
+        }
 
         // BUG-20261205-003：redo 回填按 append 语义补账——回填写入走
         // truncate_chat_log_rows 原样重写，其差集只记「本次被删行」（redo

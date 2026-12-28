@@ -180,6 +180,39 @@ pub fn remove_file_resilient(file: impl AsRef<Path>) -> bool {
     }
 }
 
+/// 带退避重试的单文件读取；`NotFound` 不重试（真缺席是语义结果，立即返回），
+/// 其余错误（Windows 上刚写完的文件被 Defender/索引器瞬时持有句柄等）按
+/// 退避重试，耗尽后返回最后一次错误。
+///
+/// 「读自己刚写回的文件」的指纹/校验类调用点用本变体替代裸 `fs::read`：
+/// 单发读必胜的假设与删除侧同样不成立，读失败被当成「文件缺席」会把
+/// 合法自写内容误分类（BUG-20261229-001：redo 写回凭证落了 None 指纹，
+/// 冲突预检豁免闸失明又回到假冲突）。
+pub fn read_file_retry(file: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
+    let file = file.as_ref();
+    let mut last_err = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        match std::fs::read(file) {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+            Err(e) => {
+                tracing::debug!(
+                    file = %file.display(),
+                    attempt,
+                    error = %e,
+                    "[FsUtil] 文件读取失败，退避重试"
+                );
+                last_err = Some(e);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(BACKOFF_MS * (attempt as u64 + 1)));
+    }
+    match last_err {
+        Some(e) => Err(e),
+        None => Err(std::io::Error::other("read_file retry exhausted")),
+    }
+}
+
 /// [`remove_dir_all_retry`] 的异步包装。
 ///
 /// 同步实现的 `thread::sleep` 退避不能直接进 async 上下文（阻塞 executor

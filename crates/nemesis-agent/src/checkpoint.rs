@@ -362,7 +362,29 @@ struct Inner {
     cur: HashMap<Option<String>, Checkpoint>,
     /// per-session 首 touch 去重（与 cur 桶同键同生命周期）。
     seen: HashMap<Option<String>, HashSet<String>>,
+    /// BUG-20261229-001 redo 写回凭证：session_key → comparable_path →
+    /// 施用时刻盘面指纹 + 时刻。仅 `conflict_scan_scoped` 指纹比对消费
+    /// （窗口内最新封印 ≠ 现盘时先查凭证）；不参与索引/锚/恢复语义
+    /// （redo 不重建索引的 2026-11-25 裁决边界不动）。落盘 redo_seal.json
+    /// 单文件，load 重载。
+    redo_seals: HashMap<String, HashMap<String, RedoSealEntry>>,
 }
+
+/// redo 写回凭证条目（BUG-20261229-001）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct RedoSealEntry {
+    /// redo 前向恢复施用完成时刻该路径的盘面指纹（sha256 hex；None =
+    /// 删除臂的「缺席」态——凭证同样背书缺席）。
+    fp: Option<String>,
+    /// 施用完成时刻（epoch 毫秒）——凭证只豁免「最新封印早于 redo」的
+    /// 路径；其后新封印声明同路径 = 新封印是权威，凭证退位（防外部改回
+    /// 旧内容骗豁免）。
+    at_ms: i64,
+}
+
+/// redo 写回凭证落盘文件名（checkpoint 目录内与 turn-*.json 并列；
+/// load 按名分流，不进 Checkpoint 解析）。
+const REDO_SEAL_FILE: &str = "redo_seal.json";
 
 /// git 影子库后端句柄（非驻留化）。
 ///
@@ -570,6 +592,7 @@ impl CheckpointStore {
                 done: Vec::new(),
                 cur: HashMap::new(),
                 seen: HashMap::new(),
+                redo_seals: HashMap::new(),
             }),
             gc_hooks: Mutex::new(None),
             gc_gate: Mutex::new(None),
@@ -1833,6 +1856,21 @@ impl CheckpointStore {
             let Ok(bytes) = std::fs::read(&path) else {
                 continue;
             };
+            // BUG-20261229-001：redo 写回凭证单文件按名分流（不进 Checkpoint
+            // 解析——否则会被下方损坏镜像 warn 误报）。解析失败 = 凭证缺席
+            // （冲突预检维持既有拦截，安全侧），诚实留痕。
+            if path.file_name().and_then(|n| n.to_str()) == Some(REDO_SEAL_FILE) {
+                match serde_json::from_slice::<HashMap<String, HashMap<String, RedoSealEntry>>>(
+                    &bytes,
+                ) {
+                    Ok(m) => guard.redo_seals = m,
+                    Err(_) => warn!(
+                        file = %path.display(),
+                        "[checkpoint] redo 写回凭证解析失败，跳过（凭证缺席=冲突预检维持既有拦截，安全侧）"
+                    ),
+                }
+                continue;
+            }
             if let Ok(cp) = serde_json::from_slice::<Checkpoint>(&bytes) {
                 guard.done.push(cp);
             } else {
@@ -2113,10 +2151,13 @@ impl CheckpointStore {
 
     /// 路径的现盘内容 sha256 hex（safe_path 语义解析，拒 `..` 逃逸）。
     /// 文件不存在 / 读取失败 → None（=「封印时刻不在盘上」语义，与指纹
-    /// None 对齐比较）。
+    /// None 对齐比较）。读取走 `read_file_retry`（BUG-20261229-001）：
+    /// 冲突预检读的常是刚被恢复/写回的文件，Windows 瞬时句柄单发读失败
+    /// 会伪装成「不在盘」——NotFound 即时 None（真缺席），其余错误退避
+    /// 重试后再判。
     fn hash_on_disk(&self, path: &str) -> Option<String> {
         let abs = self.safe_path(path)?;
-        let bytes = std::fs::read(abs).ok()?;
+        let bytes = nemesis_utils::fsutil::read_file_retry(abs).ok()?;
         let mut h = Sha256::new();
         h.update(&bytes);
         Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
@@ -2139,6 +2180,78 @@ impl CheckpointStore {
     /// 修改，无法区分）→ 诚实入 unchecked_paths（可见、不冒充冲突）；
     /// target..reference 间已偏离 = 被回退区间内 agent 自己的变更，回退本
     /// 意如此，不算冲突。
+    /// BUG-20261229-001：记录 redo 前向恢复的写回凭证（per-session，键走
+    /// comparable 形态——与 `conflict_scan_scoped` 的比对键同源归一）。
+    ///
+    /// 背景：被重做区间的封印条目已随更早回退退役（redo 不重建索引，
+    /// 2026-11-25 用户裁决边界），前向恢复刚写回的路径在索引里无活条目
+    /// 背书；更早区间再次 rewind 的冲突预检会拿陈旧封印指纹把这份合法
+    /// 写回误判「外部修改」逼 force（注记 ③「区间之前的点完全不受影响」
+    /// 被破坏，R6882 实机复现）。本层只做预检的豁免证据层，不重建任何
+    /// 索引条目。落盘 redo_seal.json 单文件（原子写；解析/写失败 = 凭证
+    /// 缺席，冲突预检维持既有拦截 = 安全侧降级，不影响 redo 成败）。
+    pub fn record_redo_seal(&self, session: &str, vouched: Vec<(String, Option<String>)>) {
+        if vouched.is_empty() {
+            return;
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let merged: Vec<(String, RedoSealEntry)> = vouched
+            .into_iter()
+            .map(|(p, fp)| {
+                (
+                    self.comparable_path_form(&p),
+                    RedoSealEntry { fp, at_ms: now_ms },
+                )
+            })
+            .collect();
+        // 锁内合并 + 序列化快照，放锁后落盘（锁纪律：不带 inner 锁做 IO）。
+        let bytes = {
+            let mut guard = self.inner.lock();
+            let m = guard.redo_seals.entry(session.to_string()).or_default();
+            for (cmp, entry) in merged {
+                m.insert(cmp, entry);
+            }
+            serde_json::to_vec(&guard.redo_seals).ok()
+        };
+        let Some(bytes) = bytes else { return };
+        let Some(dir) = &self.dir else { return };
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let path = dir.join(REDO_SEAL_FILE);
+        if let Err(e) = nemesis_utils::write_file_atomic(&path.to_string_lossy(), &bytes, 0o600) {
+            warn!(
+                error = %e,
+                "[checkpoint] redo 写回凭证落盘失败（重启后凭证缺席，冲突预检维持既有拦截，安全侧）"
+            );
+        }
+    }
+
+    /// BUG-20261229-001 凭证豁免判定（`conflict_scan_scoped` 指纹比对专用）。
+    /// 四闸：①旧全局语义（rewind_session=None）不豁免——行为逐字节不变；
+    /// ②凭证在场且现盘指纹与其一致（含双缺席）；③窗口内最新封印声明条目
+    /// 的 begin 时刻早于 redo 施用时刻（其后新封印 = 新权威，凭证退位——
+    /// 防外部改回 redo 写回态骗豁免）；④封印时刻不可解析 = 保守不豁免。
+    fn redo_seal_vouches(
+        &self,
+        rewind_session: Option<&str>,
+        cmp: &str,
+        disk_fp: Option<&str>,
+        winner_begin_ms: Option<i64>,
+    ) -> bool {
+        let Some(rs) = rewind_session else {
+            return false;
+        };
+        let guard = self.inner.lock();
+        let Some(seal) = guard.redo_seals.get(rs).and_then(|m| m.get(cmp)) else {
+            return false;
+        };
+        if seal.fp.as_deref() != disk_fp {
+            return false;
+        }
+        matches!(winner_begin_ms, Some(w) if w < seal.at_ms)
+    }
+
     pub fn conflict_scan(&self, from_turn: usize) -> CheckpointConflictReport {
         self.conflict_scan_scoped(from_turn, None)
     }
@@ -2182,7 +2295,11 @@ impl CheckpointStore {
         // 两条声明：字面键下旧条目的陈旧指纹会把新 turn 的合法变更
         // 误报成「外部修改冲突」逼用户 force。指纹仍存原条目
         // （hash_on_disk 用原文读盘）。
-        let mut last_declared: Vec<(String, String, bool, Option<String>)> = Vec::new();
+        // 元组：(comparable键, 原路径, sealed, sealed指纹, 条目begin时刻ms)。
+        // begin_ms（BUG-20261229-001）用于 redo 写回凭证的权威闸——同路径
+        // 多条目时后写覆盖（all 按时序追加，最后一写即窗口内最新条目）。
+        let mut last_declared: Vec<(String, String, bool, Option<String>, Option<i64>)> =
+            Vec::new();
         // 其他会话声明的路径（保序去重；去重键走 comparable 形态，
         // BUG-20261110-047 同款归一——同文件双形态不得在 blocked 回执里
         // 重复出现两条）。
@@ -2261,11 +2378,14 @@ impl CheckpointStore {
                         .find(|f| f.path == p)
                         .and_then(|f| f.hash.clone());
                     let cmp = self.comparable_path_form(&p);
-                    if let Some(slot) = last_declared.iter_mut().find(|(lp, _, _, _)| lp == &cmp) {
+                    let begin_ms = checkpoint_begin_time(c).map(|t| t.timestamp_millis());
+                    if let Some(slot) = last_declared.iter_mut().find(|(lp, _, _, _, _)| lp == &cmp)
+                    {
                         slot.2 = c.sealed;
                         slot.3 = fp;
+                        slot.4 = begin_ms;
                     } else {
-                        last_declared.push((cmp, p, c.sealed, fp));
+                        last_declared.push((cmp, p, c.sealed, fp, begin_ms));
                     }
                 }
             }
@@ -2366,9 +2486,11 @@ impl CheckpointStore {
             };
         }
         report.other_session_paths = other_paths;
-        let declared: std::collections::HashSet<String> =
-            last_declared.iter().map(|(_, p, _, _)| p.clone()).collect();
-        for (_, path, sealed, sealed_hash) in last_declared {
+        let declared: std::collections::HashSet<String> = last_declared
+            .iter()
+            .map(|(_, p, _, _, _)| p.clone())
+            .collect();
+        for (cmp, path, sealed, sealed_hash, seal_ms) in last_declared {
             if !sealed {
                 report.unchecked_paths.push(path);
                 continue;
@@ -2382,6 +2504,16 @@ impl CheckpointStore {
             match self.hash_on_disk(&path) {
                 Some(cur_hash) if cur_hash == expected => {} // 干净
                 cur => {
+                    // BUG-20261229-001：redo 写回凭证豁免——redo 不重建索引
+                    // （2026-11-25 用户裁决边界），被重做区间已退役条目的合法
+                    // 写回在索引里无活条目背书；redo 成功时落了凭证（盘面指纹
+                    // + 施用时刻），指纹一致且窗口内最新封印早于 redo 施用 =
+                    // 这份盘面是 redo 自己写的，不是外部漂移（对齐 redo 侧
+                    // redo_partial_written 的指纹相等豁免先例）。四闸任一不
+                    // 满足 = 落回既有冲突判定（安全侧）。
+                    if self.redo_seal_vouches(rewind_session, &cmp, cur.as_deref(), seal_ms) {
+                        continue;
+                    }
                     report.conflicts.push(CheckpointConflict {
                         path,
                         expected_hash: expected,
