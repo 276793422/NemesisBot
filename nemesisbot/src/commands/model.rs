@@ -609,12 +609,18 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
             // Add to model list
             // BUG-20261228-091：顶层 null 升格（044 口径）；标量 loud 拒
             // （此前静默跳过整个 mutate 块并照常打印 Model added=假成功）。
+            // BUG-20261228-095：单次原子写——此前 model_list 与 agents.defaults
+            // 两次独立落盘（+auto-default 第三次），形状拒/失败留半写状态。
             if cfg.is_null() {
                 cfg = serde_json::json!({});
             }
-            if let Some(obj) = cfg.as_object_mut() {
-                if let Some(models) = obj.get_mut("model_list") {
-                    if let Some(arr) = models.as_array_mut() {
+            {
+                let obj = cfg.as_object_mut().ok_or_else(|| {
+                    anyhow::anyhow!("config.json 顶层不是 JSON 对象（写拒绝，文件未动）")
+                })?;
+                match obj.get_mut("model_list") {
+                    Some(models) if models.is_array() => {
+                        let arr = models.as_array_mut().expect("is_array checked above");
                         // Check for duplicate and warn
                         let existing = arr
                             .iter()
@@ -654,33 +660,73 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
                         arr.retain(|m| m.get("model").and_then(|v| v.as_str()) != Some(&model));
                         arr.push(entry);
                     }
-                } else {
-                    obj.insert("model_list".to_string(), serde_json::json!([entry]));
-                }
-
-                // Set as default if requested
-                if default {
-                    // Set agents.defaults.llm so get_effective_llm picks it up.
-                    // Only set the alias (part after '/') as the default model,
-                    // matching Go's behavior. Go does NOT set a top-level default_model field.
-                    let alias = model.split('/').next_back().unwrap_or(&model).to_string();
-                    let agents = obj.entry("agents").or_insert_with(|| serde_json::json!({}));
-                    if let Some(agents_obj) = agents.as_object_mut() {
-                        let defaults = agents_obj
-                            .entry("defaults")
-                            .or_insert_with(|| serde_json::json!({}));
-                        if let Some(defaults_obj) = defaults.as_object_mut() {
-                            defaults_obj
-                                .insert("llm".to_string(), serde_json::Value::String(alias));
+                    Some(models) => {
+                        // BUG-20261228-095：model_list 段 null 升格；其余非数组
+                        // 形态 loud 拒（此前静默丢弃整个条目并照常报成功）。
+                        if models.is_null() {
+                            *models = serde_json::json!([entry]);
+                        } else {
+                            anyhow::bail!(
+                                "config.json 的 model_list 段不是数组（写拒绝，文件未动）"
+                            );
                         }
+                    }
+                    None => {
+                        obj.insert("model_list".to_string(), serde_json::json!([entry]));
                     }
                 }
 
-                // 统一原子写入。
-                write_config_atomic(&cfg_path, &cfg)?;
-            } else {
-                anyhow::bail!("config.json 顶层不是 JSON 对象（写拒绝，文件未动）");
+                // Set as default if requested（与模型条目同一次落盘）。
+                // Set agents.defaults.llm so get_effective_llm picks it up.
+                // Only set the alias (part after '/') as the default model,
+                // matching Go's behavior. Go does NOT set a top-level default_model field.
+                let alias = model.split('/').next_back().unwrap_or(&model).to_string();
+                if default {
+                    set_raw_default_llm(obj, &alias)?;
+                }
             }
+
+            // Auto-default 判定（在已变更的 cfg 上、落盘前算，决策与写入
+            // 同一次落盘）：if this is the only model and no default is set,
+            // automatically make it the default (matches user expectation).
+            let mut auto_default: Option<String> = None;
+            let mut auto_default_note: Option<String> = None;
+            if !default {
+                let model_count = cfg
+                    .get("model_list")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let current_default = nemesis_config::resolve_default_llm_ref(Some(&cfg));
+                if model_count == 1 && current_default.is_empty() {
+                    if is_image_entry {
+                        // 守卫①b：图像协议条目不自动坐默认对话模型槽（唯一消费点
+                        // = generate_image 工具），诚实打印而非悄悄写 agents.defaults.llm。
+                        auto_default_note = Some(
+                            "  Note: 'images-openai' 协议条目不自动设为默认对话模型（仅供 generate_image 工具消费）"
+                                .to_string(),
+                        );
+                    } else if !nemesis_types::capability::is_conversation_role(&entry_role) {
+                        // 守卫①b：utility/classifier 条目同样不自动坐槽。
+                        auto_default_note = Some(format!(
+                            "  Note: role '{}' 条目不自动设为默认对话模型（杂务消费走 agents.small_model）",
+                            entry_role
+                        ));
+                    } else {
+                        auto_default =
+                            Some(model.split('/').next_back().unwrap_or(&model).to_string());
+                    }
+                }
+            }
+            if let Some(alias) = &auto_default {
+                let obj = cfg.as_object_mut().ok_or_else(|| {
+                    anyhow::anyhow!("config.json 顶层不是 JSON 对象（写拒绝，文件未动）")
+                })?;
+                set_raw_default_llm(obj, alias)?;
+            }
+
+            // 统一原子写入（模型条目 + 默认槽一次落盘）。
+            write_config_atomic(&cfg_path, &cfg)?;
 
             println!("Model added: {}", model);
             // 档位提示（2026-11-28 检测退役）：auto/缺席统一直落 big，
@@ -695,57 +741,16 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
                 // default），运行中 gateway 需重启或重新设默认才应用——消费
                 // 时机提示对齐 `agent set`（agent.rs）与 `model set-stream` 同款。
                 println!("Restart agent/gateway to apply changes.");
-            } else {
-                // Auto-default: if this is the only model and no default is set,
-                // automatically make it the default (matches user expectation).
-                let model_count = cfg
-                    .get("model_list")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                let current_default = nemesis_config::resolve_default_llm_ref(Some(&cfg));
-                if model_count == 1 && current_default.is_empty() {
-                    if is_image_entry {
-                        // 守卫①b：图像协议条目不自动坐默认对话模型槽（唯一消费点
-                        // = generate_image 工具），诚实打印而非悄悄写 agents.defaults.llm。
-                        println!(
-                            "  Note: 'images-openai' 协议条目不自动设为默认对话模型（仅供 generate_image 工具消费）"
-                        );
-                    } else if !nemesis_types::capability::is_conversation_role(&entry_role) {
-                        // 守卫①b：utility/classifier 条目同样不自动坐槽。
-                        println!(
-                            "  Note: role '{}' 条目不自动设为默认对话模型（杂务消费走 agents.small_model）",
-                            entry_role
-                        );
-                    } else {
-                        // Auto-set as default
-                        let alias = model.split('/').next_back().unwrap_or(&model).to_string();
-                        if let Some(obj) = cfg.as_object_mut() {
-                            let agents =
-                                obj.entry("agents").or_insert_with(|| serde_json::json!({}));
-                            if let Some(agents_obj) = agents.as_object_mut() {
-                                let defaults = agents_obj
-                                    .entry("defaults")
-                                    .or_insert_with(|| serde_json::json!({}));
-                                if let Some(defaults_obj) = defaults.as_object_mut() {
-                                    defaults_obj.insert(
-                                        "llm".to_string(),
-                                        serde_json::Value::String(alias.clone()),
-                                    );
-                                }
-                            }
-                            // 统一原子写入。
-                            write_config_atomic(&cfg_path, &cfg)?;
-                        }
-                        println!(
-                            "Auto-set as default model (only model configured): {}",
-                            alias
-                        );
-                        // BUG-20261228-085：同 `--default` 显式臂——运行中
-                        // gateway 不热换主模型，补消费时机提示。
-                        println!("Restart agent/gateway to apply changes.");
-                    }
-                }
+            } else if let Some(note) = auto_default_note {
+                println!("{note}");
+            } else if let Some(alias) = auto_default {
+                println!(
+                    "Auto-set as default model (only model configured): {}",
+                    alias
+                );
+                // BUG-20261228-085：同 `--default` 显式臂——运行中
+                // gateway 不热换主模型，补消费时机提示。
+                println!("Restart agent/gateway to apply changes.");
             }
 
             // 保存时轻校验（WSAPI models.add 同源，probe_model_entry
@@ -1863,6 +1868,38 @@ fn write_config_atomic(cfg_path: &Path, cfg: &serde_json::Value) -> anyhow::Resu
         .map_err(|e| anyhow::anyhow!("序列化 config 失败: {e}"))?;
     nemesis_utils::write_file_atomic(&cfg_path.to_string_lossy(), body.as_bytes(), 0o600)
         .map_err(anyhow::Error::msg)
+}
+
+/// 裸 JSON 写 agents.defaults.llm（model add 默认槽唯一写点）。
+/// BUG-20261228-095：agents/defaults 段 null 升格，非对象 loud 拒——
+/// 此前 if-let 链在非对象形状下静默跳过 default 写并照常报成功。
+fn set_raw_default_llm(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    alias: &str,
+) -> anyhow::Result<()> {
+    let agents = obj
+        .entry("agents".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if agents.is_null() {
+        *agents = serde_json::json!({});
+    }
+    let agents_obj = agents.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!("config.json 的 agents 段不是 JSON 对象（写拒绝，文件未动）")
+    })?;
+    let defaults = agents_obj
+        .entry("defaults".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if defaults.is_null() {
+        *defaults = serde_json::json!({});
+    }
+    let defaults_obj = defaults.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!("config.json 的 agents.defaults 段不是 JSON 对象（写拒绝，文件未动）")
+    })?;
+    defaults_obj.insert(
+        "llm".to_string(),
+        serde_json::Value::String(alias.to_string()),
+    );
+    Ok(())
 }
 
 /// 条目引用匹配谓词（model CLI 单一真相源）：`update_model_entry`

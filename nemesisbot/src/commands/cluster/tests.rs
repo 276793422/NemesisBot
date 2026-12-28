@@ -3231,27 +3231,32 @@ mod wave_c {
     }
 
     // ---------------------------------------------------------------------
-    // Token Revoke：非对象 JSON 跳过写回 / 只读写失败向上传播
+    // Token Revoke：非对象 JSON loud 拒（写拒绝，文件未动）/ 只读写失败向上传播
     // ---------------------------------------------------------------------
 
-    /// 配置是合法 JSON 但不是 object（数组）→ as_object_mut None → 不写回，
-    /// run 正常 Ok 且文件字节不变。
+    /// 配置是合法 JSON 但不是 object（数组）→ 形状闸 loud 拒，
+    /// Err 且文件字节不变（BUG-20261228-095：原「跳过写回返回 Ok」= 假成功）。
     #[tokio::test]
-    async fn wave_c_token_revoke_non_object_json_skips_writeback() {
+    async fn wave_c_token_revoke_non_object_json_rejected_untouched() {
         let _guard = crate::GLOBAL_STATE_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let th = temp_home_env();
         let cfg_path = crate::common::cluster_config_path(&th.home);
         std::fs::write(&cfg_path, "[]").unwrap();
-        run(
+        let err = run(
             ClusterAction::Token {
                 action: TokenAction::Revoke,
             },
             false,
         )
         .await
-        .unwrap();
+        .expect_err("non-object json must be rejected loudly");
+        assert!(
+            err.to_string().contains("顶层不是 JSON 对象")
+                && err.to_string().contains("写拒绝，文件未动"),
+            "err: {err}"
+        );
         assert_eq!(
             std::fs::read_to_string(&cfg_path).unwrap(),
             "[]",
@@ -3294,13 +3299,13 @@ mod wave_c {
     }
 
     // ---------------------------------------------------------------------
-    // Enable / Disable / Start / Stop：null 配置（解析成功但非 object）
-    // → 前置检查取默认继续 → update_cluster_config as_object_mut None
-    // → 不写回、不报错（与坏 JSON 的 Err 传播相对的第三种形态）
+    // Enable / Disable / Start / Stop：null 配置 → 顶层升格为对象后正常
+    // 走开关写点（BUG-20261228-095：null 升格是 044 口径的合法形态，
+    // 不再静默 no-op；写完后 enabled=false 且自动生成 token）
     // ---------------------------------------------------------------------
 
     #[tokio::test]
-    async fn wave_c_enable_disable_start_stop_null_json_is_noop_success() {
+    async fn wave_c_enable_disable_start_stop_null_json_upgrades_to_object() {
         let _guard = crate::GLOBAL_STATE_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -3313,19 +3318,34 @@ mod wave_c {
         run(ClusterAction::Start, false).await.unwrap();
         run(ClusterAction::Stop, false).await.unwrap();
 
+        let cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(
+            cfg.is_object(),
+            "null config must be upgraded to an object, got: {cfg}"
+        );
         assert_eq!(
-            std::fs::read_to_string(&cfg_path).unwrap(),
-            "null",
-            "non-object config must never be rewritten"
+            cfg.get("enabled").and_then(|v| v.as_bool()),
+            Some(false),
+            "四连跑后开关必须落在 disabled"
+        );
+        assert!(
+            !cfg.get("token")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .is_empty(),
+            "enable 的自动 token 生成必须落盘"
         );
     }
 
     // ---------------------------------------------------------------------
-    // update_*_config 直测：非对象 JSON 与只读文件的错误传播臂
+    // update_*_config 直测：非对象 JSON loud 拒与只读文件的错误传播臂
     // ---------------------------------------------------------------------
 
+    /// BUG-20261228-095：主配置顶层非对象 → loud 拒且文件字节原样
+    /// （原「静默跳过返回 Ok」= 假成功缺陷钉，已翻转为错误契约）。
     #[test]
-    fn wc_update_main_config_non_object_json_leaves_file_untouched() {
+    fn wc_update_main_config_non_object_json_rejected_untouched() {
         let tmp = TempDir::new().unwrap();
         let home = make_home(&tmp);
         let cfg_path = crate::common::config_path(&home);
@@ -3333,7 +3353,13 @@ mod wave_c {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(&cfg_path, "[]").unwrap();
-        update_main_config_cluster(&home, true).unwrap();
+        let err = update_main_config_cluster(&home, true)
+            .expect_err("non-object main config must be rejected loudly");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("顶层不是 JSON 对象") && msg.contains("写拒绝，文件未动"),
+            "err: {msg}"
+        );
         assert_eq!(
             std::fs::read_to_string(&cfg_path).unwrap(),
             "[]",

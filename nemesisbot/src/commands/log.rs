@@ -136,7 +136,7 @@ fn read_logging_config(cfg_path: &std::path::Path) -> Result<serde_json::Value> 
         // BUG-20261123-038 同族：`"logging": "x"`/`[]` 等非对象段不回传——
         // 回传会让 cmd_llm_* 的 `logging["llm"] = ...` 补建 IndexMut panic。
         // 非对象段落默认段（读侧收敛）：写回 write_logging_config 时自愈
-        // 覆盖坏段（写侧 as_object_mut 臂对非对象主配置本就不写键）。
+        // 覆盖坏段（写侧对非对象主配置 loud 拒，BUG-20261228-095）。
         Ok(match cfg.get("logging") {
             Some(v) if v.is_object() => {
                 // BUG-20261201-112：对象段缺 general/llm 键时补默认段——
@@ -190,7 +190,9 @@ fn default_logging_config() -> serde_json::Value {
     })
 }
 
-/// Persist the logging section back into config.json.
+/// Persist the logging section back into config.json. BUG-20261228-095：
+/// 顶层 null 升格；非对象 loud 拒——此前 if-let 静默跳过写键却照常重写
+/// 文件并返回 Ok（「已启用/已禁用」假成功）。
 fn write_logging_config(cfg_path: &std::path::Path, logging: &serde_json::Value) -> Result<()> {
     let mut cfg: serde_json::Value = if cfg_path.exists() {
         let data = nemesis_utils::fsutil::read_config_string(cfg_path)?;
@@ -198,10 +200,13 @@ fn write_logging_config(cfg_path: &std::path::Path, logging: &serde_json::Value)
     } else {
         serde_json::json!({})
     };
-
-    if let Some(obj) = cfg.as_object_mut() {
-        obj.insert("logging".to_string(), logging.clone());
+    if cfg.is_null() {
+        cfg = serde_json::json!({});
     }
+    let obj = cfg
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("config.json 顶层不是 JSON 对象（写拒绝，文件未动）"))?;
+    obj.insert("logging".to_string(), logging.clone());
 
     let dir = cfg_path.parent().unwrap();
     let _ = std::fs::create_dir_all(dir);

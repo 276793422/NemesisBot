@@ -304,6 +304,48 @@ async fn agt_config_save_fails_when_config_dir_is_file() {
     assert!(err.contains("failed to create config dir"), "err: {err}");
 }
 
+// BUG-20261228-095（BUG-20261120-027 族）：config.save 载荷非对象
+// （数组/标量/布尔/null）→ loud 拒且存量 config.cluster.json 字节原样
+// （原「防御臂保持旧整体替换语义」= 整档覆盖假成功）。
+
+#[tokio::test]
+async fn r6823_config_save_non_object_payload_rejected_and_file_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = agt_make_ctx(&dir, None, None, None);
+    let path = cluster_config_path(ctx.workspace.as_deref().unwrap());
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let existing = r#"{"enabled": true, "port": 11949, "roaming": {"enabled": true}}"#;
+    std::fs::write(&path, existing).unwrap();
+
+    for payload in [
+        serde_json::json!([]),
+        serde_json::json!("str"),
+        serde_json::json!(5),
+        serde_json::json!(true),
+        serde_json::json!(null),
+    ] {
+        let res = ClusterHandler::new()
+            .handle_cmd("config.save", Some(payload.clone()), &ctx)
+            .await;
+        assert!(
+            res.is_err(),
+            "payload={payload}: non-object payload must be rejected, got {res:?}"
+        );
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("must be a JSON object"),
+            "payload={payload} err: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            existing,
+            "payload={payload}: 拒绝后存量文件字节原样"
+        );
+    }
+}
+
 // tasks.list / tasks.detail：空聚合 / 终态标签 / duration Null
 
 #[tokio::test]

@@ -581,11 +581,13 @@ fn cmd_rules_remove(
     index: usize,
 ) -> Result<()> {
     if !VALID_RULE_TYPES.contains(&rule_type) {
-        println!(
-            "Invalid rule type: {}. Valid types: {:?}",
-            rule_type, VALID_RULE_TYPES
+        // BUG-20261228-095（059 族）：自称 Error 却 Ok(())=退码假成功，
+        // 与 cmd_rules_add 同形态。
+        anyhow::bail!(
+            "Invalid rule type '{}'. Valid types: {:?}",
+            rule_type,
+            VALID_RULE_TYPES
         );
-        return Ok(());
     }
 
     let Some(section) = section_name_for_type(rule_type) else {
@@ -629,11 +631,13 @@ fn cmd_rules_test(
     resource: Option<&str>,
 ) -> Result<()> {
     if !VALID_RULE_TYPES.contains(&rule_type) {
-        println!(
-            "Invalid rule type: {}. Valid types: {:?}",
-            rule_type, VALID_RULE_TYPES
+        // BUG-20261228-095（059 族）：自称 Error 却 Ok(())=退码假成功，
+        // 与 cmd_rules_add 同形态。
+        anyhow::bail!(
+            "Invalid rule type '{}'. Valid types: {:?}",
+            rule_type,
+            VALID_RULE_TYPES
         );
-        return Ok(());
     }
     let valid_ops = valid_operations_for_type(rule_type);
     if !valid_ops.contains(&operation) {
@@ -951,6 +955,15 @@ fn cmd_chains_add(
     );
     let _cfg_serial = nemesis_config::config_write_lock();
     let mut cfg = read_rules_config(security_cfg)?;
+    // BUG-20261228-095（084 族）：顶层 null 升格；标量/数组 loud 拒——
+    // 此前 `cfg["chains"] = ...` 对非对象顶层 IndexMut panic（退码 101）。
+    if cfg.is_null() {
+        cfg = serde_json::json!({});
+    }
+    anyhow::ensure!(
+        cfg.is_object(),
+        "config.security.json 顶层不是 JSON 对象（写拒绝，文件未动）"
+    );
     let entry = serde_json::json!({
         "tool": tool,
         "resource": resource,

@@ -436,7 +436,11 @@ fn test_cmd_rules_remove_invalid_type() {
     let path = dir.join("config.security.json");
     write_rules_config(&path, &default_security_config()).unwrap();
 
-    cmd_rules_remove(&path, "invalid_type", "read", 0).unwrap();
+    // BUG-20261228-095（059 族）：非法类型必须 loud 拒（与 cmd_rules_add
+    // 同文案），不得 println 后 Ok(()) 退码 0 假成功。
+    let err = cmd_rules_remove(&path, "invalid_type", "read", 0)
+        .expect_err("invalid rule type must be rejected loudly");
+    assert!(err.to_string().contains("Invalid rule type"), "err: {err}");
 }
 
 #[test]
@@ -497,7 +501,10 @@ fn test_cmd_rules_test_invalid_type() {
     let tmp = tempfile::TempDir::new().unwrap();
     let path = tmp.path().join("config.security.json");
     write_rules_config(&path, &default_security_config()).unwrap();
-    cmd_rules_test(&path, "invalid", "read", "test", None).unwrap();
+    // BUG-20261228-095（059 族）：与 remove/add 同文案 loud 拒。
+    let err = cmd_rules_test(&path, "invalid", "read", "test", None)
+        .expect_err("invalid rule type must be rejected loudly");
+    assert!(err.to_string().contains("Invalid rule type"), "err: {err}");
 }
 
 #[test]
@@ -1327,14 +1334,18 @@ async fn test_s11b_run_enable_disable_insert_missing_sections() {
         .unwrap_or_else(|e| e.into_inner());
     let th = s11b_temp_home_env();
     let cfg_path = crate::common::config_path(&th.home);
-    // 实测行为：security 段缺失会补插；agents 段整体缺失时【不】补插
-    // （外层 if let 无 else），restrict_to_workspace 维持未写。
+    // BUG-20261228-095 统一形态：security 与 agents 段缺失都经
+    // entry().or_insert_with 补插（enable 需写 agents.defaults.restrict；
+    // 旧「不补插」是 091 前 if-let 形态的副产品，非设计契约）。
     std::fs::write(&cfg_path, "{}").unwrap();
     run(SecurityAction::Enable, false).await.unwrap();
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
     assert_eq!(v["security"]["enabled"], true);
-    assert!(v.get("agents").is_none(), "agents 段缺失时不补插（现状）");
+    assert_eq!(
+        v["agents"]["defaults"]["restrict_to_workspace"], false,
+        "agents 段缺失时补插 defaults.restrict_to_workspace"
+    );
     // agents 段存在但无 defaults → 走 defaults 补插分支
     std::fs::write(&cfg_path, r#"{"agents": {}}"#).unwrap();
     run(SecurityAction::Enable, false).await.unwrap();
@@ -2071,25 +2082,36 @@ mod wave_c {
 
     #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
     #[tokio::test]
-    async fn wc_run_enable_non_object_main_config_is_silent_noop_for_main_file() {
+    async fn wc_run_enable_non_object_main_config_is_loud_no_seed() {
         let _guard = crate::GLOBAL_STATE_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let th = s11b_temp_home_env();
         let cfg_path = crate::common::config_path(&th.home);
-        // 合法 JSON 但顶层是数组：as_object_mut() 为 None → security 段插入被
-        // 静默跳过且不回写主文件；默认 security 配置照常播种（现状钉住）。
+        // 合法 JSON 但顶层是数组：BUG-20261228-095 起形状闸 loud 拒
+        // （写拒绝，文件未动），与 corrupt-config 邻臂同一半初始化不变量：
+        // 主配置形状不合法时不得播种默认 security 配置。
         std::fs::write(&cfg_path, "[1, 2]").unwrap();
         let sec_cfg = crate::common::security_config_path(&th.home);
 
-        run(SecurityAction::Enable, false).await.unwrap();
+        let err = run(SecurityAction::Enable, false)
+            .await
+            .expect_err("非对象主配置必须 loud 拒");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("顶层不是 JSON 对象") && msg.contains("写拒绝，文件未动"),
+            "err: {msg}"
+        );
 
         assert_eq!(
             std::fs::read_to_string(&cfg_path).unwrap().trim(),
             "[1, 2]",
             "非对象主配置不被改写"
         );
-        assert!(sec_cfg.exists(), "默认 security 配置照常播种");
+        assert!(
+            !sec_cfg.exists(),
+            "主配置形状拒绝时不得播种默认 security 配置"
+        );
     }
 
     #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
@@ -2352,12 +2374,12 @@ mod r10_arcs {
         cmd_rules_test(&path, "file", "read", "*.txt", None).expect("槽对象 → 无数组可比对 → Ok");
     }
 
-    /// config.json 是顶层数组时 Disable：as_object_mut 失败 → 整段编辑跳过、
-    /// 不回写主配置、也不创建 security 配置（Disable 与 Enable 不同，后者
-    /// 会补默认 security cfg）。
+    /// config.json 是顶层数组时 Disable：BUG-20261228-095（091 漏网补齐）
+    /// 后 loud 拒（「写拒绝，文件未动」），字节原样、也不创建 security 配置
+    /// （Disable 不负责补建 security 配置——那是 Enable 的职责）。
     #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
     #[tokio::test]
-    async fn r10_disable_top_level_array_config_skips_edit_without_writes() {
+    async fn r10_disable_top_level_array_config_is_loud_untouched() {
         let _guard = crate::GLOBAL_STATE_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -2366,14 +2388,19 @@ mod r10_arcs {
         std::fs::write(&cfg_path, "[1,2]").unwrap();
         let sec_cfg = crate::common::security_config_path(&th.home);
 
-        run(SecurityAction::Disable, false)
+        let err = run(SecurityAction::Disable, false)
             .await
-            .expect("非对象主配置 → 跳过编辑 → Ok");
+            .expect_err("非对象主配置 → loud 拒，文件未动");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("顶层不是 JSON 对象") && msg.contains("写拒绝，文件未动"),
+            "err: {msg}"
+        );
 
         assert_eq!(
             std::fs::read_to_string(&cfg_path).unwrap(),
             "[1,2]",
-            "非对象主配置必须原样保留"
+            "拒绝后主配置字节原样"
         );
         assert!(
             !sec_cfg.exists(),
@@ -2941,29 +2968,37 @@ mod cov_sec {
         .unwrap();
     }
 
-    /// Enable：主配置是 JSON 数组（非对象）→ as_object_mut None 收口；
-    /// Disable：主配置无 agents 键 → if-let 空收口。
+    /// Enable：主配置是 JSON 数组（非对象）→ BUG-20261228-095 loud 拒且
+    /// 字节原样；Disable：对象形态 → 关开关并补插 agents.defaults.restrict。
     #[tokio::test]
     async fn cov_enable_disable_armory_of_non_object_and_missing_agents() {
         let _guard = crate::GLOBAL_STATE_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let th = cov_temp_home();
-        // 数组形态主配置 → Enable 走非对象收口（写段整体跳过）。
-        std::fs::write(crate::common::config_path(&th.home), "[1,2,3]").unwrap();
-        run(SecurityAction::Enable, false).await.unwrap();
-        // 对象形态但无 agents 键 → Disable 走 agents 缺席收口。
-        std::fs::write(
-            crate::common::config_path(&th.home),
-            r#"{"security": {"enabled": true}}"#,
-        )
-        .unwrap();
+        // 数组形态主配置 → Enable loud 拒（写拒绝，文件未动）。
+        let cfg_path = crate::common::config_path(&th.home);
+        std::fs::write(&cfg_path, "[1,2,3]").unwrap();
+        let err = run(SecurityAction::Enable, false)
+            .await
+            .expect_err("非对象主配置 → loud 拒");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("顶层不是 JSON 对象") && msg.contains("写拒绝，文件未动"),
+            "err: {msg}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            "[1,2,3]",
+            "拒绝后主配置字节原样"
+        );
+        // 对象形态 → Disable 照常关开关（agents 段缺失时补插 restrict=true）。
+        std::fs::write(&cfg_path, r#"{"security": {"enabled": true}}"#).unwrap();
         run(SecurityAction::Disable, false).await.unwrap();
-        let cfg: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(crate::common::config_path(&th.home)).unwrap(),
-        )
-        .unwrap();
+        let cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert_eq!(cfg["security"]["enabled"], false);
+        assert_eq!(cfg["agents"]["defaults"]["restrict_to_workspace"], true);
     }
 
     /// Audit Show / Denied：audit_chain.jsonl 落成目录 → read_to_string
@@ -3220,6 +3255,40 @@ fn test_cmd_chains_empty_file_is_functionally_off() {
     cmd_chains_list(&path).unwrap();
     cmd_chains_test(&path, "web_fetch", "", "human", "web").unwrap();
     assert!(read_chains(&path).unwrap().is_empty());
+}
+
+// BUG-20261228-095（BUG-20261228-084 族）：chains add 顶层标量/数组
+// → loud 拒不得 IndexMut panic；顶层 null → 升格后正常落链条。
+#[test]
+fn r6823_chains_add_non_object_top_level_rejected_not_panic() {
+    for raw in ["[]", r#""str""#, "5"] {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.security.json");
+        std::fs::write(&path, raw).unwrap();
+        let res = cmd_chains_add(&path, "web_fetch", "", "human", "web", "c");
+        let err = res.expect_err("非对象顶层必须 loud 拒（不得 IndexMut panic）");
+        assert!(
+            err.to_string().contains("顶层不是 JSON 对象")
+                && err.to_string().contains("写拒绝，文件未动"),
+            "raw={raw} err: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            raw,
+            "拒绝后文件字节原样"
+        );
+    }
+}
+
+#[test]
+fn r6823_chains_add_null_top_level_upgrades_and_appends() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("config.security.json");
+    std::fs::write(&path, "null").unwrap();
+    cmd_chains_add(&path, "web_fetch", "", "human", "web", "c").unwrap();
+    let chains = read_chains(&path).unwrap();
+    assert_eq!(chains.len(), 1, "null 顶层升格后链条必须落盘");
+    assert_eq!(chains[0]["tool"], "web_fetch");
 }
 
 // ---- （#38）parse_chains：空 tool 条目 loud 跳过 + 字段映射 ----

@@ -4740,9 +4740,10 @@ mod n6_role {
 
 // ===========================================================================
 // cov-m4：吃剩的离线可达臂——add 的坏 stream 拒绝/无斜杠别名/图像与
-// 杂务角色守卫提示/无 key 验证未执行、agents.defaults 非对象收口、
-// SetStream/SetCompactContext 全臂、Probe 图像条目拒绝、list 的别名
-// 回落与钳制打印、price-tier 解析错误臂、阶梯价自定义条目 list 显示。
+// 杂务角色守卫提示/无 key 验证未执行、agents.defaults 非对象 loud 拒
+// （BUG-20261228-095）、SetStream/SetCompactContext 全臂、Probe 图像条目
+// 拒绝、list 的别名回落与钳制打印、price-tier 解析错误臂、阶梯价自定义
+// 条目 list 显示。
 // ===========================================================================
 #[cfg(windows)] // Windows-form CLI tests (Linux nightly: excluded, sweep)
 mod cov_m4 {
@@ -4894,14 +4895,147 @@ mod cov_m4 {
         );
     }
 
-    /// agents.defaults 存在但非对象 → --default 写槽静默收口（不炸）。
+    /// agents.defaults 存在但非对象 → BUG-20261228-095 起 loud 拒且
+    /// 整个 add 不落盘（原「--default 写槽静默收口但条目照常落盘」
+    /// = 部分成功假象，缺陷钉已翻转为错误契约）。
     #[tokio::test]
-    async fn cov_add_default_with_non_object_defaults_is_noop() {
+    async fn cov_add_default_with_non_object_defaults_is_loud() {
         let _guard = lock();
         let th = s11b_temp_home_env();
         s11b_write_cfg(
             &th.home,
             serde_json::json!({"model_list": [], "agents": {"defaults": "oops"}}),
+        );
+        let cfg_path = crate::common::config_path(&th.home);
+        let before = std::fs::read_to_string(&cfg_path).unwrap();
+        let err = run(
+            ModelAction::Add {
+                model: Some("openai/gpt-4o".into()),
+                provider: None,
+                key: Some("k".into()),
+                base: None,
+                proxy: None,
+                auth: None,
+                protocol: None,
+                role: None,
+                stream: None,
+                vision: None,
+                data_class: None,
+                region: None,
+                vendor_filing: None,
+                vendor_agreement: None,
+                vendor_data_source: None,
+                default: true,
+            },
+            false,
+        )
+        .await
+        .expect_err("非对象 agents.defaults 必须 loud 拒");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("agents.defaults 段不是 JSON 对象") && msg.contains("写拒绝，文件未动"),
+            "err: {msg}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            before,
+            "拒绝后文件字节原样（条目也不落盘）"
+        );
+    }
+
+    /// M1：model_list 为 null → 升格数组后条目落盘（原缺陷：null 走
+    /// `get_mut` Some 臂 → as_array_mut None → 条目不落但照常打印 Model added）。
+    #[tokio::test]
+    async fn r6823_cov_add_model_list_null_upgrades_and_adds() {
+        let _guard = lock();
+        let th = s11b_temp_home_env();
+        s11b_write_cfg(&th.home, serde_json::json!({"model_list": null}));
+        run(
+            ModelAction::Add {
+                model: Some("openai/gpt-4o".into()),
+                provider: None,
+                key: Some("k".into()),
+                base: None,
+                proxy: None,
+                auth: None,
+                protocol: None,
+                role: None,
+                stream: None,
+                vision: None,
+                data_class: None,
+                region: None,
+                vendor_filing: None,
+                vendor_agreement: None,
+                vendor_data_source: None,
+                default: false,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let cfg = s11b_read_cfg(&th.home);
+        assert_eq!(
+            cfg["model_list"].as_array().unwrap().len(),
+            1,
+            "null model_list 必须升格数组并落条目"
+        );
+    }
+
+    /// M1：model_list 非对象非数组（对象）→ loud 拒且文件字节原样。
+    #[tokio::test]
+    async fn r6823_cov_add_model_list_non_object_rejected_untouched() {
+        let _guard = lock();
+        let th = s11b_temp_home_env();
+        s11b_write_cfg(
+            &th.home,
+            serde_json::json!({"model_list": {"x": 1}, "other": true}),
+        );
+        let cfg_path = crate::common::config_path(&th.home);
+        let before = std::fs::read_to_string(&cfg_path).unwrap();
+        let err = run(
+            ModelAction::Add {
+                model: Some("openai/gpt-4o".into()),
+                provider: None,
+                key: Some("k".into()),
+                base: None,
+                proxy: None,
+                auth: None,
+                protocol: None,
+                role: None,
+                stream: None,
+                vision: None,
+                data_class: None,
+                region: None,
+                vendor_filing: None,
+                vendor_agreement: None,
+                vendor_data_source: None,
+                default: false,
+            },
+            false,
+        )
+        .await
+        .expect_err("非数组 model_list 必须 loud 拒");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("model_list 段不是数组") && msg.contains("写拒绝，文件未动"),
+            "err: {msg}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            before,
+            "拒绝后文件字节原样"
+        );
+    }
+
+    /// M2：agents 为 null → --default 升格后 llm 落盘（原缺陷：静默跳过
+    /// 但照常打印 Set as default model）。
+    #[tokio::test]
+    async fn r6823_cov_add_default_null_agents_upgrades_llm() {
+        let _guard = lock();
+        let th = s11b_temp_home_env();
+        s11b_write_cfg(
+            &th.home,
+            serde_json::json!({"model_list": [], "agents": null}),
         );
         run(
             ModelAction::Add {
@@ -4928,11 +5062,143 @@ mod cov_m4 {
         .unwrap();
         let cfg = s11b_read_cfg(&th.home);
         assert_eq!(
-            cfg["agents"]["defaults"], "oops",
-            "非对象 defaults 不得被破坏"
+            cfg["agents"]["defaults"]["llm"],
+            serde_json::json!("gpt-4o"),
+            "null agents 必须升格后落默认槽"
         );
-        // 条目仍要落盘。
-        assert_eq!(cfg["model_list"].as_array().unwrap().len(), 1);
+    }
+
+    /// M2：agents.defaults 为 null → --default 升格后 llm 落盘。
+    #[tokio::test]
+    async fn r6823_cov_add_default_null_defaults_upgrades_llm() {
+        let _guard = lock();
+        let th = s11b_temp_home_env();
+        s11b_write_cfg(
+            &th.home,
+            serde_json::json!({"model_list": [], "agents": {"defaults": null}}),
+        );
+        run(
+            ModelAction::Add {
+                model: Some("openai/gpt-4o".into()),
+                provider: None,
+                key: Some("k".into()),
+                base: None,
+                proxy: None,
+                auth: None,
+                protocol: None,
+                role: None,
+                stream: None,
+                vision: None,
+                data_class: None,
+                region: None,
+                vendor_filing: None,
+                vendor_agreement: None,
+                vendor_data_source: None,
+                default: true,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let cfg = s11b_read_cfg(&th.home);
+        assert_eq!(
+            cfg["agents"]["defaults"]["llm"],
+            serde_json::json!("gpt-4o"),
+            "null agents.defaults 必须升格后落默认槽"
+        );
+    }
+
+    /// M2：agents 为标量 → --default loud 拒且文件字节原样（含条目）。
+    #[tokio::test]
+    async fn r6823_cov_add_non_object_agents_is_loud_untouched() {
+        let _guard = lock();
+        let th = s11b_temp_home_env();
+        s11b_write_cfg(
+            &th.home,
+            serde_json::json!({"model_list": [], "agents": "x"}),
+        );
+        let cfg_path = crate::common::config_path(&th.home);
+        let before = std::fs::read_to_string(&cfg_path).unwrap();
+        let err = run(
+            ModelAction::Add {
+                model: Some("openai/gpt-4o".into()),
+                provider: None,
+                key: Some("k".into()),
+                base: None,
+                proxy: None,
+                auth: None,
+                protocol: None,
+                role: None,
+                stream: None,
+                vision: None,
+                data_class: None,
+                region: None,
+                vendor_filing: None,
+                vendor_agreement: None,
+                vendor_data_source: None,
+                default: true,
+            },
+            false,
+        )
+        .await
+        .expect_err("标量 agents 必须 loud 拒");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("agents 段不是 JSON 对象") && msg.contains("写拒绝，文件未动"),
+            "err: {msg}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            before,
+            "拒绝后文件字节原样（条目也不落盘）"
+        );
+    }
+
+    /// M3：唯一模型自动默认臂遇标量 agents → loud 拒且文件字节原样
+    /// （原缺陷：条目已落盘 + 照常打印 Auto-set as default = 部分成功假象）。
+    #[tokio::test]
+    async fn r6823_cov_add_auto_default_non_object_agents_is_loud_no_partial_write() {
+        let _guard = lock();
+        let th = s11b_temp_home_env();
+        s11b_write_cfg(
+            &th.home,
+            serde_json::json!({"model_list": [], "agents": "x"}),
+        );
+        let cfg_path = crate::common::config_path(&th.home);
+        let before = std::fs::read_to_string(&cfg_path).unwrap();
+        let err = run(
+            ModelAction::Add {
+                model: Some("openai/gpt-4o".into()),
+                provider: None,
+                key: Some("k".into()),
+                base: None,
+                proxy: None,
+                auth: None,
+                protocol: None,
+                role: None,
+                stream: None,
+                vision: None,
+                data_class: None,
+                region: None,
+                vendor_filing: None,
+                vendor_agreement: None,
+                vendor_data_source: None,
+                default: false,
+            },
+            false,
+        )
+        .await
+        .expect_err("自动默认臂遇标量 agents 必须 loud 拒");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("agents 段不是 JSON 对象") && msg.contains("写拒绝，文件未动"),
+            "err: {msg}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            before,
+            "拒绝后文件字节原样（条目也不落盘）"
+        );
     }
 
     /// SetStream：config 缺失 bail + 模型不存在 bail。

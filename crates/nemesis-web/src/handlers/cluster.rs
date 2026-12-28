@@ -2382,6 +2382,11 @@ impl ClusterHandler {
     ) -> Result<Option<serde_json::Value>, String> {
         let workspace = require_workspace(ctx)?;
 
+        // BUG-20261228-095（027 族）：非对象 payload loud 拒——此前 else 臂
+        // `*existing = data` 对非对象载荷整体替换存量文件（数组/标量写进
+        // config.cluster.json = 下次启动解析失败）。
+        crate::handlers::require_object(data, "cluster config")?;
+
         // 端口校验：真流量形状 = 顶层扁平 `port`/`rpc_port`（ClusterSettings
         // saveConfig 同款，AppConfig 同名 u16 字段解析）。此前这里校验的
         // 是嵌套 `{"cluster":{"discovery_port"}}`——无任何生产调用方发送
@@ -2424,12 +2429,14 @@ impl ClusterHandler {
             // saveConfig 只回传 6 个表单字段——集群设置页每保存一次，
             // roaming.enabled 就被抹掉一次（实录：Dispatcher 凌晨保存一次
             // → 集群重启后漫游叠加层静默失联 → 全网互见瘫痪）。
-            // data 非对象（防御臂）保持旧整体替换语义。
+            // data 非对象已在入口 require_object loud 拒（BUG-20261228-095）。
             if let (Some(obj), Some(new)) = (existing.as_object_mut(), data.as_object()) {
                 for (k, v) in new {
                     obj.insert(k.clone(), v.clone());
                 }
             } else {
+                // 存量文件非对象（existing 形状臂）：此时 data 已验对象，
+                // 走整体替换升格（null/标量存量被合法对象覆写自愈）。
                 *existing = data;
             }
             Ok(())

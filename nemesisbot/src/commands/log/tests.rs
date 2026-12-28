@@ -1284,3 +1284,57 @@ fn r11_read_logging_config_missing_logging_section_returns_full_defaults() {
         "缺 logging 段回落全默认段（原行为不变）"
     );
 }
+
+// BUG-20261228-095：write_logging_config 顶层形状闸——null 升格落段、
+// 标量/数组 loud 拒（原缺陷：if-let 静默跳过 → 文件原样重写 → 13 个
+// log 写命令照常打印成功 = 假成功）。
+
+#[test]
+fn r6823_write_logging_config_null_top_level_upgrades_and_writes() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    std::fs::write(&cfg, "null").unwrap();
+    write_logging_config(&cfg, &default_logging_config()).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(
+        v["logging"],
+        default_logging_config(),
+        "顶层 null 必须升格后落 logging 段"
+    );
+}
+
+#[test]
+fn r6823_write_logging_config_non_object_top_level_rejected_untouched() {
+    for raw in ["[]", r#""str""#, "5"] {
+        let tmp = TempDir::new().unwrap();
+        let cfg = tmp.path().join("config.json");
+        std::fs::write(&cfg, raw).unwrap();
+        let err = write_logging_config(&cfg, &default_logging_config())
+            .expect_err("非对象主配置必须 loud 拒");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("顶层不是 JSON 对象") && msg.contains("写拒绝，文件未动"),
+            "raw={raw} err: {msg}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            raw,
+            "拒绝后文件字节原样"
+        );
+    }
+}
+
+#[test]
+fn r6823_cmd_llm_enable_on_non_object_config_is_loud_not_fake_success() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    std::fs::write(&cfg, "[]").unwrap();
+    let err = cmd_llm_enable(&cfg, tmp.path()).expect_err("非对象主配置必须 loud 拒");
+    assert!(err.to_string().contains("写拒绝，文件未动"), "err: {err}");
+    assert_eq!(
+        std::fs::read_to_string(&cfg).unwrap(),
+        "[]",
+        "拒绝后文件字节原样"
+    );
+}

@@ -583,6 +583,11 @@ mod probes {
 
 #[test]
 fn resolve_shutdown_port_valid_port_ok() {
+    // 纯解析也读进程 env（resolve_shutdown_port → env overlay 最优先），
+    // 必须与 env 写臂同锁串行（BUG-20261228-095 收口：并行测试撞瞬态 env 值）。
+    let _g = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let cfg = serde_json::json!({"channels": {"web": {"port": 49000}}});
     assert_eq!(resolve_shutdown_port(&cfg), Ok(49000));
 }
@@ -590,6 +595,9 @@ fn resolve_shutdown_port_valid_port_ok() {
 #[test]
 fn resolve_shutdown_port_missing_key_defaults_8080() {
     // 缺键 = 默认 8080（既有约定不变）。
+    let _g = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let cfg = serde_json::json!({});
     assert_eq!(resolve_shutdown_port(&cfg), Ok(8080));
 }
@@ -597,6 +605,9 @@ fn resolve_shutdown_port_missing_key_defaults_8080() {
 #[test]
 fn resolve_shutdown_port_null_value_defaults_8080() {
     // 显式 null 与缺键同语义（旧 as_u64() None → unwrap_or(8080) 等价）。
+    let _g = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let cfg = serde_json::json!({"channels": {"web": {"port": null}}});
     assert_eq!(resolve_shutdown_port(&cfg), Ok(8080));
 }
@@ -605,6 +616,9 @@ fn resolve_shutdown_port_null_value_defaults_8080() {
 fn resolve_shutdown_port_out_of_range_loud_rejected() {
     // 修复前：70000 as u16 = 4464 静默回绕（token 泄漏给回绕端口的无关
     // 本机服务）；修复后 = Err 诚实拒绝走 HTTP 臂。
+    let _g = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let cfg = serde_json::json!({"channels": {"web": {"port": 70000}}});
     let err = resolve_shutdown_port(&cfg).expect_err("越域必须 loud 拒绝");
     assert!(err.contains("越域"), "错误须含越域定性，实际: {err}");
@@ -613,6 +627,9 @@ fn resolve_shutdown_port_out_of_range_loud_rejected() {
 #[test]
 fn resolve_shutdown_port_negative_loud_rejected() {
     // -1 旧形态 as_u64() → None → 静默回落 8080（打错门）；新形态拒绝。
+    let _g = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let cfg = serde_json::json!({"channels": {"web": {"port": -1}}});
     assert!(resolve_shutdown_port(&cfg).is_err());
 }
@@ -622,6 +639,9 @@ fn resolve_shutdown_port_string_form_accepted_matches_flexible_i64() {
     // 字符串形态必须接受：gateway typed 侧 deserialize_flexible_i64 兼容
     // 历史 CLI 写入的字符串端口——raw 读侧若拒字符串会制造「gateway 跑着、
     // shutdown 拒发」的口径分裂。
+    let _g = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let cfg = serde_json::json!({"channels": {"web": {"port": "49152"}}});
     assert_eq!(resolve_shutdown_port(&cfg), Ok(49152));
 }
@@ -629,6 +649,9 @@ fn resolve_shutdown_port_string_form_accepted_matches_flexible_i64() {
 #[test]
 fn resolve_shutdown_port_non_numeric_rejected() {
     // 非整数形态（字符串非数字 / 浮点 / 对象）= 诚实拒绝，不静默回落。
+    let _g = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for bad in [
         serde_json::json!({"channels": {"web": {"port": "abc"}}}),
         serde_json::json!({"channels": {"web": {"port": 80.5}}}),
@@ -645,6 +668,9 @@ fn resolve_shutdown_port_non_numeric_rejected() {
 fn resolve_shutdown_port_zero_passthrough_matches_truth_source() {
     // 0 = config_port_to_u16 真相源透传（Ok(0)）——与 gateway 装配侧同一
     // 裁决；本命令 POST 端口 0 连接失败走 unreachable 臂，不特判。
+    let _g = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let cfg = serde_json::json!({"channels": {"web": {"port": 0}}});
     assert_eq!(resolve_shutdown_port(&cfg), Ok(0));
 }

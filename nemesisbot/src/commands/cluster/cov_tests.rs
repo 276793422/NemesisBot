@@ -299,8 +299,8 @@ rpc_port = 21195
 }
 
 // ---------------------------------------------------------------------------
-// wave6：w5 吃剩的离线可达臂——token 双写非对象 JSON 的
-// 静默跳过区、enable 失步修复的「仅主开关已开」方向、disable 双关幂等。
+// wave6：w5 吃剩的离线可达臂——token 双写非对象 JSON 的 loud 拒区、
+// enable 失步修复的「仅主开关已开」方向、disable 双关幂等。
 // ---------------------------------------------------------------------------
 mod wave6 {
     use super::*;
@@ -309,15 +309,17 @@ mod wave6 {
     use super::wave5::{EnvHomeGuard, seed};
 
     /// `cluster token generate --save`：config.cluster.json 存在但不是
-    /// JSON 对象（如 `[]`）→ as_object_mut None → 静默不落盘、Ok 返回。
+    /// JSON 对象（如 `[]`）→ 形状闸 loud 拒、文件字节原样
+    /// （BUG-20261228-095：原「静默跳过返回 Ok」= 假成功缺陷钉）。
     #[tokio::test]
-    async fn w6_token_generate_save_non_object_config_is_silent_noop() {
+    async fn w6_token_generate_save_non_object_config_is_loud() {
         let g = EnvHomeGuard::new();
         let home = g.home();
         seed(&home);
-        std::fs::write(common::cluster_config_path(&home), "[]").unwrap();
+        let cfg_path = common::cluster_config_path(&home);
+        std::fs::write(&cfg_path, "[]").unwrap();
 
-        run(
+        let err = run(
             ClusterAction::Token {
                 action: TokenAction::Generate {
                     length: 32,
@@ -327,23 +329,34 @@ mod wave6 {
             false,
         )
         .await
-        .expect("非对象 config → 静默跳过仍 Ok");
+        .expect_err("非对象 config → loud 拒");
+        assert!(
+            err.to_string().contains("顶层不是 JSON 对象")
+                && err.to_string().contains("写拒绝，文件未动"),
+            "err: {err}"
+        );
         assert!(
             read_cluster_token(&home).is_empty(),
             "非对象 config 不得落 token"
         );
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            "[]",
+            "拒绝后文件字节原样"
+        );
     }
 
     /// `cluster token set <t>`：config.cluster.json 为非对象 JSON →
-    /// as_object_mut None → 不写盘、Ok 返回。
+    /// 形状闸 loud 拒、文件字节原样。
     #[tokio::test]
-    async fn w6_token_set_non_object_config_is_silent_noop() {
+    async fn w6_token_set_non_object_config_is_loud() {
         let g = EnvHomeGuard::new();
         let home = g.home();
         seed(&home);
-        std::fs::write(common::cluster_config_path(&home), "\"str\"").unwrap();
+        let cfg_path = common::cluster_config_path(&home);
+        std::fs::write(&cfg_path, "\"str\"").unwrap();
 
-        run(
+        let err = run(
             ClusterAction::Token {
                 action: TokenAction::Set {
                     token: Some("w6-sixteen-chars-token".to_string()),
@@ -354,8 +367,13 @@ mod wave6 {
             false,
         )
         .await
-        .expect("非对象 config → 静默跳过仍 Ok");
-        let data = std::fs::read_to_string(common::cluster_config_path(&home)).unwrap();
+        .expect_err("非对象 config → loud 拒");
+        assert!(
+            err.to_string().contains("顶层不是 JSON 对象")
+                && err.to_string().contains("写拒绝，文件未动"),
+            "err: {err}"
+        );
+        let data = std::fs::read_to_string(&cfg_path).unwrap();
         assert_eq!(data, "\"str\"", "非对象 config 不得被改写");
     }
 

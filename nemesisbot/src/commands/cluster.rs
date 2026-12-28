@@ -408,19 +408,21 @@ pub async fn run(action: ClusterAction, local: bool) -> Result<()> {
             let cfg_path = common::cluster_config_path(&home);
             println!("Cluster Configuration");
             println!("======================");
-            if cfg_path.exists() {
-                if let Ok(data) = nemesis_utils::fsutil::read_config_string(&cfg_path)
-                    && let Ok(mut cfg) = serde_json::from_str::<serde_json::Value>(&data)
-                {
+            if !cfg_path.exists() {
+                println!("Config file not found. Run 'nemesisbot cluster init' first.");
+            } else {
+                // BUG-20261228-095：读改写漏斗（顶层形状闸 + 写锁 + 原子落盘）
+                // ——此前 if-let 链把非对象顶层静默跳过写并照常退 0。
+                let changed = update_cluster_config_file(&cfg_path, "cluster 配置", |obj| {
                     // 读回值保持 u64 域（不截断）：裸 `as u16` 会把越域配置
                     // 回绕（66000→464）——显示谎报 + 写闸比较与合法新值撞
                     // 相等致用户写请求静默跳过（BUG-20261116-043）。
-                    let cur_udp = cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(11949);
-                    let cur_rpc = cfg
+                    let cur_udp = obj.get("port").and_then(|v| v.as_u64()).unwrap_or(11949);
+                    let cur_rpc = obj
                         .get("rpc_port")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(21949);
-                    let cur_interval = cfg
+                    let cur_interval = obj
                         .get("broadcast_interval")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(30);
@@ -431,49 +433,29 @@ pub async fn run(action: ClusterAction, local: bool) -> Result<()> {
                     println!("  Broadcast Interval: {}s", cur_interval);
 
                     // Only update and save if values differ from what's currently stored
-                    if cluster_config_differs(
+                    if !cluster_config_differs(
                         (cur_udp, cur_rpc, cur_interval),
                         (udp_port, rpc_port, broadcast_interval),
-                    ) && let Some(obj) = cfg.as_object_mut()
-                    {
-                        obj.insert(
-                            "port".to_string(),
-                            serde_json::Value::Number(udp_port.into()),
-                        );
-                        obj.insert(
-                            "rpc_port".to_string(),
-                            serde_json::Value::Number(rpc_port.into()),
-                        );
-                        obj.insert(
-                            "broadcast_interval".to_string(),
-                            serde_json::Value::Number(broadcast_interval.into()),
-                        );
-                        // REL-002：统一原子写入。写失败不再静默宣称成功（横扫
-                        // 族 C 四轮，2026-11-06）——CLI 面用户意志写必须诚实。
-                        // BUG-20261221-030：写失败退码非 0（此前只诚实输出仍退 0）。
-                        match nemesis_utils::write_file_atomic(
-                            &cfg_path.to_string_lossy(),
-                            serde_json::to_string_pretty(&cfg)
-                                .unwrap_or_default()
-                                .as_bytes(),
-                            0o600,
-                        ) {
-                            Ok(()) => println!("Configuration updated."),
-                            Err(e) => {
-                                return Err(anyhow::anyhow!(
-                                    "配置写盘失败：{e}（变更未落盘，请重试）"
-                                ));
-                            }
-                        }
+                    ) {
+                        return Ok((false, false));
                     }
-                } else {
-                    // BUG-20261221-030：文件存在但读/解析失败此前静默跳过（退码 0）。
-                    return Err(anyhow::anyhow!(
-                        "config.cluster.json 读取或解析失败（文件损坏或不可读），未做任何修改"
-                    ));
+                    obj.insert(
+                        "port".to_string(),
+                        serde_json::Value::Number(udp_port.into()),
+                    );
+                    obj.insert(
+                        "rpc_port".to_string(),
+                        serde_json::Value::Number(rpc_port.into()),
+                    );
+                    obj.insert(
+                        "broadcast_interval".to_string(),
+                        serde_json::Value::Number(broadcast_interval.into()),
+                    );
+                    Ok((true, true))
+                })?;
+                if changed {
+                    println!("Configuration updated.");
                 }
-            } else {
-                println!("Config file not found. Run 'nemesisbot cluster init' first.");
             }
         }
         ClusterAction::Info {
@@ -823,24 +805,15 @@ pub async fn run(action: ClusterAction, local: bool) -> Result<()> {
                 if save {
                     let cfg_path = common::cluster_config_path(&home);
                     if cfg_path.exists() {
-                        let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
-                        let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
-                        if let Some(obj) = cfg.as_object_mut() {
+                        // BUG-20261228-095：读改写漏斗（顶层形状闸 + 写锁 + 原子落盘）。
+                        update_cluster_config_file(&cfg_path, "cluster 配置", |obj| {
                             obj.insert(
                                 "token".to_string(),
                                 serde_json::Value::String(token.clone()),
                             );
-                            // REL-002：统一原子写入（config.cluster.json 含 token）。
-                            nemesis_utils::write_file_atomic(
-                                &cfg_path.to_string_lossy(),
-                                serde_json::to_string_pretty(&cfg)
-                                    .unwrap_or_default()
-                                    .as_bytes(),
-                                0o600,
-                            )
-                            .map_err(anyhow::Error::msg)?;
-                            println!("Token saved to cluster config.");
-                        }
+                            Ok(((), true))
+                        })?;
+                        println!("Token saved to cluster config.");
                     } else {
                         println!(
                             "Config file not found. Run 'nemesisbot cluster init' first, or use without --save."
@@ -897,24 +870,15 @@ pub async fn run(action: ClusterAction, local: bool) -> Result<()> {
                 };
                 let cfg_path = common::cluster_config_path(&home);
                 if cfg_path.exists() {
-                    let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
-                    let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
-                    if let Some(obj) = cfg.as_object_mut() {
+                    // BUG-20261228-095：读改写漏斗（顶层形状闸 + 写锁 + 原子落盘）。
+                    update_cluster_config_file(&cfg_path, "cluster 配置", |obj| {
                         obj.insert(
                             "token".to_string(),
                             serde_json::Value::String(value.clone()),
                         );
-                        // REL-002：统一原子写入（config.cluster.json 含 token）。
-                        nemesis_utils::write_file_atomic(
-                            &cfg_path.to_string_lossy(),
-                            serde_json::to_string_pretty(&cfg)
-                                .unwrap_or_default()
-                                .as_bytes(),
-                            0o600,
-                        )
-                        .map_err(anyhow::Error::msg)?;
-                        println!("Token set: {}", mask_token(&value));
-                    }
+                        Ok(((), true))
+                    })?;
+                    println!("Token set: {}", mask_token(&value));
                 } else {
                     println!("Config file not found. Run 'nemesisbot cluster init' first.");
                 }
@@ -941,23 +905,14 @@ pub async fn run(action: ClusterAction, local: bool) -> Result<()> {
             TokenAction::Revoke => {
                 let cfg_path = common::cluster_config_path(&home);
                 if cfg_path.exists() {
-                    let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
-                    let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
-                    if let Some(obj) = cfg.as_object_mut() {
+                    // BUG-20261228-095：读改写漏斗（顶层形状闸 + 写锁 + 原子落盘）。
+                    update_cluster_config_file(&cfg_path, "cluster 配置", |obj| {
                         obj.remove("token");
-                        // REL-002：统一原子写入（config.cluster.json 含 token）。
-                        nemesis_utils::write_file_atomic(
-                            &cfg_path.to_string_lossy(),
-                            serde_json::to_string_pretty(&cfg)
-                                .unwrap_or_default()
-                                .as_bytes(),
-                            0o600,
-                        )
-                        .map_err(anyhow::Error::msg)?;
-                        println!(
-                            "Token revoked. Generate a new one with 'nemesisbot cluster token generate'."
-                        );
-                    }
+                        Ok(((), true))
+                    })?;
+                    println!(
+                        "Token revoked. Generate a new one with 'nemesisbot cluster token generate'."
+                    );
                 } else {
                     println!("No cluster config found.");
                 }
@@ -1671,42 +1626,32 @@ fn normalize_trust_hex(input: &str) -> Result<String> {
     Ok(arr.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// 漫游 config 键写入（CLI 面）：`roaming.enabled` = bool。咽喉锁 + 原子写，
-/// 与 WSAPI `update_cluster_config_roaming` 同形态。收 workspace 根（非 home）。
+/// 漫游 config 键写入（CLI 面）：`roaming.enabled` = bool。读改写漏斗
+/// （BUG-20261228-095：顶层/段级形状闸 + 写锁 + 原子写）。收 workspace 根
+/// （非 home）。段内读改写只动 `enabled`——旧形态 relay/relay_url/
+/// relay_token/rendezvous_url 是 gateway 首启 config.quic.json 迁移源，
+/// 整段替换会蒸发迁移输入。
 fn set_roaming_config_enabled(workspace: &Path, enabled: bool) -> Result<()> {
-    let _cfg_serial = nemesis_config::config_write_lock();
     let path = nemesis_path::resolve_cluster_config_path_in_workspace(workspace);
-    let mut cfg: serde_json::Value = if path.exists() {
-        // read_config_string 剥 BOM——运行期 cluster 配置装载已走 helper
-        // （BUG-334 记录：cluster_config.rs canonical 读写全走），BOM 文件
-        // 运行期正常而本 RMW 拒绝写 = 同文件读面分裂（BUG-20261103-334 同族）。
-        let content = nemesis_utils::fsutil::read_config_string(&path)
-            .map_err(|e| anyhow::anyhow!("读取 cluster 配置失败: {e}"))?;
-        // 横扫族 C 六轮（2026-11-06）：文件在但解析失败（损坏/半截写）不许
-        // 静默当 `{}`——本函数是读改写环，回写会把既有系统参数层
-        // （enabled/port/rpc_port/token/llm_timeout_secs 等）整段覆盖丢失。
-        serde_json::from_str(&content).map_err(|e| {
-            anyhow::anyhow!(
-                "cluster 配置解析失败（{}）：{e}；已拒绝写入，原配置未变更",
-                path.display()
-            )
-        })?
-    } else {
-        serde_json::json!({})
-    };
-    if let Some(obj) = cfg.as_object_mut() {
-        obj.insert(
-            "roaming".to_string(),
-            serde_json::json!({ "enabled": enabled }),
-        );
-    }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let json = serde_json::to_string_pretty(&cfg)?;
-    nemesis_utils::write_file_atomic(&path.to_string_lossy(), json.as_bytes(), 0o600)
-        .map_err(|e| anyhow::anyhow!("写 cluster 配置失败: {e}"))?;
-    Ok(())
+    update_cluster_config_file(&path, "cluster 配置", |obj| {
+        let slot = obj
+            .entry("roaming".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if slot.is_null() {
+            *slot = serde_json::json!({});
+        }
+        let sec = slot.as_object_mut().ok_or_else(|| {
+            anyhow::anyhow!("config.cluster.json 的 roaming 段不是 JSON 对象（写拒绝，文件未动）")
+        })?;
+        if sec.get("enabled").and_then(|v| v.as_bool()) == Some(enabled) {
+            return Ok(((), false));
+        }
+        sec.insert("enabled".to_string(), serde_json::Value::Bool(enabled));
+        Ok(((), true))
+    })
 }
 
 /// Manage firewall rules for cluster ports.
@@ -2263,6 +2208,60 @@ fn parse_host_port(addr: &str) -> (String, u16) {
     }
 }
 
+/// config.cluster.json / config.json 读改写单一入口（CLI 面全部写点共用）。
+/// BUG-20261228-095：全局写锁 + 顶层 null 升格（044 口径）+ 非对象 loud 拒
+/// （此前各写点 if-let 静默跳过 mutate 并照常返回 Ok = 假成功）；写回原子
+/// 落盘，失败时存量文件不动。`mutate` 返回 `(出参, 是否写回)`：false =
+/// 值未变化不落盘。文件缺席按空对象起步（缺席提示/拒建语义由调用方先查
+/// exists）；段级形状闸在 mutate 内按需自管（null 升格 / 非对象 loud 拒）。
+/// 读取走 read_config_string 剥 BOM（BUG-20261103-334：同文件读写同面）。
+fn update_cluster_config_file<T>(
+    cfg_path: &std::path::Path,
+    label: &str,
+    mutate: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<(T, bool)>,
+) -> Result<T> {
+    let _cfg_serial = nemesis_config::config_write_lock();
+    let mut cfg: serde_json::Value = if cfg_path.exists() {
+        let content = nemesis_utils::fsutil::read_config_string(cfg_path).map_err(|e| {
+            anyhow::anyhow!(
+                "读取 {label}失败（{}）：{e}；未做任何修改",
+                cfg_path.display()
+            )
+        })?;
+        serde_json::from_str(&content).map_err(|e| {
+            anyhow::anyhow!(
+                "{label}解析失败（{}）：{e}；已拒绝写入，原配置未变更",
+                cfg_path.display()
+            )
+        })?
+    } else {
+        serde_json::json!({})
+    };
+    if cfg.is_null() {
+        cfg = serde_json::json!({});
+    }
+    let obj = cfg.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!(
+            "{} 顶层不是 JSON 对象（写拒绝，文件未动）",
+            cfg_path.display()
+        )
+    })?;
+    let (out, write_back) = mutate(obj)?;
+    if write_back {
+        let body = serde_json::to_string_pretty(&cfg)
+            .map_err(|e| anyhow::anyhow!("{label}序列化失败：{e}；变更未落盘"))?;
+        // REL-002：统一原子写入（config.cluster.json 含 token）。
+        nemesis_utils::write_file_atomic(&cfg_path.to_string_lossy(), body.as_bytes(), 0o600)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "{label}写盘失败（{}）：{e}（变更未落盘，请重试）",
+                    cfg_path.display()
+                )
+            })?;
+    }
+    Ok(out)
+}
+
 fn update_cluster_config(
     home: &std::path::Path,
     key: &str,
@@ -2272,48 +2271,38 @@ fn update_cluster_config(
     if !cfg_path.exists() {
         anyhow::bail!("Cluster not initialized. Run 'nemesisbot cluster init' first.");
     }
-    let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
-    let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
-    if let Some(obj) = cfg.as_object_mut() {
+    // BUG-20261228-095：读改写漏斗（顶层形状闸 + 全局写锁 + 原子落盘）。
+    update_cluster_config_file(&cfg_path, "cluster 配置", |obj| {
         obj.insert(key.to_string(), value.into());
-        // REL-002：统一原子写入（config.cluster.json 含 token）。
-        nemesis_utils::write_file_atomic(
-            &cfg_path.to_string_lossy(),
-            serde_json::to_string_pretty(&cfg)
-                .unwrap_or_default()
-                .as_bytes(),
-            0o600,
-        )
-        .map_err(anyhow::Error::msg)?;
-    }
-    Ok(())
+        Ok(((), true))
+    })
 }
 
 /// Update the master cluster switch in the main config.json.
-/// Creates the "cluster" section if it doesn't exist.
+/// Creates the "cluster" section if it doesn't exist. BUG-20261228-095：
+/// 读改写漏斗——段内只动 `enabled`（此前整段替换会抹掉段内同伴键），
+/// 顶层/段级形状闸 + 写锁 + 原子落盘。
 fn update_main_config_cluster(home: &std::path::Path, enabled: bool) -> Result<()> {
     let cfg_path = common::config_path(home);
     if !cfg_path.exists() {
         return Ok(());
     }
-    let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
-    let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
-    if let Some(obj) = cfg.as_object_mut() {
-        obj.insert(
-            "cluster".to_string(),
-            serde_json::json!({ "enabled": enabled }),
-        );
-        // REL-002：统一原子写入（config.cluster.json 含 token）。
-        nemesis_utils::write_file_atomic(
-            &cfg_path.to_string_lossy(),
-            serde_json::to_string_pretty(&cfg)
-                .unwrap_or_default()
-                .as_bytes(),
-            0o600,
-        )
-        .map_err(anyhow::Error::msg)?;
-    }
-    Ok(())
+    update_cluster_config_file(&cfg_path, "主配置", |obj| {
+        let slot = obj
+            .entry("cluster".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if slot.is_null() {
+            *slot = serde_json::json!({});
+        }
+        let sec = slot.as_object_mut().ok_or_else(|| {
+            anyhow::anyhow!("config.json 的 cluster 段不是 JSON 对象（写拒绝，文件未动）")
+        })?;
+        if sec.get("enabled").and_then(|v| v.as_bool()) == Some(enabled) {
+            return Ok(((), false));
+        }
+        sec.insert("enabled".to_string(), serde_json::Value::Bool(enabled));
+        Ok(((), true))
+    })
 }
 
 /// 读子系统旗标（config.cluster.json 的 `key` 布尔值）；文件/键缺失返回
@@ -2489,3 +2478,6 @@ mod tests;
 
 #[cfg(test)]
 mod cov_tests;
+
+#[cfg(test)]
+mod shape_gate_tests;
