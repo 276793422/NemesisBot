@@ -1803,3 +1803,260 @@ fn legacy_backfilled_exemption_does_not_defy_decay() {
         "过期回填条目照常被清（豁免只作用于 G8 配额截断）"
     );
 }
+
+// ---- 批四：反思条目确定性身份证（2026-12-28）----
+
+#[test]
+fn reflection_rule_id_deterministic_and_normalized() {
+    let a = reflection_rule_id("style", "回复保持简短");
+    let b = reflection_rule_id("style", "  回复保持简短  ");
+    let c = reflection_rule_id("style", "回复保持简短".to_uppercase().as_str());
+    assert_eq!(a, b, "trim 归一：同一句话任何时刻算同一 id");
+    assert_eq!(a, c, "lowercase 归一");
+    assert!(a.starts_with("reflect."), "身份证带 reflect. 前缀");
+    assert_ne!(
+        reflection_rule_id("workflow", "回复保持简短"),
+        a,
+        "category 参与哈希：跨类同文不撞 id"
+    );
+    assert_ne!(
+        reflection_rule_id("style", "回复保持极简"),
+        a,
+        "不同 content 不同 id"
+    );
+}
+
+#[test]
+fn entry_display_id_prefers_stored_rule_id() {
+    let mut h = habit("回复保持简短", 0.8);
+    assert_eq!(
+        entry_display_id(&h),
+        reflection_rule_id("style", "回复保持简短"),
+        "无 id 条目 = 现算"
+    );
+    h.rule_id = "stat.brief".into();
+    assert_eq!(entry_display_id(&h), "stat.brief", "存 id 优先");
+}
+
+#[test]
+fn rewrite_matches_computed_id_and_claims_it() {
+    let mut p = UserProfile::default();
+    let mut h = habit("回复保持简短", 0.8);
+    h.first_seen = "2026-12-01T00:00:00+08:00".into();
+    h.last_seen = "2026-12-01T00:00:00+08:00".into();
+    p.habits.push(h);
+    let id = reflection_rule_id("style", "回复保持简短");
+    let mut new_e = habit("用户爱用两三个字下指令", 0.9);
+    new_e.last_seen = "2026-12-28T00:00:00+08:00".into();
+    let outcome = apply_reflected_rewrite(
+        &mut p,
+        new_e,
+        std::slice::from_ref(&id),
+        "2026-12-28T01:00:00+08:00",
+    );
+    assert_eq!(outcome, RewriteOutcome::Rewrote(vec![id.clone()]));
+    assert_eq!(p.habits.len(), 1, "原地改写不新增条目");
+    let t = &p.habits[0];
+    assert_eq!(t.content, "用户爱用两三个字下指令", "措辞替换为 AI 版");
+    assert_eq!(t.hits, 2, "点名 = 反思确认 hits+1");
+    assert_eq!(t.rule_id, id, "现算 id 认领固化为存 rule_id");
+    assert_eq!(t.last_seen, "2026-12-28T00:00:00+08:00", "last_seen 刷新");
+    assert!(!t.auto, "改写落 AI 总结桶");
+}
+
+/// 多 id 合并：无 id 目标条目认领的是**它自己被点名时的 id**（改写前
+/// 现算——措辞一改现算 id 就漂），不是 `ids[0]`——点名顺序与画像位置
+/// 顺序无关，改写目标按位置取首个可改写位，ids[0] 可能属于被吞条目。
+#[test]
+fn rewrite_multi_id_claims_target_own_id_not_first_named() {
+    let mut p = UserProfile::default();
+    p.habits.push(habit("回复保持简短", 0.8)); // 位置 0 = 改写目标
+    p.habits.push(habit("回答别啰嗦", 0.7)); // 位置 1 = 被吞
+    let a_id = reflection_rule_id("style", "回复保持简短");
+    let b_id = reflection_rule_id("style", "回答别啰嗦");
+    // LLM 点名顺序与画像位置相反。
+    let out = apply_reflected_rewrite(
+        &mut p,
+        ai_rewrite_entry("回复简短不啰嗦"),
+        &[b_id.clone(), a_id.clone()],
+        NOW_S,
+    );
+    assert_eq!(
+        out,
+        RewriteOutcome::Rewrote(vec![b_id.clone(), a_id.clone()])
+    );
+    assert_eq!(p.habits.len(), 1, "被吞条目删除");
+    let t = &p.habits[0];
+    assert_eq!(t.content, "回复简短不啰嗦", "措辞替换为 AI 版");
+    assert_eq!(
+        t.rule_id, a_id,
+        "认领目标自己的 id，不是 ids[0]（被吞条目的 id）"
+    );
+    assert_eq!(t.hits, 2, "点名 = 反思确认 hits+1");
+    assert_eq!(entry_display_id(t), a_id, "下轮回灌按存 id = 稳定身份");
+}
+
+#[test]
+fn prune_prefers_higher_hits_at_equal_confidence() {
+    let mut p = UserProfile::default();
+    // 同置信度的 12 条（超 MAX_ENTRIES=10，截 2）：hits 高者存活，最低
+    // 两条（hits=0/1）被截。
+    for i in 0..12 {
+        let mut h = habit(&format!("习惯{i}"), 0.8);
+        h.hits = i as u32; // 习惯0=hits0 … 习惯11=hits11
+        p.habits.push(h);
+    }
+    prune_and_cap(&mut p);
+    assert_eq!(p.habits.len(), MAX_ENTRIES);
+    assert!(
+        !p.habits.iter().any(|h| h.content == "习惯0"),
+        "hits=0 的条目最先被截断"
+    );
+    assert!(
+        !p.habits.iter().any(|h| h.content == "习惯1"),
+        "hits 低的次先被截断"
+    );
+    assert!(
+        p.habits.iter().any(|h| h.content == "习惯11"),
+        "hits 最高的存活"
+    );
+}
+
+#[test]
+fn veto_claims_computed_id_and_upsert_merges_into_holder() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    let scope = ProfileScope::Dialogue;
+    let mut p = UserProfile::default();
+    p.habits.push(habit("回复保持简短", 0.8));
+    save_profile_locked_scope(ws, scope, &p).unwrap();
+
+    assert!(veto_habit(ws, scope, "回复保持简短").unwrap(), "veto 命中");
+    let id = reflection_rule_id("style", "回复保持简短");
+    let mut vetoed_p = load_profile_scope(ws, scope);
+    assert_eq!(vetoed_p.habits[0].status, STATUS_VETOED);
+    assert_eq!(
+        vetoed_p.habits[0].rule_id, id,
+        "veto 落闸固化现算 id 为存 rule_id"
+    );
+
+    // 点名同一 id 的 NoHit 认领插入（AI 措辞不同，②路 content 匹配 miss
+    // → ①路 rule_id 匹配命中 vetoed 持有者 → 统计并入且保持 vetoed =
+    // 否决抑制链，不产生同 id 重复条目）。
+    let mut e = habit("用户爱用两三个字下指令", 0.9);
+    e.rule_id = id;
+    upsert_habit(&mut vetoed_p, e);
+    assert_eq!(vetoed_p.habits.len(), 1);
+    assert_eq!(
+        vetoed_p.habits[0].status, STATUS_VETOED,
+        "归并进持有者保持 vetoed"
+    );
+    assert_eq!(vetoed_p.habits[0].content, "回复保持简短", "措辞/桶位原样");
+}
+
+/// 批四补口：NoHit 认领插入（带现算 id、措辞已漂）→ `upsert_habit` ① 路
+/// 按 [`entry_display_id`] 命中**无 id 持有者**（② 路 content 匹配必 miss）
+/// → 归并进持有者：hits+1、措辞/钉态/rule_id 空态不动，不另插同义条目。
+/// manual 持有者不被现算 id 命中（机器不归并用户原文——LLM 域已排除
+/// manual，这里是 ① 路自身的双保险）。
+#[test]
+fn upsert_computed_id_merges_into_unruled_holder_and_spares_manual() {
+    let mut p = UserProfile::default();
+    let mut holder = habit("回复保持简短", 0.8);
+    holder.pinned = true;
+    p.habits.push(holder);
+    let mut manual = habit("先写测试再改代码", 1.0);
+    manual.source = SOURCE_MANUAL.into();
+    p.habits.push(manual);
+
+    // 点名 pinned 无 id 持有者的现算 id，AI 换了措辞。
+    let mut e = habit("用户爱用两三个字下指令", 0.9);
+    e.rule_id = reflection_rule_id("style", "回复保持简短");
+    upsert_habit(&mut p, e);
+    assert_eq!(p.habits.len(), 2, "归并进无 id 持有者，不另插同义条目");
+    assert_eq!(p.habits[0].hits, 2, "点名 = 再次命中");
+    assert_eq!(p.habits[0].content, "回复保持简短", "持有者措辞原样");
+    assert!(p.habits[0].pinned, "钉态保持");
+    assert!(p.habits[0].rule_id.is_empty(), "只刷统计，不认领 id");
+
+    // manual 持有者：现算 id 不被 ① 路命中（内容不同 ② 路也 miss → 按
+    // 新条目插入；用户原文的统计不被机器刷）。
+    let mut m = habit("全新措辞", 0.9);
+    m.rule_id = reflection_rule_id("style", "先写测试再改代码");
+    upsert_habit(&mut p, m);
+    assert_eq!(p.habits.len(), 3, "manual 不被现算 id 归并");
+    assert_eq!(p.habits[1].hits, 1, "manual 条目统计原样");
+    assert_eq!(p.habits[1].source, SOURCE_MANUAL, "manual 条目原样");
+}
+
+/// 批四收口（只新增「点名 = 命中」，不新增改写/吞并权）：观察转正条目
+/// （人工确认过的措辞）与外部回抛条目（Forge 抛入原文，徽标按来源标记）
+/// 无 id——批三及以前 AI 碰不到（无存 rule_id 永不匹配改写通道）。批四
+/// 让它们进回灌清单可被点名，但**不得因此变得可改写/可吞并**：点名走
+/// NoHit → 调用方持有者检查 → upsert ① 归并只刷统计（hits+1，措辞/
+/// 来源标记/id 空态不动）。多 id 点名（合并意图）时它们整位跳过，不进
+/// 被吞集合。
+#[test]
+fn rewrite_spares_observation_and_external_entries_upsert_merges_stats() {
+    let mut p = UserProfile::default();
+    let mut obs = habit("观察确认的习惯", 0.8);
+    obs.source = "observation".into();
+    let mut ext = habit("外部回抛的习惯", 0.8);
+    ext.hits = 0; // learn_dialogue 抛入形态（hits 自 0 起）
+    ext.source = "learn_dialogue".into();
+    p.habits = vec![obs, ext];
+    let obs_id = reflection_rule_id("style", "观察确认的习惯");
+    let ext_id = reflection_rule_id("style", "外部回抛的习惯");
+
+    // 单独点名观察条目：不改写。
+    let out = apply_reflected_rewrite(
+        &mut p,
+        ai_rewrite_entry("观察条目的 AI 改写版"),
+        std::slice::from_ref(&obs_id),
+        "2026-12-28T01:00:00+08:00",
+    );
+    assert_eq!(
+        out,
+        RewriteOutcome::NoHit,
+        "观察转正条目不可被 AI 改写（人工确认过的措辞）"
+    );
+    // 两个 id 一起点名（合并意图）：无任何可改写位 → NoHit，不被吞。
+    let out = apply_reflected_rewrite(
+        &mut p,
+        ai_rewrite_entry("合并后的措辞"),
+        &[obs_id.clone(), ext_id.clone()],
+        "2026-12-28T01:00:00+08:00",
+    );
+    assert_eq!(
+        out,
+        RewriteOutcome::NoHit,
+        "外部回抛条目同样不可被 AI 改写/吞并"
+    );
+    assert_eq!(p.habits.len(), 2, "两条都在（不被吞）");
+    assert_eq!(p.habits[0].content, "观察确认的习惯");
+    assert_eq!(p.habits[1].content, "外部回抛的习惯");
+
+    // 点名后的落地形态（NoHit 认领插入）：upsert ① 按现算 id 归并进持有
+    // 者，只刷统计。
+    let mut e = ai_rewrite_entry("观察条目的 AI 改写版");
+    e.rule_id = obs_id;
+    upsert_habit(&mut p, e);
+    let mut e2 = ai_rewrite_entry("外部条目的 AI 改写版");
+    e2.rule_id = ext_id;
+    upsert_habit(&mut p, e2);
+    assert_eq!(p.habits.len(), 2, "归并进持有者，不另插同义条目");
+    assert_eq!(p.habits[0].hits, 2, "观察条目点名 = 再次命中");
+    assert_eq!(
+        p.habits[0].content, "观察确认的习惯",
+        "人工确认过的措辞不动"
+    );
+    assert_eq!(
+        p.habits[0].source, "observation",
+        "来源标记不动（徽标不说谎）"
+    );
+    assert!(p.habits[0].rule_id.is_empty(), "只刷统计，不认领 id");
+    assert_eq!(p.habits[1].hits, 1, "外部条目点名 = 再次命中（0→1）");
+    assert_eq!(p.habits[1].content, "外部回抛的习惯", "抛入原文不动");
+    assert_eq!(p.habits[1].source, "learn_dialogue");
+    assert!(p.habits[1].rule_id.is_empty());
+}

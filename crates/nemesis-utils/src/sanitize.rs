@@ -461,8 +461,10 @@ pub fn strip_outer_code_fence(s: &str) -> String {
     }
 }
 
-/// FNV-1a 64-bit（零依赖确定性哈希，仅供超长段的区分后缀）。
-fn fnv1a64(bytes: &[u8]) -> u64 {
+/// FNV-1a 64-bit（零依赖确定性哈希）。sanitize 超长段区分后缀自用；跨
+/// crate 复用（forge userprofile 反思条目确定性身份证等）——新增确定性
+/// 短哈希需求优先复用本函数，不要再各 crate 自抄一份。
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in bytes {
         h ^= u64::from(*b);

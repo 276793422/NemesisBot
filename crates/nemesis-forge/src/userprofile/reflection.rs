@@ -258,9 +258,10 @@ pub(crate) fn reflect_semantic_habits(
     }
     if !existing_rules.is_empty() {
         prompt.push_str(
-            "\n\n画像中已有的规则化条目（若你的某条结论是对下面某条的更好表述，\
-             在该结论的 rule_ids 中点名其规则 id，将原地改写该条；\
-             合并多条时列出全部 id）：",
+            "\n\n画像中已有的条目（若你的某条结论与下面某条**实质相同**——\
+             即使措辞不同——必须在该结论的 rule_ids 中点名其规则 id，\
+             该习惯会被确认为再次命中；不要为实质相同的结论另立新条。\
+             若是对某条的更好表述，点名后原地改写；合并多条时列出全部 id）：",
         );
         for (id, wording) in existing_rules {
             prompt.push_str(&format!("\n- [{id}] {wording}"));

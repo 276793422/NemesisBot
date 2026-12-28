@@ -394,10 +394,10 @@ fn gate_open_routes_signals_into_reflection_prompt() {
 }
 
 /// 原地改写（§4.3 主路径）：AI 点名 stat.brief → 既有兜底条目被改写为
-/// AI 措辞；hits 保留（不重置不 +1——改写不是信号命中）；auto true→false
-/// （AI 总结桶）；rule_id 不变（后续同 id 信号仍归并到位）。
+/// AI 措辞；hits+1（批四语义：点名 = 反思确认 = 真实信号）；auto
+/// true→false（AI 总结桶）；rule_id 不变（后续同 id 信号仍归并到位）。
 #[test]
-fn gate_open_rewrite_preserves_hits_and_flips_to_ai_bucket() {
+fn gate_open_rewrite_bumps_hits_and_flips_to_ai_bucket() {
     let dir = tempfile::tempdir().unwrap();
     let ws = dir.path();
     write_gate_config(ws);
@@ -434,7 +434,7 @@ fn gate_open_rewrite_preserves_hits_and_flips_to_ai_bucket() {
     let h = &profile.habits[0];
     assert_eq!(h.content, "用户爱用两三个字下指令", "措辞替换为 AI 版");
     assert!(!h.auto, "改写后落 AI 总结桶（auto=true 会挂模板徽标撒谎）");
-    assert_eq!(h.hits, 5, "hits 保留：不重置也不因改写 +1");
+    assert_eq!(h.hits, 6, "hits+1：点名 = 反思确认 = 真实信号（批四语义）");
     assert_eq!(h.rule_id, "stat.brief", "规则身份证不变");
     assert!(h.confidence >= 0.9, "置信度取高");
     assert!(
@@ -442,7 +442,7 @@ fn gate_open_rewrite_preserves_hits_and_flips_to_ai_bucket() {
         "既有溯源保留"
     );
     // 门开：12 条短消息的信号已被 prompt 消费，不再对同 id 兜底归并
-    // （否则 hits 会变 6）。
+    //（改写分支的 +1 是本拍唯一的 hits 增量）。
 }
 
 /// 多 id 合并覆盖（§4.3）：首个可改写位 = 目标，其余可改写位 = 被吞
@@ -511,7 +511,7 @@ fn gate_open_merge_swallow_spares_vetoed_and_pinned() {
         .expect("改写目标保留");
     assert_eq!(target.content, "用户习惯用超短指令推进对话");
     assert!(!target.auto, "改写落 AI 总结桶");
-    assert_eq!(target.hits, 5, "改写不是信号命中，hits 保留");
+    assert_eq!(target.hits, 6, "改写 hits+1：点名 = 反思确认（批四语义）");
     assert!(
         target.evidence.contains(&"sess-b".to_string()),
         "被吞条目溯源并入目标"
@@ -535,6 +535,287 @@ fn gate_open_merge_swallow_spares_vetoed_and_pinned() {
         0,
         "被吞条目（同 id 可改写位）已删除"
     );
+}
+
+/// 批四（反思条目身份证）：存量无 id 反思条目被 LLM 点名现算 id →
+/// 原地改写 + hits+1 + rule_id 认领固化——LLM 总结的习惯从此可积累
+/// 第二次命中（「反思条目只命中 1 次」结构性缺陷的端到端回归锁）。
+#[test]
+fn gate_open_rewrite_claims_reflection_id_for_unruled_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    write_gate_config(ws);
+    let enabled_at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let p = store::profile_path(ws);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    // 存量条目：反思通道产物形态（rule_id 空、auto=false、hits=1）。
+    let expect_id = store::reflection_rule_id("style", "回复保持简短");
+    std::fs::write(
+        p,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "enabled_at": enabled_at,
+            "sweeps_since_reflect": 3,
+            "habits": [
+                {"category": "style", "content": "回复保持简短", "confidence": 0.8,
+                 "hits": 1, "status": "active", "auto": false}
+            ],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    seed_short_messages(ws);
+    // LLM 换措辞重述同一习惯 + 点名现算 id（回灌清单展示的形态）。
+    let caller: std::sync::Arc<dyn LLMCaller> = std::sync::Arc::new(FixedCaller {
+        resp: format!(
+            r#"[{{"kind": "habit", "category": "style",
+               "content": "用户爱用两三个字下指令", "confidence": 0.9,
+               "rule_ids": ["{expect_id}"]}}]"#
+        ),
+    });
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let handle = rt.handle().clone();
+    sweep_once(&ws.join("config.json"), ws, &handle, Some(&caller)).unwrap();
+
+    let profile = store::load_profile(ws);
+    assert_eq!(profile.habits.len(), 1, "点名归并不新增条目");
+    let h = &profile.habits[0];
+    assert_eq!(h.content, "用户爱用两三个字下指令", "措辞替换为 AI 版");
+    assert_eq!(h.hits, 2, "第二次命中：hits+1（结构性缺陷修复面）");
+    assert_eq!(
+        h.rule_id, expect_id,
+        "现算 id 认领固化为存 rule_id（下轮起与现算解耦）"
+    );
+    assert!(!h.auto, "改写落 AI 总结桶");
+    assert!(
+        h.last_seen >= h.first_seen && !h.last_seen.is_empty(),
+        "last_seen 刷新（衰减语义归位）"
+    );
+}
+
+/// 批四补口（NoHit 分支同构）：无 id 的 **pinned** 条目被点名 → 改写通道
+/// 整位跳过（用户钉住的措辞不许 AI 改写）= NoHit → 持有者检查必须按现算
+/// 身份证命中 → 留本 scope 归并进持有者：hits+1，措辞/钉态/rule_id 空态
+/// 全不变，**不另插同义条目**（与带 id pinned 持有者既有语义同构）。修复
+/// 前持有者检查与 upsert ① 只认存 rule_id → 落空 → 认领插入 = pinned 条目
+/// 旁多出一条同义 AI 条目（prompt 承诺的「点名即确认再次命中」不兑现）。
+#[test]
+fn gate_open_naming_unruled_pinned_entry_merges_without_duplicate() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    write_gate_config(ws);
+    let enabled_at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let p = store::profile_path(ws);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let expect_id = store::reflection_rule_id("style", "回复保持简短");
+    std::fs::write(
+        p,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "enabled_at": enabled_at,
+            "sweeps_since_reflect": 3,
+            "habits": [
+                {"category": "style", "content": "回复保持简短", "confidence": 0.8,
+                 "hits": 4, "status": "active", "auto": false, "pinned": true}
+            ],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    seed_short_messages(ws);
+    let prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let caller: std::sync::Arc<dyn LLMCaller> = std::sync::Arc::new(CaptureAndRespond {
+        prompts: prompts.clone(),
+        resp: format!(
+            r#"[{{"kind": "habit", "category": "style",
+               "content": "用户爱用两三个字下指令", "confidence": 0.9,
+               "rule_ids": ["{expect_id}"]}}]"#
+        ),
+    });
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let handle = rt.handle().clone();
+    sweep_once(&ws.join("config.json"), ws, &handle, Some(&caller)).unwrap();
+
+    let prompt = &prompts.lock().unwrap()[0];
+    assert!(
+        prompt.contains(&expect_id) && prompt.contains("回复保持简短"),
+        "pinned 无 id 条目进回灌清单（AI 可点名）"
+    );
+    let profile = store::load_profile(ws);
+    assert_eq!(
+        profile.habits.len(),
+        1,
+        "点名 pinned 无 id 条目归并进持有者，不另插同义条目"
+    );
+    let h = &profile.habits[0];
+    assert_eq!(h.content, "回复保持简短", "pinned 措辞不被 AI 改写");
+    assert!(h.pinned, "钉态保持");
+    assert!(h.rule_id.is_empty(), "NoHit 归并只刷统计，不认领 id");
+    assert_eq!(h.hits, 5, "点名 = 再次命中 hits+1");
+}
+
+/// 批四收口（只新增「点名 = 命中」，不新增改写/吞并权）：观察转正条目
+/// （人工确认过的措辞、无 id）被 LLM 点名 → 只刷统计（hits+1），措辞与
+/// 来源徽标不动——与自产条目被点名后「原地改写」不同：批三及以前 AI
+/// 碰不到无 id 的观察条目，本批不借身份证给它新增被改写的风险。
+#[test]
+fn gate_open_naming_observation_entry_bumps_hits_without_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    write_gate_config(ws);
+    seed_short_messages(ws);
+    let enabled_at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let p = store::profile_path(ws);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    // 观察转正条目形态（confirm_observation 落库：source=observation、
+    // rule_id 空、hits=1）。
+    let expect_id = store::reflection_rule_id("style", "用户习惯先对齐方案再动手");
+    std::fs::write(
+        p,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "enabled_at": enabled_at,
+            "sweeps_since_reflect": 3,
+            "habits": [
+                {"category": "style", "content": "用户习惯先对齐方案再动手",
+                 "confidence": 0.8, "hits": 1, "status": "active",
+                 "auto": false, "source": "observation"}
+            ],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let caller: std::sync::Arc<dyn LLMCaller> = std::sync::Arc::new(CaptureAndRespond {
+        prompts: prompts.clone(),
+        resp: format!(
+            r#"[{{"kind": "habit", "category": "style",
+               "content": "用户新措辞", "confidence": 0.9,
+               "rule_ids": ["{expect_id}"]}}]"#
+        ),
+    });
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let handle = rt.handle().clone();
+    sweep_once(&ws.join("config.json"), ws, &handle, Some(&caller)).unwrap();
+
+    let prompt = &prompts.lock().unwrap()[0];
+    assert!(
+        prompt.contains(&expect_id) && prompt.contains("用户习惯先对齐方案再动手"),
+        "观察转正条目进回灌清单（AI 可点名）"
+    );
+    let profile = store::load_profile(ws);
+    assert_eq!(profile.habits.len(), 1, "点名归并进持有者，不另插同义条目");
+    let h = &profile.habits[0];
+    assert_eq!(
+        h.content, "用户习惯先对齐方案再动手",
+        "人工确认过的措辞不被 AI 改写"
+    );
+    assert_eq!(h.source, "observation", "来源标记不动");
+    assert_eq!(
+        super::surface::source_kind(h),
+        "observation",
+        "徽标口径不变"
+    );
+    assert!(h.rule_id.is_empty(), "只刷统计，不认领 id");
+    assert_eq!(h.hits, 2, "点名 = 再次命中 hits+1");
+}
+
+/// 批四口径回归锁（严格超集）：回灌清单与有效 id 域从「rule_id 非空」
+/// 扩展到无 id 条目现算身份证时，**批三及以前已在清单内的条目原样保留**
+/// ——带存 id 的 manual 条目（用户手写内容恰与静态模板逐字相等，加载期
+/// legacy 回填补上 rule_id）照旧可见可点名（点名只刷统计，手写措辞不动）；
+/// 无 id 的 manual 条目（用户手写常态）照旧不可见、不可点名（点名其现算
+/// id = 域外 = 纯 AI 新条）。manual 整类排除会把前者的既有行为悄悄改掉
+/// （不可见 → AI 另立同义条；不可点名 → 统计不并入），属修多了。
+#[test]
+fn gate_open_manual_entries_keep_pre_batch_namability() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    write_gate_config(ws);
+    // 两条消息 n<10 → 无信号卡（点名 id 只能来自画像回灌）。
+    seed_session(ws, "sess-a", false, &["你好", "帮我看看日志"]);
+    let enabled_at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let p = store::profile_path(ws);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    // 甲：手写内容与 stat.brief 静态模板逐字相等，rule_id 留空——加载期
+    // legacy 回填补 id（真实世界「带 id 的 manual 条目」的来路）；乙：普通
+    // 用户原文（无 id，永不被回填）。
+    std::fs::write(
+        p,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "enabled_at": enabled_at,
+            "sweeps_since_reflect": 3,
+            "habits": [
+                {"category": "style",
+                 "content": "用户消息简短直接，回复宜简洁、结论先行",
+                 "confidence": 1.0, "hits": 3, "status": "active",
+                 "auto": false, "source": "manual"},
+                {"category": "quality", "content": "先写测试再改代码",
+                 "confidence": 1.0, "hits": 2, "status": "active",
+                 "auto": false, "source": "manual"}
+            ],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ghost_id = store::reflection_rule_id("quality", "先写测试再改代码");
+    let prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let caller: std::sync::Arc<dyn LLMCaller> = std::sync::Arc::new(CaptureAndRespond {
+        prompts: prompts.clone(),
+        resp: format!(
+            // 乙的结论类别须在反思类别白名单内（否则解析层整条跳过，测不到
+            // 落库分支）；现算身份证按持有者的类别算，与结论类别无关。
+            r#"[{{"kind": "habit", "category": "style",
+                "content": "AI 对甲的新措辞", "confidence": 0.9,
+                "rule_ids": ["stat.brief"]}},
+               {{"kind": "habit", "category": "style",
+                "content": "AI 对乙的新措辞", "confidence": 0.9,
+                "rule_ids": ["{ghost_id}"]}}]"#
+        ),
+    });
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let handle = rt.handle().clone();
+    sweep_once(&ws.join("config.json"), ws, &handle, Some(&caller)).unwrap();
+
+    let prompt = &prompts.lock().unwrap()[0];
+    assert!(
+        prompt.contains("[stat.brief] 用户消息简短直接，回复宜简洁、结论先行"),
+        "带存 id 的 manual 条目维持批三原语义：进回灌清单"
+    );
+    assert!(
+        !prompt.contains("先写测试再改代码") && !prompt.contains(&ghost_id),
+        "无 id 的 manual 条目不进回灌清单（用户原文不给机器点名）"
+    );
+    let profile = store::load_profile(ws);
+    assert_eq!(
+        profile.habits.len(),
+        3,
+        "甲点名归并不新增；乙的点名 = 域外 = 纯 AI 新条"
+    );
+    let jia = profile
+        .habits
+        .iter()
+        .find(|h| h.content.starts_with("用户消息简短"))
+        .unwrap();
+    assert_eq!(
+        jia.content, "用户消息简短直接，回复宜简洁、结论先行",
+        "手写措辞不被 AI 改写"
+    );
+    assert_eq!(jia.rule_id, "stat.brief", "存 id 保持");
+    assert_eq!(
+        jia.hits, 4,
+        "点名带存 id 的 manual 条目：只刷统计（批三原语义）"
+    );
+    let yi = profile
+        .habits
+        .iter()
+        .find(|h| h.content == "先写测试再改代码")
+        .unwrap();
+    assert_eq!(yi.hits, 2, "域外点名不触碰手写条目乙");
+    assert!(yi.rule_id.is_empty());
+    let fresh = profile
+        .habits
+        .iter()
+        .find(|h| h.content == "AI 对乙的新措辞")
+        .expect("乙的结论按纯 AI 新条落库");
+    assert!(fresh.rule_id.is_empty(), "域外 id 不被采纳");
 }
 
 /// 纯 AI 结论（不带 rule_ids）回归不变：按 content upsert 插入，rule_id
@@ -1371,6 +1652,76 @@ fn sweep_once_other_scope_only_id_claim_merges_into_other() {
     assert_eq!(
         project.habits[0].content, "旧措辞：指令极短",
         "rule_id 持有者措辞保留"
+    );
+    assert_eq!(project.habits[0].hits, 6, "归并刷计数");
+    assert_eq!(stats.dialogue.ai_scope_routed, 1);
+}
+
+/// 批四补口（对侧无 id 持有者）：AI 点名**只存在于对侧**的无 id 反思条目
+/// 的现算身份证（措辞已漂；未带 scope 提案 = 位置兜底本 scope）→ 改写
+/// NoHit → 持有者检查按现算 id 命中对侧 → 落对侧归并进持有者（hits+1、
+/// 措辞/rule_id 空态不动），本 scope 零条目、对侧不插第二份。修复前持有
+/// 者检查只认存 rule_id → 对侧持有者落空 → 异地重建一条同义 AI 条目
+/// （「跨文件重复生成」洞的无 id 版本）。
+#[test]
+fn sweep_once_other_scope_unruled_id_claim_merges_into_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    write_gate_config(ws);
+    seed_reflect_anchor(ws);
+    // 两条消息 n<10 → 无信号卡（点名 id 只存在于对侧画像回灌）。
+    seed_session(ws, "sess-a", false, &["你好", "帮我看看日志"]);
+    // 项目画像已有**无 id** 反思条目（此前拍纯 AI 结论：rule_id 空、hits=5）。
+    let enabled_at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let ppath = store::profile_path_scope(ws, ProfileScope::Project);
+    std::fs::create_dir_all(ppath.parent().unwrap()).unwrap();
+    let expect_id = store::reflection_rule_id("style", "回复保持简短");
+    std::fs::write(
+        &ppath,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "enabled_at": enabled_at,
+            "sweeps_since_reflect": 0,
+            "habits": [
+                {"category": "style", "content": "回复保持简短", "confidence": 0.8,
+                 "hits": 5, "status": "active", "auto": false}
+            ],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let caller: std::sync::Arc<dyn LLMCaller> = std::sync::Arc::new(CaptureAndRespond {
+        prompts: prompts.clone(),
+        resp: format!(
+            r#"[{{"kind": "habit", "category": "style",
+               "content": "用户新措辞", "confidence": 0.9,
+               "rule_ids": ["{expect_id}"]}}]"#
+        ),
+    });
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let handle = rt.handle().clone();
+
+    let stats = sweep_once(&ws.join("config.json"), ws, &handle, Some(&caller)).unwrap();
+    let prompt = &prompts.lock().unwrap()[0];
+    assert!(
+        prompt.contains(&expect_id) && prompt.contains("回复保持简短"),
+        "对侧无 id 条目进回灌清单（AI 可点名）"
+    );
+    let dialogue = store::load_profile_scope(ws, ProfileScope::Dialogue);
+    assert!(
+        dialogue.habits.is_empty(),
+        "对侧归并不落本 scope（不异地重建）"
+    );
+    let project = store::load_profile_scope(ws, ProfileScope::Project);
+    assert_eq!(
+        project.habits.len(),
+        1,
+        "点名对侧无 id 条目归并到持有者，不插第二份"
+    );
+    assert_eq!(project.habits[0].content, "回复保持简短", "持有者措辞保留");
+    assert!(
+        project.habits[0].rule_id.is_empty(),
+        "NoHit 归并只刷统计，不认领 id"
     );
     assert_eq!(project.habits[0].hits, 6, "归并刷计数");
     assert_eq!(stats.dialogue.ai_scope_routed, 1);

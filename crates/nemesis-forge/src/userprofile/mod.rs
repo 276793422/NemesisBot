@@ -372,6 +372,14 @@ fn sweep_scope_once(
     // （回灌不含 vetoed，AI 不该点被否决的 id）。对侧读取失败 = 空表
     // （回灌与域同步降级，只影响本拍跨文件归并，不炸反思）。
     let mut other_rule_ids: Vec<String> = Vec::new();
+    // 本 scope 有效 id 域的锁外快照部分（锁内 valid_ids 消费，口径一致
+    // 原则同 other_rule_ids）。批四：域从「rule_id 非空」扩展到全部条目
+    // 的 entry_display_id——**严格超集**：带存 id 的条目（含 manual/
+    // vetoed）原样在域（点名只刷统计、措辞不动，批三语义不变），新增的
+    // 只有无 id 条目的现算身份证；其中无 id 的 manual 不进域（用户原文
+    // 不被机器归并），历史遗留的无 id vetoed 条目现算 id 不进域（点名 =
+    // 编造 = 纯 AI 落库回落负样本回灌防线，绝不借点名复活被否决结论）。
+    let mut own_valid_ids: Vec<String> = Vec::new();
     if reflect_gate_open {
         let caller = caller.expect("gate open 已含 caller 在场判定");
         // 既有规则化条目清单（prompt 回灌）：id + 现措辞；vetoed 不回灌
@@ -391,15 +399,41 @@ fn sweep_scope_once(
         other_rule_ids = other_snapshot
             .habits
             .iter()
-            .filter(|h| !h.rule_id.is_empty() && h.status != store::STATUS_VETOED)
-            .map(|h| h.rule_id.clone())
+            // 批四（反思条目身份证，2026-12-28）：回灌从「rule_id 非空」
+            // 扩展到全部非 vetoed 条目——无 id 条目（反思/外部抛入/legacy）
+            // 按 store::entry_display_id 现算稳定身份证（reflect.<hash>），
+            // LLM 换措辞重述同一习惯时可点名归并（「只命中 1 次」结构性
+            // 缺陷的修复：LLM 总结的习惯从此与内置规则条目同享 rule_id
+            // 归并闭环——点名 = 命中 +1；改写/吞并仍只作用于自产条目，
+            // 见 store::apply_reflected_rewrite）。**严格超集**：批三及以前在清单内的条目（带存
+            // id 者，含 manual）原样保留，新增的只有无 id 条目——其中无
+            // id 的 manual 不进清单（用户原文不给机器点名，与改写
+            // eligible 的 manual 排除同源）。vetoed 排除 = 否决条目不给
+            // AI 找回来重写。
+            .filter(|h| {
+                h.status != store::STATUS_VETOED
+                    && (!h.rule_id.is_empty() || h.source != store::SOURCE_MANUAL)
+            })
+            .map(store::entry_display_id)
             .collect();
         let existing_rules: Vec<(String, String)> = snapshot
             .habits
             .iter()
             .chain(other_snapshot.habits.iter())
-            .filter(|h| !h.rule_id.is_empty() && h.status != store::STATUS_VETOED)
-            .map(|h| (h.rule_id.clone(), h.content.clone()))
+            .filter(|h| {
+                h.status != store::STATUS_VETOED
+                    && (!h.rule_id.is_empty() || h.source != store::SOURCE_MANUAL)
+            })
+            .map(|h| (store::entry_display_id(h), h.content.clone()))
+            .collect();
+        own_valid_ids = snapshot
+            .habits
+            .iter()
+            .filter(|h| {
+                (h.status != store::STATUS_VETOED || !h.rule_id.is_empty())
+                    && (!h.rule_id.is_empty() || h.source != store::SOURCE_MANUAL)
+            })
+            .map(store::entry_display_id)
             .collect();
         let priors = reflection::read_recent_conclusions(workspace, LEDGER_CONTEXT_LIMIT);
         let events = collection::read_recent_events(workspace, EVENT_CONTEXT_LIMIT);
@@ -499,20 +533,15 @@ fn sweep_scope_once(
     let mut ai_scope_routed = 0usize;
     let mut habits_landed = 0usize;
     if reflect_gate_open {
-        // 有效 id 域：本拍信号卡 ∪ 画像既有 rule_id ∪ 对侧回灌 rule_id
-        // （批次三补口，2026-11-26——锁外快照 = prompt 构建时的域，口径
-        // 一致）。LLM 点名域外 id = 编造，按纯 AI 结论处理；同拍已消费
-        // 的 id 不二次消费（首条生效余者按纯 AI）。
+        // 有效 id 域：本拍信号卡 ∪ 画像既有条目 display_id（批四扩展：
+        // 含无 id 条目现算身份证——锁外快照 own_valid_ids = prompt 构建
+        // 时的域，口径一致）∪ 对侧回灌 display_id（批次三补口）。LLM
+        // 点名域外 id = 编造，按纯 AI 结论处理；同拍已消费的 id 不二次
+        // 消费（首条生效余者按纯 AI）。
         let valid_ids: std::collections::HashSet<&str> = signals
             .iter()
             .map(|c| c.rule_id.as_str())
-            .chain(
-                snapshot
-                    .habits
-                    .iter()
-                    .filter(|h| !h.rule_id.is_empty())
-                    .map(|h| h.rule_id.as_str()),
-            )
+            .chain(own_valid_ids.iter().map(|s| s.as_str()))
             .chain(other_rule_ids.iter().map(|s| s.as_str()))
             .collect();
         let mut claimed: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -551,14 +580,22 @@ fn sweep_scope_once(
                 store::RewriteOutcome::NoHit => {
                     // 点名 id 无本 scope 可改写目标 → 认领插入（全新条
                     // 目）。落位裁决（批次三路由规则② + 防重复闭环）：
-                    // 本 scope 已持有该 id（vetoed/pinned 持有者不算
-                    // NoHit 例外）→ 留本 scope 归并（既有语义不变）；
+                    // 本 scope 已持有该 id（vetoed/pinned/观察转正/外部
+                    // 回抛条目不进改写通道，算持有者）→ 留本 scope 归并
+                    // （既有语义不变）；
                     // 对侧已持有 → 落对侧归并（不异地重建同 id 条目）；
-                    // 两者皆无 → 按 target_scope 落（含跨文件）。
-                    let held_here = profile.habits.iter().any(|h| h.rule_id == ids[0]);
-                    let held_other = other
-                        .as_ref()
-                        .is_some_and(|o| o.habits.iter().any(|h| h.rule_id == ids[0]));
+                    // 两者皆无 → 按 target_scope 落（含跨文件）。持有者
+                    // 检查口径 = store::entry_holds_id（批四补口：无 id 的
+                    // pinned / 观察转正 / 外部回抛 / 对侧持有者按现算身份证
+                    // 同样命中——只认存 rule_id 的话这些落空，认领插入会
+                    // 另起一条同义条目，点名归并闭环在 NoHit 分支漏半环）。
+                    let held_here = profile
+                        .habits
+                        .iter()
+                        .any(|h| store::entry_holds_id(h, &ids[0]));
+                    let held_other = other.as_ref().is_some_and(|o| {
+                        o.habits.iter().any(|h| store::entry_holds_id(h, &ids[0]))
+                    });
                     let land_other = if held_here {
                         false
                     } else {

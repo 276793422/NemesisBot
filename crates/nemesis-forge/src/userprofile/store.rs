@@ -501,13 +501,18 @@ pub fn prune_and_cap_with_max(profile: &mut UserProfile, max_entries: usize) {
     let (mut handwritten, kept): (Vec<_>, Vec<_>) =
         kept.into_iter().partition(|h| h.source == SOURCE_MANUAL);
     let (mut non_auto, mut auto): (Vec<_>, Vec<_>) = kept.into_iter().partition(|h| !h.auto);
-    // 各桶内 pinned 优先（用户意志不被截断），其次置信度。
+    // 各桶内 pinned 优先（用户意志不被截断），其次置信度，再比 hits
+    // （ tertiary：反思确认归并通道修通后 hits 才有真实语义——同置信度
+    // 下反复确认的真实习惯优先存活，单次总结的低置信变体先被截断）。
     let sort_key = |a: &HabitEntry, b: &HabitEntry| {
-        b.pinned.cmp(&a.pinned).then_with(|| {
-            b.confidence
-                .partial_cmp(&a.confidence)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| {
+                b.confidence
+                    .partial_cmp(&a.confidence)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| b.hits.cmp(&a.hits))
     };
     handwritten.sort_by(|a, b| sort_key(a, b));
     non_auto.sort_by(|a, b| sort_key(a, b));
@@ -570,17 +575,59 @@ fn merge_habit_stats(existing: &mut HabitEntry, entry: HabitEntry, allow_auto_fl
     }
 }
 
+/// 反思条目确定性身份证：`reflect.<fnv1a64 16hex>`，哈希输入 =
+/// `category + '\n' + 归一化 content`（trim + lowercase，与 [`upsert_habit`]
+/// ② 路 content 匹配同源）。**确定性**是本函数的存在理由：同一句话无论
+/// 何时何地算都得到同一个 id——LLM 反思条目落库时不带 `rule_id`（反思
+/// 产物构造 `rule_id` 恒空，保持 auto 翻桶语义），回灌清单 / 有效 id 域 /
+/// 改写匹配三处按本函数**现算**出稳定身份证（[`entry_display_id`]），
+/// 无 id 存量条目零迁移即获得可点名身份；被点名改写后由改写分支**认领**
+/// 落库为真 `rule_id`，从此与现算解耦。加密用途禁用（FNV 非加密哈希）。
+pub fn reflection_rule_id(category: &str, content: &str) -> String {
+    let norm = content.trim().to_lowercase();
+    let h = nemesis_utils::sanitize::fnv1a64(format!("{category}\n{norm}").as_bytes());
+    format!("reflect.{h:016x}")
+}
+
+/// 条目对外身份证（回灌清单 / 有效 id 域 / 改写匹配三处的**单一真相源**）：
+/// 已认领条目（`rule_id` 非空）用存 id；无 id 条目（反思/legacy/外部抛入）
+/// 用 [`reflection_rule_id`] 现算。调用方**不得**各自现算——三处口径必须
+/// 逐字节一致，否则「LLM 见到的 id」与「域校验认可的 id」分叉，点名全被
+/// 误判为编造（对号入座闭环的命门）。
+pub fn entry_display_id(h: &HabitEntry) -> String {
+    if h.rule_id.is_empty() {
+        reflection_rule_id(&h.category, &h.content)
+    } else {
+        h.rule_id.clone()
+    }
+}
+
+/// 条目是否持有点名 id（归并路由口径——[`upsert_habit`] ① 路与编排层
+/// NoHit 持有者检查共用，两处不得各写一套）：存 `rule_id` 直等（任何来源
+/// 不变）；无 id 条目按 [`entry_display_id`] 现算身份证命中，但**只认非
+/// manual**（机器不归并用户原文，与改写 eligible 的 manual 排除同源）。
+pub fn entry_holds_id(h: &HabitEntry, id: &str) -> bool {
+    (!h.rule_id.is_empty() || h.source != SOURCE_MANUAL) && entry_display_id(h) == id
+}
+
 /// upsert：语义相同取高置信度、hits+1、刷新 last_seen；不同则插入。
 /// vetoed 条目命中时**保持 vetoed**（仅 decaying→active 转换）——与
 /// `prune_and_cap` 的驻留语义配套构成否决抑制链：驻留 + 不复活 = 同内容
 /// 候选永不重生成。
 ///
 /// 归并路由（话术 AI 化批一 §4.4 upsert 三分）：
-/// - **挖掘兜底产物**（`rule_id` 非空）：先按 `rule_id` 匹配归并（模板
-///   措辞后续微调不产生重复条目）；同 id 未命中回落 content 匹配
-///   （legacy 条目 `rule_id` 为空 → 采纳新 id + 允许 auto 翻桶 = 有机回填）。
-/// - **反思/观察/回抛产物**（`rule_id` 空）：按 content 归一匹配（现状
-///   不变）；命中 `rule_id` 为空的条目时 auto 翻桶语义保持（auto OR）。
+/// - **带规则身份证的产物**（`rule_id` 非空：挖掘兜底 / NoHit 认领插入）：
+///   先按 rule_id 匹配归并（模板措辞后续微调不产生重复条目；无 id 持有者
+///   按现算身份证同样命中，口径 [`entry_holds_id`]）；同 id 未命中回落
+///   content 匹配（legacy 条目 `rule_id` 为空 → 采纳新 id + 允许 auto 翻桶
+///   = 有机回填）。
+/// - **反思/观察/回抛产物**（`rule_id` 空）：按 content 归一匹配（同
+///   措辞复述即命中）；**措辞漂移的主归并通道是反思点名**（回灌清单按
+///   [`entry_display_id`] 给无 id 条目现算身份证，LLM 换措辞重述同一
+///   习惯时点名，hits+1——自产反思条目走 [`apply_reflected_rewrite`]
+///   原地改写并认领 id；观察转正/外部回抛条目不进改写通道，由调用方
+///   持有者检查转回本函数 ① 路只刷统计）；② 路命中 `rule_id` 为空的
+///   条目时 auto 翻桶语义保持（auto OR）。
 ///
 /// 结构化字段合并：steps 取并集（去重保序、清洗截断）——反思通道对同一
 /// 仪式的步骤细化能累积进既有条目；evidence 同并集（溯源累积）；auto
@@ -606,13 +653,16 @@ pub fn upsert_habit(profile: &mut UserProfile, mut entry: HabitEntry) {
     {
         return;
     }
-    // ① 带规则身份证的产物：先按 rule_id 匹配（同 id 归并：existing 已被
-    //    规则认领 → 不采纳不翻桶，AI 改写条目的措辞/桶位原样保留）。
+    // ① 身份证匹配（同 id 归并：existing 已被规则认领 → 不采纳不翻桶，
+    //    AI 改写条目的措辞/桶位原样保留）。口径 = entry_holds_id：存
+    //    rule_id 直等之外，无 id 持有者按现算身份证同样命中——NoHit 认领
+    //    插入点名对侧/pinned 的无 id 持有者时归并进持有者（hits+1，措辞/
+    //    桶位/id 空态不动），不另插同义条目。
     if !entry.rule_id.is_empty()
         && let Some(existing) = profile
             .habits
             .iter_mut()
-            .find(|h| h.rule_id == entry.rule_id)
+            .find(|h| entry_holds_id(h, &entry.rule_id))
     {
         merge_habit_stats(existing, entry, false);
         return;
@@ -645,10 +695,11 @@ pub enum RewriteOutcome {
     /// 至少一条被原地改写（含被吞合并）：返回全部点名 id（调用方在 claimed
     /// 集合登记，同拍后续结论不再二次消费同 id——首条生效余者按纯 AI）。
     Rewrote(Vec<String>),
-    /// 点名 id 在画像中无可改写目标（vetoed/pinned 持有者不算）→ 调用方
-    /// 按 [`upsert_habit`] 插入 AI 条目（`rule_id` = 首个点名 id）并认领
-    /// 全部 id；若 vetoed/pinned 条目已持有该 id，upsert ① 的 rule_id
-    /// 匹配会把统计并进持有者——措辞/桶位不动，不产生同 id 重复条目。
+    /// 点名 id 在画像中无可改写目标（vetoed/pinned 持有者、观察转正/
+    /// 外部回抛条目不算）→ 调用方按 [`upsert_habit`] 插入 AI 条目
+    /// （`rule_id` = 首个点名 id）并认领全部 id；若上述条目已持有该 id
+    /// （存 rule_id，或无 id 条目的现算身份证），upsert ① 的身份证匹配
+    /// 会把统计并进持有者——措辞/桶位不动，不产生同 id 重复条目。
     NoHit,
     /// 改写内容触安全硬边界（或非 habit 主语）：**不删不改不插**——被吞
     /// 条目原样保留（宁可不改写，不可借改写删内容）。
@@ -667,9 +718,19 @@ pub enum RewriteOutcome {
 /// - **改写即 AI 桶**：`auto=false`（挂「AI 总结」徽标；兜底信号后续命中
 ///   经 [`merge_habit_stats`] 的 allow_auto_flip=false 不翻回模板桶——
 ///   §4.4 翻桶单向性）。
-/// - **hits 保留**：改写不是新信号命中，目标 hits 计数原样（与 upsert 的
-///   hits+1 语义区分）；evidence/steps 累积保留 + 被吞并入（尾部超限淘汰
-///   头部，同源 [`merge_habit_stats`] 纪律）。
+/// - **匹配双通道**：点名 id 既匹配已认领条目的存 `rule_id`，也匹配
+///   无 id **自产**条目（source 空）的现算身份证（[`reflection_rule_id`]，
+///   与回灌清单同一函数——三处口径单一真相源 [`entry_display_id`]）。无
+///   id 自产条目命中即**认领**：改写落库时 `rule_id` 固化为首个点名 id，
+///   从此与现算解耦（下轮回灌走存 id，措辞再改 id 不漂）。无 id 的观察
+///   转正 / 外部回抛条目**不进改写通道**（只享受点名归并刷统计——措辞
+///   与存续不受 AI 改动，批三原语义不变）。
+/// - **hits+1 = 反思确认**：LLM 点名既有条目 = 该习惯被再次观察到，
+///   是真实信号——hits+1、last_seen 刷新、decaying 复活（与
+///   [`merge_habit_stats`] 同语义）。防刷闸在编排层：同拍已消费的 id
+///   进 claimed 集合不再二次消费，每拍至多 +1；跨拍间隔由反思触发
+///   节流（`reflect_every_sweeps`）保证是真实节奏。evidence/steps 累积
+///   保留 + 被吞并入（尾部超限淘汰头部，同源 [`merge_habit_stats`] 纪律）。
 /// - **同源过闸**：`violates_security_boundary`（拒绝=Rejected 全不动）+
 ///   fold/sanitize/clamp（与解析层清洗同源，双保险）。
 pub fn apply_reflected_rewrite(
@@ -690,11 +751,25 @@ pub fn apply_reflected_rewrite(
     if ids.is_empty() {
         return RewriteOutcome::NoHit; // 无 id 无从改写（调用方不该走到这）
     }
+    // 匹配双通道（批三原语义的严格超集）：
+    // - 存 rule_id 直等——批三原通道，任何来源不变（legacy 回填带上模板
+    //   id 的条目照旧可改写）；
+    // - 无 id 条目按现算身份证（[`reflection_rule_id`]；回灌清单给 LLM
+    //   看的就是这个 id，口径分叉 = 点名全被误判编造）——**只认自产条目**
+    //   （source 空：反思产物 / AI 改写产物）。观察转正（人工确认过的
+    //   措辞）与外部回抛（Forge 抛入原文，徽标按来源标记）被点名后措辞
+    //   与存续**不受 AI 改动**（批三及以前同样不可改写——批四只新增
+    //   「点名 = 命中」，不给 AI 新增改写/吞并权）：走 NoHit → 调用方
+    //   持有者检查 → [`upsert_habit`] ① 归并只刷统计。手动条目照旧整类
+    //   排除（用户原文不被 AI 改写）。
     let eligible = |h: &HabitEntry| {
         h.status != STATUS_VETOED
             && !h.pinned
             && h.source != SOURCE_MANUAL
-            && ids.iter().any(|id| id == &h.rule_id)
+            && ids.iter().any(|id| {
+                *id == h.rule_id
+                    || (h.source.is_empty() && *id == reflection_rule_id(&h.category, &h.content))
+            })
     };
     // 全量位置扫描：首个可改写位 = 目标，其余 = 被吞；vetoed/pinned 不进
     // 两个集合（原样保留）。
@@ -705,6 +780,12 @@ pub fn apply_reflected_rewrite(
         return RewriteOutcome::NoHit;
     };
     let swallow_pos = &positions[1..];
+    // 目标的身份证在改写**之前**取（措辞/类别一改，无 id 条目的现算 id
+    // 就漂了）——认领固化的是「它被点名时自己的 id」，不是 `ids[0]`：
+    // 改写目标按画像位置取首个可改写位，点名顺序与位置顺序无关，多 id
+    // 时 ids[0] 可能属于被吞条目（取错 = 目标顶着被吞条目的身份，下轮
+    // 回灌清单 id 与措辞错位）。
+    let target_display_id = entry_display_id(&profile.habits[target_pos]);
 
     // 先摘被吞（降序 remove 保持其余索引稳定），evidence/steps 并入素材
     // 先收集——目标位在被吞位之前时，摘除不移动更小索引，目标位仍有效。
@@ -720,8 +801,16 @@ pub fn apply_reflected_rewrite(
     // 措辞与类别替换（fold 同源双保险——解析层已清洗）。
     t.content = HabitEntry::fold_one_line(&entry.content, MAX_CONTENT_CHARS);
     t.category = entry.category.clone();
-    // 统计累积（无 hits+1——改写不是信号命中）；decaying 复活；auto 强制
-    // false（AI 总结桶；翻桶单向性 §4.4）。
+    // 身份证认领：无 id 条目被点名即固化**它自己的**点名 id（改写前取，
+    // 与现算解耦——改写换了措辞后现算 id 会漂，存 id 不漂）。已认领条目
+    // 保持原 id 不动。
+    if t.rule_id.is_empty() {
+        t.rule_id = target_display_id;
+    }
+    // 统计累积：hits+1（点名 = 反思确认 = 真实信号；防刷在编排层 claimed
+    // 同拍去重）；last_seen 刷新；decaying 复活；auto 强制 false（AI 总结
+    // 桶；翻桶单向性 §4.4）。
+    t.hits = t.hits.saturating_add(1);
     t.confidence = t.confidence.max(entry.confidence).clamp(0.0, 1.0);
     if !entry.last_seen.is_empty() {
         t.last_seen = entry.last_seen.to_string();
@@ -878,6 +967,15 @@ pub fn veto_habit(
     for h in p.habits.iter_mut() {
         if h.content.to_lowercase().contains(&needle) {
             h.status = STATUS_VETOED.to_string();
+            // 批四（反思条目身份证）：无 id 条目 veto 落闸时固化现算
+            // 身份证为存 rule_id——与带 id vetoed 条目完全同构（有效 id
+            // 域认得它、NoHit held 检查按存 id 命中、upsert ① 归并进
+            // 持有者保持 vetoed = 否决抑制链全语义生效）。不固化的话
+            // 无 id vetoed 的现算 id 一旦进域，点名会走「NoHit → 插入
+            // 新条目」复活被否决结论。
+            if h.rule_id.is_empty() {
+                h.rule_id = reflection_rule_id(&h.category, &h.content);
+            }
             hit = true;
         }
     }
