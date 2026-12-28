@@ -95,6 +95,12 @@ pub(crate) const OUTBOX_QUEUE_CAP: usize = 1000;
 /// 一个节拍内被看到；条目自身的到期时刻不受影响（最后一睡 = 精确剩余）。
 pub(crate) const OUTBOX_IDLE_POLL_SECS: u64 = 5;
 
+/// 退避档位上界（秒）。config 的 backoff_ladder_secs 是无界 u64，两个
+/// 消费点（outbox_enqueue 首次等待 / outbox_tick 失败回插）都是裸
+/// `Instant + Duration`，超出 std Instant 表示域按契约 panic
+/// （BUG-20261228-098）——钳 24h 只防荒谬值，正常配置逐字节不变。
+pub(crate) const OUTBOX_BACKOFF_MAX_SECS: u64 = 86_400;
+
 /// 续投策略（B60 档 1）。config 面 `channels.outbox`（nemesis-config
 /// OutboxRetryConfig）在 gateway 装配时经 `set_outbox_policy` 接线；
 /// 缺省 = 全部字段 Default。
@@ -109,7 +115,8 @@ pub struct OutboxPolicy {
     /// 单条消息在箱内最长存活秒数（0 = 不限时——次数上限仍兜底）。
     pub ttl_secs: u64,
     /// 续投退避梯子（秒）：逐档消费、末档封顶；空表回退默认梯子。
-    /// 每档实际等待钳最小 1 秒（0 值档位会烧成忙轮询）。
+    /// 每档实际等待钳 [1, 24h]（effective_ladder 单点裁决；0 档会烧成
+    /// 忙轮询、荒谬大档撞裸 `Instant + Duration` 溢出 panic）。
     pub backoff_ladder_secs: Vec<u64>,
 }
 
@@ -125,13 +132,18 @@ impl Default for OutboxPolicy {
 }
 
 impl OutboxPolicy {
-    /// 生效退避梯子（空表回退默认梯子的单一裁决点）。
+    /// 生效退避梯子（空表回退默认梯子 + 每档钳 [1, 24h] 的单一裁决点）。
+    /// 上界见 OUTBOX_BACKOFF_MAX_SECS（BUG-20261228-098）；下界防 0 档
+    /// 忙轮询，钳制后消费点 `.max(1)` 为冗余防线（保留不删）。
     fn effective_ladder(&self) -> Vec<u64> {
-        if self.backoff_ladder_secs.is_empty() {
+        let base = if self.backoff_ladder_secs.is_empty() {
             OutboxPolicy::default().backoff_ladder_secs
         } else {
             self.backoff_ladder_secs.clone()
-        }
+        };
+        base.into_iter()
+            .map(|v| v.clamp(1, OUTBOX_BACKOFF_MAX_SECS))
+            .collect()
     }
 }
 

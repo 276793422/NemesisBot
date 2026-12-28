@@ -3005,6 +3005,51 @@ async fn b60_outbox_exhausted_drops_after_budget() {
     );
 }
 
+/// BUG-20261228-098 回归锁：荒谬梯子值（u64::MAX）不 panic——
+/// effective_ladder 上界钳制（24h）兜底，两处裸 `Instant + Duration`
+/// 消费点（enqueue 首次等待 / tick 失败回插末档）均安全。
+/// max_attempts=2 → 首拍失败回插（消费梯子末档）→ 次拍耗尽弃投。
+#[tokio::test(start_paused = true)]
+async fn b60_outbox_absurd_ladder_value_no_panic() {
+    let mgr = Arc::new(ChannelManager::new());
+    let ch = Arc::new(FailingStubChannel::new("dead"));
+    mgr.register(ch).await.unwrap();
+    mgr.set_outbox_policy(OutboxPolicy {
+        max_attempts: 2,
+        ttl_secs: 0,
+        backoff_ladder_secs: vec![u64::MAX],
+        ..Default::default()
+    });
+
+    // 消费点 1（enqueue 首次等待 = 梯子首档钳 24h）：修复前此处即
+    // `Instant + u64::MAX 秒` 表示域溢出 panic。
+    mgr.outbox_enqueue(OutboundMessage::new("dead", "c1", "absurd"));
+    assert_eq!(mgr.outbox_len(), 1);
+
+    // 越过 24h：拍 1 重投失败 → 回插（消费点 2 = 梯子末档钳 24h，
+    // 修复前同族 panic）。
+    tokio::time::advance(std::time::Duration::from_secs(86_401)).await;
+    mgr.outbox_tick().await;
+    assert_eq!(mgr.outbox_len(), 1);
+    assert_eq!(
+        mgr.metrics()
+            .outbox_dropped_exhausted
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+
+    // 再越过 24h：拍 2 失败 → attempts=2 >= 2 → 诚实弃投收口。
+    tokio::time::advance(std::time::Duration::from_secs(86_401)).await;
+    mgr.outbox_tick().await;
+    assert_eq!(mgr.outbox_len(), 0);
+    assert_eq!(
+        mgr.metrics()
+            .outbox_dropped_exhausted
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}
+
 /// TTL 诚实弃投：退避梯子（60s）未到但 TTL（5s）先行过期 →
 /// dropped_expired=1。ttl 优先于退避——不投递过期消息。
 #[tokio::test(start_paused = true)]
