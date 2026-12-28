@@ -25,6 +25,10 @@
  *           专轮批）：延迟 ~5s 纯文本收口（中间回应即时出站，非终答）
  *         - 请求含 E2E_STEER_RESUME       → 续跑轮终答（延迟 STEER_RESUME_MS
  *           默认 4s——收口回应帧与终局帧之间的 live 成对窗口）
+ *         - 最后一条 user 含 E2E_MD_ECHO → 回显臂（markdown-link-boundary e2e
+ *           用）：原样回显 marker 之后的内容（trim 首尾空白，不做改写）——
+ *           assistant 气泡渲染管线的 URL/路径识别边界验收需要模型输出一份
+ *           确定的 markdown 样例；显式回显请求优先于下方各 marker 臂
  *         - 其余                          → 纯文本直答（E2E_MOCK_TEXT_REPLY 前缀）
  *     · 请求体 stream===true → 同样内容改走 SSE chunk 流（delta 拼接 + 终态帧
  *       + [DONE]），验证 gateway 侧流式聚合链路（stream_util::collect_stream_response）
@@ -134,6 +138,19 @@ const MESSAGE_MID_TEXT = 'E2E_MID_REPLY_TEXT：阶段性快报——构建已通
 // 之间的 live 绿色段可见窗口 = 本延迟——0 则两帧同秒到达，Playwright 轮询
 // 窗赶不上 live 态（RESUME 零延迟 ~20ms 的同族教训）。
 const MESSAGE_FINAL_MS = Number(process.env.MESSAGE_FINAL_MS ?? 4_000)
+
+// 回显臂（markdown-link-boundary e2e）：最后一条 user 文本形如
+// `E2E_MD_ECHO\n<载荷>` → 载荷原样成为回复正文（trim 首尾空白）。bubble 渲染
+// 管线的链接识别是纯前端逻辑，验收只需要一份确定的模型输出——回显让 spec
+// 单点持有样例文本，不在 mock 里存第二份。
+// marker 缺席（路由面不会发生，防御臂）→ 退罐头直答。
+const MD_ECHO_MARKER = 'E2E_MD_ECHO'
+function mdEchoReply(body) {
+  const text = lastUserText(body)
+  const i = text.indexOf(MD_ECHO_MARKER)
+  if (i < 0) return TEXT_REPLY
+  return text.slice(i + MD_ECHO_MARKER.length).trim()
+}
 
 // 子代理胶囊视觉自测的 spawn 任务文本（含 E2E_SLOW 标记 → 子代理 LLM
 // 调用走慢速臂，注册表 running 行维持 ~20s；两条任务文本可区分）。
@@ -258,6 +275,9 @@ function routeRequest(body0) {
   if (bodyHasMarker(body, '[E2E_STEER_RESUME]')) return 'steer_resume'
   if (bodyHasMarker(body, '[E2E_STEER_CONTRACT]')) return 'steer_reply'
   const text = lastUserText(body)
+  // 回显臂先于下方全部 user 文本 marker 判——回显载荷里出现别的 marker
+  // 字样（样例文本本身）不得把它抢去工具臂/慢速臂。
+  if (text.includes(MD_ECHO_MARKER)) return 'md_echo'
   if (text.includes('E2E_WF_GEN')) return 'wf_create'
   // 幻影通告复现阶段 1（新 turn，marker 在场）：background_start 起短命任务。
   if (text.includes('E2E_PHANTOM_BG')) return 'phantom_bg'
@@ -357,6 +377,8 @@ function messagePayload(route, body) {
       usage: { prompt_tokens: 800, completion_tokens: 60, total_tokens: 860 },
     }
   }
+  // 回显臂（markdown-link-boundary e2e）：marker 之后的内容原样回显。
+  if (route === 'md_echo') return textReply(base, mdEchoReply(body))
   // 插话专轮回应（2026-11-21 插话专轮批）：纯文本 = 阶段收口（中间回应
   // 即时出站 steer_response 瞬态帧，落注记轮 work 键；非终答——随后注入
   // RESUME 续跑）。
@@ -826,7 +848,43 @@ if (args.includes('--self-test')) {
       }),
       'final',
     ],
+    // ── 回显臂（E2E_MD_ECHO，markdown-link-boundary e2e 的样例输出源）──
+    [
+      'echo route wins over other arm markers inside the payload',
+      routeRequest({ messages: [u('E2E_MD_ECHO\n样例正文含 E2E_SLOW 与 E2E_TOOL_EXEC 字样')] }),
+      'md_echo',
+    ],
+    ['echo marker absent stays on text arm', routeRequest({ messages: [u('你好')] }), 'text'],
+    [
+      'echo payload is verbatim (multiline + backslash + CJK)',
+      messagePayload('md_echo', { messages: [u('E2E_MD_ECHO\n首行 `http://x/a.md`\n路径 C:\\Temp\\报.md\n')] })
+        .choices[0].message.content,
+      '首行 `http://x/a.md`\n路径 C:\\Temp\\报.md',
+    ],
+    [
+      'echo payload ignores trailing reminder frame',
+      messagePayload('md_echo', { messages: [u('E2E_MD_ECHO\n正文'), u(FRAME)] }).choices[0].message.content,
+      '正文',
+    ],
+    [
+      'echo route without marker falls back to stock text',
+      messagePayload('md_echo', { messages: [u('无标记')] }).choices[0].message.content,
+      TEXT_REPLY,
+    ],
   ]
+  // 流式形态（e2e 配置 stream:'yes' 走这条）：delta 拼接后必须逐字节还原
+  // 载荷——等分切片落在任意 UTF-16 码元边界，CJK 多行文本不得被改写。
+  const ECHO_LONG = [
+    '链接边界样例：',
+    '服务地址 `http://example.com/docs/report.md` 请查阅',
+    '报告在 C:\\Temp\\报.md 目录下',
+    'E2E_LINK_BOUNDARY_END',
+  ].join('\n')
+  const echoDeltas = sseFrames('md_echo', { messages: [u(`E2E_MD_ECHO\n${ECHO_LONG}`)] })
+    .filter((f) => f.startsWith('data: {'))
+    .map((f) => JSON.parse(f.slice(6)).choices[0].delta.content ?? '')
+    .join('')
+  cases.push(['echo SSE deltas reassemble to the verbatim payload', echoDeltas, ECHO_LONG])
   const failed = cases.filter(([, got, want]) => got !== want)
   for (const [name, got, want] of failed)
     console.error(`[self-test] FAIL ${name}: got ${JSON.stringify(got)} want ${JSON.stringify(want)}`)

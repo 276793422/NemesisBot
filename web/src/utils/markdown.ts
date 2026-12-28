@@ -154,8 +154,9 @@ export function renderMarkdownHtml(text: string, opts?: MarkdownRenderOptions): 
   // （皮肤引擎 data-nb-html 同源消费）；stripRemoteMedia 是消毒后的第二道
   // 增量收窄（远程/相对媒体加载剥离，仅 markdown 管线，BUG-20261115-033）。
   const html = stripRemoteMedia(sanitizeHtmlFragment(raw))
-  // 锚规范化先行：scheme-less 路径 href 收编 file-link、其余 scheme-less
-  // 解包为文本——解包出的路径文本随后被 linkifyFilePaths 正常收编。
+  // 锚规范化先行：死锚清理解包、带 scheme 的 href 统一外部地址待遇（不再
+  // 误收编）、scheme-less 路径 href 收编 file-link、其余 scheme-less 解包为
+  // 文本——解包出的路径文本随后被 linkifyFilePaths 正常收编。
   const normalized = normalizeAnchors(html)
   // marked 输出的表格标签无属性、形态稳定——就地包装为滚动容器。
   const linked = linkifyFilePaths(normalized)
@@ -168,11 +169,38 @@ export function renderMarkdownHtml(text: string, opts?: MarkdownRenderOptions): 
 // 文件路径 linkify（2026-10-19 用户报告问题 2：模型输出 markdown 里的文件
 // 路径在 UI 上不可点击，用户得手动翻目录找文件）。
 //
-// 安全面：入口是**消毒后**的 DOM——本函数只把纯文本节点中的路径 token 包成
-// `<a class="file-link" data-path>`（textContent 赋值，无 innerHTML 注入面），
-// 跳过已有 <a> 与代码块 <pre>。点击行为由 ChatPanel 事件委托调 WSAPI
-// `fs.open`，后端做 containment + 扩展名白名单（防「模型写 evil.bat → 聊天
-// 链接 → 点击执行」链——非白名单类型降级为文件管理器定位，不执行）。
+// 安全面：入口是**消毒后**的 DOM——本函数只把文本节点中的 token 包成
+// `<a class="file-link" data-path>` 或外链 `<a href>`（textContent/setAttribute
+// 赋值，无 innerHTML 注入面），跳过已有 <a> 与代码块 <pre>。点击行为由
+// ChatPanel 事件委托调 WSAPI `fs.open`，后端做 containment + 扩展名白名单
+// （防「模型写 evil.bat → 聊天链接 → 点击执行」链——非白名单类型降级为文件
+// 管理器定位，不执行）。
+//
+// URL 与路径的分界纪律（2026-12-28 URL 撕裂教训固化）：
+// 1. URL 结构段整段认领（唯一承重防线）——URLISH_SPAN_RE 认两类起头：
+//    scheme + 冒号 + 分隔符（http:// 、http:/ 、file:/C:/… 、https:\…）与
+//    host:port + 分隔符（localhost:8080/ 、127.0.0.1:8000/ ）。命中段从
+//    起头一路占到空白/引号/尖括号，整段先占位；其中 http(s)/ftp + 双分隔符
+//    （`/` `\` 任意组合；marked autolink 同款 scheme 集）→ 外链，其余整段
+//    不碰不包
+//    （禁区）。路径臂只扫段外的 gap——URL 里的文件名、扩展名、端口数字
+//    永不被二次处理成 file-link（http://evil.com/file.md 的 file.md 不成
+//    file-link）。原始腐蚀形态正是路径臂在 http:// 的 `p:` 处起劈：盘符臂
+//    = 单字母+冒号+分隔符，恰好是 URL 中段的子串，网页被撕成 p://…
+//    file-link（点击走 fs.open 打不开）。盘符臂自身救不了——给它加词首
+//    负向后行只是把撕裂挪成「URL 头 + 尾巴 file-link」，分界只能靠 URL
+//    结构段先占位。
+// 2. 「冒号前不止一个 scheme/主机名字符」= URL 结构强信号。单字母 + 冒号 +
+//    分隔符是盘符路径（C:\ 、C:/、含 C:// 双斜杠手滑形态），与词首单字母
+//    自定义 scheme（p://）同形——歧义形态保持旧行为按盘符路径认；URL 中段
+//    的单字母永远跟在多字符 scheme 后面，被第 1 条整段认领，轮不到盘符臂。
+// 3. 路径 token 必须从头起——相对路径命中若只是某个绝对形态词
+//    （/home/… 、//server/… 、~/…）的尾巴，成链只会得到一条丢头的假相对
+//    路径，不成链（isAbsoluteHeadTail）。
+// 新增匹配臂必须表态：落在哪个区间通道（URL 结构段 / gap 内路径）、与既有
+// 臂的互斥关系——**不许往 PATH_TOKEN_RE 加裸子串臂**。区间计算集中在纯
+// 函数 computeLinkSpans（text → spans，不碰 DOM）；DOM 消费层只负责按
+// spans 切片替换。
 // ---------------------------------------------------------------------------
 
 /// 白名单扩展名（与后端 fs.rs OPENABLE_EXTENSIONS 口径一致；裸文件名与
@@ -184,9 +212,10 @@ const LINKABLE_EXTS = 'md|txt|log|json|csv|pdf|png|jpg|jpeg|gif|webp|bmp'
 /// 常态——JS `\w` 只认 ASCII，不补 CJK 则中文相对路径永远不成链。
 const SEG = `[\\w\\u3400-\\u4dbf\\u4e00-\\u9fff@.-]`
 
-/// 路径 token 三形态合一：
+/// 路径 token 三形态合一（子串 matchAll 扫描——URL 结构段已先行整段占位，
+/// 本正则只在段外 gap 内跑，互斥由 computeLinkSpans 保证）：
 /// 1. Windows 绝对路径（盘符 + 根 + 非空白段——无扩展名也收，点击开目录；
-///    `[^\s...]` 天然收 CJK）；
+///    `[^\s...]` 天然收 CJK）。
 /// 2. 带目录的相对路径（`src/notes.md`、`./reports/x.log`、`docs/总结.md`）；
 /// 3. 裸文件名（`README.md`——必须命中白名单扩展名；**保持 ASCII 段类**：
 ///    收 CJK 会把「这是README.md」的「这是」吞进路径，反而退化）。
@@ -199,6 +228,34 @@ const PATH_TOKEN_RE = new RegExp(
 )
 /// 无 g 副本（快速预判——/g 正则 .test 有 lastIndex 状态，不能复用）。
 const PATH_TOKEN_TEST_RE = new RegExp(PATH_TOKEN_RE.source)
+
+/// host:port 起头（`localhost:8080/`、`127.0.0.1:8000/`、`[::1]:8080/`）：
+/// 无 scheme 的开发地址同样不是本地路径（端口 2–5 位，后随分隔符）。
+const HOST_PORT_PREFIX =
+  `(?:[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*|\\[[0-9A-Fa-f:.]+\\]):\\d{2,5}(?=[\\\\/])`
+
+/// URL 结构段起头 + 整段（URL 通道与禁区的单一提取器，分界纪律第 1 条）。
+/// 「冒号前不止一个 scheme 字符」是 URL 结构的强信号，捕获组 1 = scheme +
+/// 冒号（后随分隔符——含少一个斜杠的 `http:/` 、`file:/C:/…` 与反斜杠形态）；
+/// 无捕获组 = host:port 形态。单字母 + 冒号 + 分隔符（`C:\`、`C://`）是
+/// 盘符路径不在此列（纪律第 2 条）。命中段从起头一路占到空白/引号（含
+/// 反引号）/尖括号为止（整段占位；反斜杠算段内字符——`https:\\x`、`\/`
+/// 转义残留这类畸形 URL 形态也要整段认领，不能让路径臂钻进去）；段内含
+/// `(` `)`（维基 URL）——裁尾交给 trimUrlToken 的括号平衡回补。
+const URLISH_SPAN_RE = new RegExp(
+  `(?:([A-Za-z][A-Za-z0-9+.-]+:)[\\\\/]|${HOST_PORT_PREFIX})[^\\s<>\\\`"']*`,
+  'g',
+)
+/// 无 g 副本——只做**线性预筛**，不用整段正则做预筛：整段正则的 scheme 臂
+/// （`[A-Za-z0-9+.-]+:`）在超长无分隔字母数字串上每个起点都要回溯到串尾，
+/// 整体 O(n²)；这里锚在冒号上（每个冒号 O(1)）——URL 结构段的冒号必随分隔符
+/// （scheme 形态）或 2–5 位端口 + 分隔符（host:port 形态），是必要条件的超集：
+/// 预筛放行的假阳性交给整段扫描自然落空，不会漏。
+const URLISH_CANDIDATE_TEST_RE = /:(?=[\\/])|:(?=\d{2,5}(?=[\\/]))/
+/// token 起头的 URL 结构形态（isLinkablePath 的纵深防线，同源定义）。
+const URLISH_HEAD_TEST_RE = new RegExp(
+  `^(?:(?:[A-Za-z][A-Za-z0-9+.-]+:)[\\\\/]|${HOST_PORT_PREFIX})`,
+)
 
 /// 尾部标点裁剪：贪婪匹配会把句尾 `。` `）` `)` 等吞进 token，成链前剥掉。
 const TRAILING_PUNCT_RE = /[.,;:!?)\]}>'"`、。，；：！？）】》」』]+$/
@@ -213,46 +270,182 @@ function trimToken(raw: string): string {
 /** 判定 token 是否值得成链：绝对路径直接过；相对/裸名必须白名单扩展名。 */
 function isLinkablePath(tok: string): boolean {
   if (!tok) return false
+  // URL 结构形态不是本地路径——区间互斥（computeLinkSpans）已保证路径臂
+  // 不进 URL 结构段，这里是纵深防线：互斥失灵时不把
+  // http://evil.com/file.md 的尾巴收编成 file-link。
+  if (URLISH_HEAD_TEST_RE.test(tok)) return false
   if (/^[A-Za-z]:[\\/]/.test(tok)) return true
   const m = tok.match(new RegExp(`\\.(?:${LINKABLE_EXTS})$`, 'i'))
   return m !== null
 }
 
-/** 单个文本节点内的路径 token → <a class="file-link"> 序列替换。 */
-function replacePathTokensIn(node: Text): void {
+/// URL token 裁尾后的括号平衡回补：TRAILING_PUNCT 的 `)` 臂会把维基形态
+/// `http://x/A_(b)` 的闭合括号裁掉（URL 破损）——被裁段以 `)` 起头且 token
+/// 内 `(` 多于 `)` 时逐个还原，平衡即停（正文括号 `http://x/a)` 仍被裁）。
+function countChar(s: string, ch: string): number {
+  let n = 0
+  for (const c of s) if (c === ch) n++
+  return n
+}
+
+function trimUrlToken(raw: string): string {
+  let t = raw.replace(TRAILING_PUNCT_RE, '')
+  while (
+    t.length < raw.length &&
+    raw[t.length] === ')' &&
+    countChar(t, '(') > countChar(t, ')')
+  ) {
+    t += ')'
+  }
+  return t
+}
+
+/** 单个 linkify 区间：start/end 是 token 本体，tailLen 是被裁掉的尾部标点长度。 */
+interface LinkSpan {
+  start: number
+  end: number
+  tailLen: number
+  kind: 'url' | 'path'
+  token: string
+}
+
+/**
+ * 丢头尾巴判定（分界纪律第 3 条）：相对路径命中紧跟在分隔符之后，且所在
+ * 词以分隔符或 `~/` 起头（`/home/…`、`//server/…`、`\server\…`、`~/…`）——
+ * 词头是路径臂表示不了的绝对形态（POSIX 根 / UNC / home），命中只是它的
+ * 尾巴，成链=丢头的假相对路径（相对工作区根解析必落空）。省略号/变量前缀
+ * （`…/docs/a.md`、`${WS}/docs/a.md`）不在列：尾巴本身是合法相对路径，
+ * 照常成链。只在单 gap 内回溯（gap 以空白或引号/尖括号起头）。
+ */
+function isAbsoluteHeadTail(seg: string, localAt: number): boolean {
+  if (localAt === 0) return false
+  const prev = seg[localAt - 1]
+  if (prev !== '/' && prev !== '\\') return false
+  let s = localAt - 1
+  while (s > 0 && !/\s/.test(seg[s - 1])) s--
+  return /^(?:[\\/]|~[\\/])/.test(seg.slice(s, localAt))
+}
+
+/**
+ * 单文本节点内的链接区间计算（纯函数，不碰 DOM）：两类区间互斥显式。
+ * 1. URL 结构段整体扫描（URLISH_SPAN_RE，整段占位）——http(s)/ftp + 双分隔符
+ *    （`/` `\` 任意组合；marked autolink 同款 scheme 集）→ URL
+ *    span（外链）；其余（其他 scheme、单分隔符 scheme 形态、host:port）
+ *    → 禁区（不生成链）；被裁掉的尾部标点还原为普通文本；
+ * 2. 剩余 gap 内路径 token → path span（丢头尾巴不成链）。
+ */
+function computeLinkSpans(text: string): LinkSpan[] {
+  const spans: LinkSpan[] = []
+  const taken: Array<[number, number]> = []
+  for (const m of text.matchAll(URLISH_SPAN_RE)) {
+    const at = m.index ?? 0
+    const raw = m[0]
+    // 整段占位（URL 或禁区都保护——路径臂永不进 URL 结构段）。
+    taken.push([at, at + raw.length])
+    const scheme = m[1]
+    if (!scheme) continue // host:port 形态：禁区
+    // 外链只认 marked autolink 同款 scheme 集（http/https/ftp）+ scheme 后双分隔符
+    // （`/` `\` 任意组合：特殊 scheme 下浏览器把 `\` 当 `/` 解析，`https:\/x`
+    // （JSON 转义残留）与 `https:\\x` 点击同样可达）——本通道的职责是兜 autolink
+    // 没接手的形态，语法口径与之对齐；单分隔符形态（http:/x）与其他 scheme 一律
+    // 禁区（marked 不自动链接，不自作主张）。
+    if (!/^(?:https?|ftp):[\\/]{2}/i.test(raw)) continue
+    const tok = trimUrlToken(raw)
+    // 主体 host-start 判定：scheme 后的分隔符 run（≥2 个 `/` `\` 任意混合）整段
+    // 跳过，run 后必须紧跟 host 起头字符（字母/数字/`-`/`[`——marked autolink
+    // 的 host 起步集同款）。WHATWG 解析器对多余分隔符宽容（`https:////x` 归一
+    // `https://x/`、JSON 转义残留 `https:\/\/x.md` 四字符两对分隔符同样可达），
+    // 故 run 多长都可；run 后没有 host 字符才是真残缺：`http://`（截断，浏览器
+    // 抛 Invalid URL）、`http://，`（CJK 标点邻接，host 起步集外，marked 同款
+    // 不接手）不链。
+    if (!/^[\\/]{2,}[a-z0-9[\]-]/i.test(tok.slice(scheme.length))) continue
+    spans.push({
+      start: at,
+      end: at + tok.length,
+      tailLen: raw.length - tok.length,
+      kind: 'url',
+      token: tok,
+    })
+  }
+  // 已占区间求 gap，路径臂只扫 gap（区间互斥的实现本体）。
+  taken.sort((a, b) => a[0] - b[0])
+  let cursor = 0
+  const gaps: Array<[number, number]> = []
+  for (const [s, e] of taken) {
+    if (s > cursor) gaps.push([cursor, s])
+    cursor = Math.max(cursor, e)
+  }
+  if (cursor < text.length) gaps.push([cursor, text.length])
+  for (const [gs, ge] of gaps) {
+    const seg = text.slice(gs, ge)
+    for (const m of seg.matchAll(PATH_TOKEN_RE)) {
+      const tok = trimToken(m[0])
+      if (!isLinkablePath(tok)) continue
+      const localAt = m.index ?? 0
+      // 丢头尾巴判定只对相对形态生效（盘符绝对路径自带根）。
+      if (!/^[A-Za-z]:[\\/]/.test(m[0]) && isAbsoluteHeadTail(seg, localAt)) continue
+      spans.push({
+        start: gs + localAt,
+        end: gs + localAt + tok.length,
+        tailLen: m[0].length - tok.length,
+        kind: 'path',
+        token: tok,
+      })
+    }
+  }
+  spans.sort((a, b) => a.start - b.start)
+  return spans
+}
+
+function makeExtLink(url: string): HTMLAnchorElement {
+  const a = document.createElement('a')
+  a.setAttribute('href', url)
+  a.setAttribute('target', '_blank')
+  a.setAttribute('rel', 'noopener noreferrer')
+  a.textContent = url
+  return a
+}
+
+function makeFileLink(path: string): HTMLAnchorElement {
+  const a = document.createElement('a')
+  a.className = 'file-link'
+  a.dataset.path = path
+  a.textContent = path
+  a.title = '打开文件'
+  return a
+}
+
+/** 单个文本节点内的链接区间 → 锚序列替换（按 computeLinkSpans 切片）。 */
+function replaceTokensIn(node: Text): void {
   const text = node.data
+  const spans = computeLinkSpans(text)
+  if (spans.length === 0) return
   const frag = document.createDocumentFragment()
   let idx = 0
-  let changed = false
-  for (const m of text.matchAll(PATH_TOKEN_RE)) {
-    const tok = trimToken(m[0])
-    if (!isLinkablePath(tok)) continue
-    const at = m.index ?? 0
-    frag.append(document.createTextNode(text.slice(idx, at)))
-    const a = document.createElement('a')
-    a.className = 'file-link'
-    a.dataset.path = tok
-    a.textContent = tok
-    a.title = '打开文件'
-    frag.append(a)
+  for (const s of spans) {
+    if (s.start > idx) frag.append(document.createTextNode(text.slice(idx, s.start)))
+    if (s.kind === 'url') frag.append(makeExtLink(s.token))
+    else frag.append(makeFileLink(s.token))
     // 被裁掉的尾部标点还原为普通文本。
-    const rest = m[0].slice(tok.length)
-    if (rest) frag.append(document.createTextNode(rest))
-    idx = at + m[0].length
-    changed = true
+    if (s.tailLen > 0) {
+      frag.append(document.createTextNode(text.slice(s.end, s.end + s.tailLen)))
+    }
+    idx = s.end + s.tailLen
   }
-  if (!changed) return
-  frag.append(document.createTextNode(text.slice(idx)))
+  if (idx < text.length) frag.append(document.createTextNode(text.slice(idx)))
   node.replaceWith(frag)
 }
 
 /**
- * 消毒后 HTML 的文件路径 linkify（sanitize 之后、v-html 之前调用）。
- * 只处理文本节点；已有 <a> 内与代码块 <pre> 内跳过（inline <code> 参与——
- * 模型常用行内代码包路径）。
+ * 消毒后 HTML 的链接 linkify（sanitize 之后、v-html 之前调用）：路径 →
+ * file-link、裸文本 http(s)/ftp URL → 外链（marked autolink 先接手大部分裸
+ * URL——本通道只兜 autolink 没接手的形态，如行内代码内、被前导字符粘住的
+ * URL）；URL 结构段（其他 scheme、host:port 等）整段禁区不成链。只处理文本
+ * 节点；已有 <a> 内与代码块 <pre> 内跳过（inline <code> 参与——模型常用行内
+ * 代码包路径，URL 与路径同待遇可点击）。
  */
 export function linkifyFilePaths(html: string): string {
-  if (!PATH_TOKEN_TEST_RE.test(html)) return html
+  if (!PATH_TOKEN_TEST_RE.test(html) && !URLISH_CANDIDATE_TEST_RE.test(html)) return html
   const holder = document.createElement('div')
   holder.innerHTML = html // 已过 DOMPurify，安全
   const walker = document.createTreeWalker(holder, NodeFilter.SHOW_TEXT)
@@ -266,9 +459,9 @@ export function linkifyFilePaths(html: string): string {
     // 视觉上凭空消失。SVG 图（模型常画流程图/架构图）内的路径字样保留原
     // 文本最诚实；SVG 内链接收编归 normalizeAnchors 的命名空间安全臂。
     if (parent.namespaceURI && parent.namespaceURI !== 'http://www.w3.org/1999/xhtml') continue
-    if (PATH_TOKEN_TEST_RE.test(t.data)) targets.push(t)
+    if (PATH_TOKEN_TEST_RE.test(t.data) || URLISH_CANDIDATE_TEST_RE.test(t.data)) targets.push(t)
   }
-  for (const t of targets) replacePathTokensIn(t)
+  for (const t of targets) replaceTokensIn(t)
   return holder.innerHTML
 }
 
@@ -277,15 +470,28 @@ export function linkifyFilePaths(html: string): string {
 // [label](dest) 一律渲染成 <a href>，而 linkifyFilePaths 显式跳过已有 <a>——
 // 同一本地路径「纯文本写」成 file-link（点击走 fs.open 安全打开），「链接
 // 语法写」却是裸 href，无任何委托拦截 → 浏览器按相对 URL 导航（报错页）。
-// 本 pass 在消毒后 DOM 上把锚分成四类：页内锚点 / mailto/tel 不动；http(s)
-// 补 target=_blank + rel noopener（不把整个 Dashboard 导航走）；scheme-less
-// 路径形态（与纯文本 arm 同一 isLinkablePath/白名单口径）收编 file-link；
-// 其余 scheme-less（协议相对 //、裸词、未知外部协议）解包为纯文本——
-// `.markdown-body a` 有链接样式，保元素删 href 会留假可点击观感，解包才诚实
-// （DOMPurify 已把 javascript:/data: 等活动 scheme 连 href 摘掉，本 pass 见到
-// 的 scheme-less 只剩 inert 导航面；盘符形态 href（`C:\...`/`C:/...`）同样在
-// DOMPurify 层被整体摘除（/i 旗标下 `[^a-z]` 连大写字母一起排除，`C:` 被当
-// scheme 拒绝）——到不了本 pass，label 保留、无导航，属上游已中性化）。
+// 本 pass 在消毒后 DOM 上先清死锚再分五类：
+// 1. 死锚（无 href）——DOMPurify 摘 href 后残留的裸 <a>（[x](p://y) 形态）
+//    有链接样式但点不动，假可点击观感；解包为纯文本（label 保留，路径/URL
+//    字样若在 label 里随后被 linkifyFilePaths 正常处理）。
+// 2. 页内锚点（# 开头）不动；
+// 3. mailto/tel 不动（浏览器原生处理）；
+// 4. 任意其他带 scheme 的 href（http(s)/ftp/ws/自定义）= 外部地址，统一
+//    补 target=_blank + rel noopener（不把 Dashboard 整页导航走）。http(s)
+//    与其他 scheme 同待遇是刻意的：scheme 前缀是 URL 语义强信号，非
+//    http(s) 的带 scheme href（ftp://evil.com/file.md）绝不落 scheme-less
+//    桶被误收编成 file-link——2026-12-28 撕裂教训的第二腐蚀源；
+// 5. scheme-less：路径形态（与纯文本 arm 同一 isLinkablePath/白名单口径）
+//    收编 file-link——含 origin 绝对 / 协议相对 / home 词头的 href（`/api/…`、
+//    `//host/…`、`~/…`，非字母起头能穿过 DOMPurify）：href 在场 = 页面导航
+//    面（SPA 路由/跨站跳转），收编即消灭（href 摘除 + data-path 承载，
+//    fs.open 对工作区外路径诚实报错兜底）；其余非路径形态（裸词）解包为
+//    纯文本——`.markdown-body a` 有链接样式，保元素删 href 会留假可点击
+//    观感，解包才诚实。
+// （DOMPurify 已把 javascript:/data: 等活动 scheme 连 href 摘掉；盘符形态
+// href（`C:\...`/`C:/...`）现状同样在 DOMPurify 层被整体摘除——防御臂见
+// normalizeAnchors 内注释；到不了本 pass 时 label 保留、无导航，属上游已
+// 中性化。）
 // 注意 marked 对 href 跑 encodeURI
 // （中文/空格/反斜杠 → 百分号编码），判定与 data-path 都基于解码后的原始
 // 路径；解不开（坏编码）按不可信处理解包。
@@ -295,6 +501,14 @@ export function linkifyFilePaths(html: string): string {
 /// 「冒号紧邻数字且在结尾」（`C:\dir` 盘符冒号不在结尾，不受影响）。
 const HREF_LINE_SUFFIX_RE = /:\d+$/
 
+/// 带 scheme 的 href（RFC 3986 scheme 形态：字母起头 + [A-Za-z0-9+.-]* +
+/// 冒号）。mailto/tel 之外的命中 = 外部地址。盘符形态（`C:\`）形似 scheme
+/// 但不是——normalizeAnchors 的调用方须先排除（见内注释）。
+const HREF_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/i
+
+/// 盘符形态 href（`C:\`/`C:/`）——不是 URL scheme。
+const HREF_DRIVE_RE = /^[A-Za-z]:[\\/]/
+
 function unwrapAnchor(a: HTMLAnchorElement): void {
   a.replaceWith(...Array.from(a.childNodes))
 }
@@ -303,16 +517,28 @@ function normalizeAnchors(html: string): string {
   if (!/<a[\s>]/i.test(html)) return html
   const holder = document.createElement('div')
   holder.innerHTML = html // 已过 DOMPurify，安全
+  // 死锚清理（先行）：file-link 在本 pass 之后由 linkifyFilePaths 生成
+  // （无 href、有 data-path），不受本循环影响。
+  for (const a of Array.from(holder.querySelectorAll('a'))) {
+    if (a.namespaceURI && a.namespaceURI !== 'http://www.w3.org/1999/xhtml') continue
+    if (a.hasAttribute('href') || a.hasAttribute('name') || a.hasAttribute('id')) continue
+    unwrapAnchor(a)
+  }
   for (const a of Array.from(holder.querySelectorAll<HTMLAnchorElement>('a[href]'))) {
     const href = a.getAttribute('href') ?? ''
     if (href.startsWith('#')) continue // 页内锚点
-    if (/^https?:/i.test(href)) {
-      // 外部网页：新窗口打开，不把 Dashboard 整页导航走；rel 防反向接管。
+    if (!HREF_DRIVE_RE.test(href) && HREF_SCHEME_RE.test(href)) {
+      if (/^(mailto|tel):/i.test(href)) continue
+      // 外部地址（含 http(s) 与其他任意 scheme）：新窗口打开，不把
+      // Dashboard 整页导航走；rel 防反向接管。
       a.setAttribute('target', '_blank')
       a.setAttribute('rel', 'noopener noreferrer')
       continue
     }
-    if (/^(mailto|tel):/i.test(href)) continue
+    // 盘符形态 href（C:\、C:/）落到 scheme-less 流程：与纯文本 arm 同一
+    // isLinkablePath 口径收编（fs.open 后端 containment 兜底），不当外链
+    // 处理。现状 DOMPurify 已把这类 href 整体摘除到不了这（被当 scheme
+    // 拒绝），此分支是防御臂——上游行为变化时不误判。
     let decoded = ''
     try {
       decoded = decodeURIComponent(href)
@@ -340,7 +566,7 @@ function normalizeAnchors(html: string): string {
       if (!a.textContent?.trim()) a.textContent = stripped
       a.setAttribute('title', '打开文件')
     } else {
-      // 其余 scheme-less（//、裸词、未知协议、坏编码）：解包消灭导航面。
+      // 其余 scheme-less（//、裸词、坏编码）：解包消灭导航面。
       unwrapAnchor(a)
     }
   }

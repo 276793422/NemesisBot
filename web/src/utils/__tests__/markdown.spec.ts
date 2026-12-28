@@ -490,3 +490,340 @@ describe('renderMarkdownHtml 锚规范化（markdown 链接收编）', () => {
     expect(html).toContain('标签')
   })
 })
+
+// ---- URL 与路径识别边界（2026-12-28 撕裂修复，v3）----
+// 三防线契约（真相源 markdown.ts「管线纪律」注释）：
+// 1. URL 结构段整段占位——URLISH_SPAN_RE 是 URL 通道与禁区的单一提取器
+//    （scheme:// 或 host:port 起头整段认领），路径臂只扫段外 gap，互斥由
+//    区间计算保证，纵深防线 isLinkablePath 兜互斥失灵；
+// 2. 外链判定 = http(s)/ftp + 双分隔符（/ \ 任意组合）+ 主体 host 起头字符
+//    （marked autolink 同款 scheme 集与口径）——单分隔符形态、其他 scheme、
+//    host:port、裸/残缺 scheme 一律禁区不碰不包；
+// 3. 丢头尾巴不成链——POSIX 根 / UNC / home 词头的相对命中只是尾巴
+//    （相对解析必落空），省略号/变量前缀照常。
+// 原始腐蚀形态：盘符臂是裸子串 matchAll，在 http:// 的 `p:` 处命中
+// （单字母+冒号+斜杠），把网页 URL 撕成 p://… file-link（点击走 fs.open
+// 打不开）；第二腐蚀源：normalizeAnchors 把带 scheme 的 href（ftp://…）
+// 落 scheme-less 桶误收编 file-link。
+
+describe('URL 与路径识别边界（2026-12-28 撕裂修复）', () => {
+  const paths = (html: string) => [...html.matchAll(/data-path="([^"]*)"/g)].map((m) => m[1])
+  const extLinks = (html: string) =>
+    [...html.matchAll(/<a href="([^"]*)" target="_blank"/g)].map((m) => m[1])
+
+  it('行内代码包裹的 http URL：整体成外链，不撕成 p:// file-link（原始腐蚀形态）', () => {
+    const html = renderMarkdownHtml('服务地址是 `http://123.123.123.1:8080/api`')
+    expect(paths(html)).toEqual([])
+    expect(extLinks(html)).toContain('http://123.123.123.1:8080/api')
+  })
+
+  it('纯文本 http URL 含白名单扩展名（.md）：URL 整体消费，file.md 不成 file-link', () => {
+    const html = renderMarkdownHtml('文档在 http://evil.com/README.md 请查阅')
+    expect(paths(html)).toEqual([])
+    expect(extLinks(html)).toContain('http://evil.com/README.md')
+  })
+
+  it('URL 与盘符路径并存（空格分隔）：外链和 file-link 各归各', () => {
+    const html = renderMarkdownHtml('线上 http://example.com/status 本地 C:\\Temp\\a.md')
+    expect(extLinks(html)).toContain('http://example.com/status')
+    expect(paths(html)).toEqual(['C:\\Temp\\a.md'])
+  })
+
+  it('同一文本节点内 scheme 禁区与盘符路径并存：各归各（同节点区间互斥）', () => {
+    // 单个行内代码 = 单文本节点：myapp:// 段禁区占位，同节点的盘符路径照常
+    // 成链——computeLinkSpans 的 gap 切分实测。
+    const html = renderMarkdownHtml('镜像 `myapp://evil.com/file.md 和 C:\\Temp\\a.md` 同看')
+    expect(paths(html)).toEqual(['C:\\Temp\\a.md'])
+    expect(html).not.toContain('href=')
+    expect(html).toContain('myapp://evil.com/file.md')
+  })
+
+  it('URL 邻接中文逗号：marked autolink 固有边界（连字吞进 href，非本次回归，已知残留）', () => {
+    // marked 的 autolink 尾标点回退不含中文标点——`，本地` 被吞进 URL。
+    // 修复前行为相同（归 marked），本次不碰 marked 内部；危害面 = 外链
+    // 404（仍是网页导航），不撕 file-link。与 T3 CJK 尾部边界同族。
+    const html = renderMarkdownHtml('线上 http://example.com/status，本地 C:\\Temp\\a.md')
+    expect(paths(html)).toEqual(['C:\\Temp\\a.md'])
+    expect(html).toContain('href="http://example.com/status')
+    expect(html).toContain('target="_blank"')
+  })
+
+  it('URL 尾部中文句号：裁尾还原标点（行内代码形态，裁剪归我方通道）', () => {
+    const html = renderMarkdownHtml('见 `http://example.com/a。`')
+    expect(extLinks(html)).toContain('http://example.com/a')
+    expect(html).toContain('。')
+  })
+
+  it('URL 内平衡括号（维基形态）完整保留；正文括号仍裁', () => {
+    const keep = renderMarkdownHtml('条目 `http://example.com/A_(b)` 引用')
+    expect(extLinks(keep)).toContain('http://example.com/A_(b)')
+    const trim = renderMarkdownHtml('条目 `http://example.com/a)` 引用')
+    expect(extLinks(trim)).toContain('http://example.com/a')
+  })
+
+  it('行内代码里的 ftp:// 段：双分隔符外链（v3：ftp 纳入外链集，marked autolink 同款 scheme 集）', () => {
+    const html = renderMarkdownHtml('镜像在 `ftp://evil.com/file.md`')
+    expect(paths(html)).toEqual([])
+    expect(extLinks(html)).toContain('ftp://evil.com/file.md')
+  })
+
+  it('纯文本 p://y/file.md：单字母+:// 按盘符形态成 file-link（v3 恢复旧行为）', () => {
+    const html = renderMarkdownHtml('资源在 p://y/file.md')
+    expect(paths(html)).toEqual(['p://y/file.md'])
+    expect(html).not.toContain('href=')
+  })
+
+  it('autolink 的 ftp:// URL（href 在场）：外部地址待遇，不收编 file-link（第二腐蚀源）', () => {
+    const html = renderMarkdownHtml('<ftp://evil.com/file.md>')
+    expect(paths(html)).toEqual([])
+    expect(html).toContain('href="ftp://evil.com/file.md"')
+    expect(html).toContain('target="_blank"')
+  })
+
+  it('authored 链接 [x](ftp://evil.com/file.md)：外链待遇不收编', () => {
+    const html = renderMarkdownHtml('[x](ftp://evil.com/file.md)')
+    expect(paths(html)).toEqual([])
+    expect(html).toContain('href="ftp://evil.com/file.md"')
+    expect(html).toContain('target="_blank"')
+  })
+
+  it('DOMPurify 摘 href 后的死锚（[x](p://y)）：解包为纯文本（假可点击观感消灭）', () => {
+    const html = renderMarkdownHtml('[x](p://y)')
+    expect(html).not.toContain('<a')
+    expect(html).not.toContain('href=')
+    expect(html).toContain('x')
+  })
+
+  it('纯文本 C:\\Temp\\报.md 仍成 file-link（负向后行不伤正例）', () => {
+    const html = renderMarkdownHtml('报告在 C:\\Temp\\报.md')
+    expect(paths(html)).toEqual(['C:\\Temp\\报.md'])
+  })
+
+  it('CJK 紧邻盘符（打开C:\\Temp\\日志.txt）仍成链——负向后行只拦 ASCII 词字符', () => {
+    const html = renderMarkdownHtml('打开C:\\Temp\\日志.txt')
+    expect(paths(html)).toEqual(['C:\\Temp\\日志.txt'])
+  })
+
+  it('裸 URL：marked autolink 先行，外链正常（对照基线不变）', () => {
+    const html = renderMarkdownHtml('见 https://example.com/docs 参考')
+    expect(extLinks(html)).toContain('https://example.com/docs')
+    expect(paths(html)).toEqual([])
+  })
+
+  it('相对路径与中文文件名不受 URL 批影响（对照基线不变）', () => {
+    const html = renderMarkdownHtml('见 docs/总结.md 与 ./reports/x.log')
+    expect(paths(html).sort()).toEqual(['./reports/x.log', 'docs/总结.md'])
+  })
+
+  // ---- v3 外链判定面：双分隔符 + host 起头（marked 同款口径）----
+
+  it('行内码反斜杠分隔 URL（https:\\\\x.md）：双分隔符成外链（\\ 与 / 同权）', () => {
+    // 行内码不反转义，字面双反斜杠保留——特殊 scheme 下浏览器把 \ 当 / 解析。
+    const html = renderMarkdownHtml('站点 `https:\\\\x.md` 直达')
+    expect(paths(html)).toEqual([])
+    expect(extLinks(html)).toContain('https:\\\\x.md')
+  })
+
+  it('行内码 JSON 转义残留（https:\\/\\/x.md）：双分隔符成外链', () => {
+    const html = renderMarkdownHtml('站点 `https:\\/\\/x.md` 直达')
+    expect(paths(html)).toEqual([])
+    expect(extLinks(html)).toContain('https:\\/\\/x.md')
+  })
+
+  it('纯文本 https:\\\\x.md：markdown 反转义成单反斜杠 → 单分隔符禁区', () => {
+    const html = renderMarkdownHtml('站点 https:\\\\x.md 直达')
+    expect(paths(html)).toEqual([])
+    expect(html).not.toContain('href=')
+    expect(html).toContain('https:\\x.md')
+  })
+
+  it('autolink 不认的 URL（http://[::1]:8080/a.txt）：我方通道兜底成外链', () => {
+    // marked autolink 的 host 类不含 `[`，IPv6 形态它不接手——URL 结构段
+    // 整段占位后按同一外链判定兜底，行为与 autolink 接手时一致。
+    const html = renderMarkdownHtml('服务 http://[::1]:8080/a.txt 在跑')
+    expect(paths(html)).toEqual([])
+    expect(extLinks(html)).toContain('http://[::1]:8080/a.txt')
+  })
+
+  it('IDN 域名（https://例子.com）：不链——host 起头字符集与 marked 同款（已知边界）', () => {
+    const html = renderMarkdownHtml('站点 https://例子.com/docs 说明')
+    expect(paths(html)).toEqual([])
+    expect(html).not.toContain('href=')
+  })
+
+  it('裸/残缺 scheme 不成链：http:// 截断', () => {
+    const html = renderMarkdownHtml('地址是 http:// 没了')
+    expect(paths(html)).toEqual([])
+    expect(html).not.toContain('href=')
+    expect(html).toContain('http://')
+  })
+
+  it('多分隔符 run（http:///x.md）：WHATWG 跳多余分隔符归一可达，兜底成外链', () => {
+    // 浏览器实证：new URL('http:///x.md') = http://x.md/（special authority
+    // ignore slashes 跳过多余分隔符）——marked 不接手，本通道按同一 host-start
+    // 口径兜底（run 后有 host 起头字符即链）。
+    const html = renderMarkdownHtml('地址 http:///x.md 多斜杠')
+    expect(paths(html)).toEqual([])
+    expect(extLinks(html)).toContain('http:///x.md')
+  })
+
+  it('裸/残缺 scheme 不成链：http://， CJK 标点被尾段吞进后主体为空', () => {
+    const html = renderMarkdownHtml('地址 http://，后续')
+    expect(paths(html)).toEqual([])
+    expect(html).not.toContain('href=')
+  })
+
+  it('单分隔符 URL 禁区：http:/example.com（marked 不自动链接，不自作主张）', () => {
+    const html = renderMarkdownHtml('地址 http:/example.com/docs/report.md 孤斜杠')
+    expect(paths(html)).toEqual([])
+    expect(html).not.toContain('href=')
+    expect(html).toContain('http:/example.com/docs/report.md')
+  })
+
+  it('file:/ 单分隔符形态禁区：不把 C:/Temp 收编成 file-link', () => {
+    const html = renderMarkdownHtml('文件 file:/C:/Temp/a.md 在这')
+    expect(paths(html)).toEqual([])
+    expect(html).not.toContain('href=')
+    expect(html).toContain('file:/C:/Temp/a.md')
+  })
+
+  // ---- v3 host:port 禁区 ----
+
+  it('host:port 无 scheme 地址禁区：localhost:8080/docs', () => {
+    const html = renderMarkdownHtml('服务 localhost:8080/docs/report.md 在跑')
+    expect(paths(html)).toEqual([])
+    expect(html).not.toContain('href=')
+    expect(html).toContain('localhost:8080/docs/report.md')
+  })
+
+  it('host:port 无 scheme 地址禁区：127.0.0.1:8000/README.md', () => {
+    const html = renderMarkdownHtml('服务 127.0.0.1:8000/README.md 在跑')
+    expect(paths(html)).toEqual([])
+    expect(html).not.toContain('href=')
+  })
+
+  it('host:port 禁区：行内码 [::1]:8080/a.md', () => {
+    const html = renderMarkdownHtml('服务 `[::1]:8080/a.md` 在跑')
+    expect(paths(html)).toEqual([])
+    expect(html).not.toContain('href=')
+  })
+
+  // ---- v3 丢头尾巴：POSIX/UNC/home 词头的相对命中不成链 ----
+
+  it('POSIX 绝对路径词头：/home/user/proj/a.md 不成链（尾巴丢头）', () => {
+    const html = renderMarkdownHtml('配置在 /home/user/proj/a.md 看下')
+    expect(paths(html)).toEqual([])
+    expect(html).not.toContain('href=')
+    expect(html).toContain('/home/user/proj/a.md')
+  })
+
+  it('UNC 词头：//server/share/x.md 不成链', () => {
+    const html = renderMarkdownHtml('共享在 //server/share/x.md 看下')
+    expect(paths(html)).toEqual([])
+    expect(html).not.toContain('href=')
+  })
+
+  it('home 词头：~/docs/a.md 不成链', () => {
+    const html = renderMarkdownHtml('笔记在 ~/docs/a.md 看下')
+    expect(paths(html)).toEqual([])
+    expect(html).not.toContain('href=')
+  })
+
+  it('省略号前缀照常成链：…/docs/a.md → docs/a.md（尾巴本身是合法相对路径）', () => {
+    const html = renderMarkdownHtml('配置见 …/docs/a.md 那份')
+    expect(paths(html)).toEqual(['docs/a.md'])
+  })
+
+  it('变量前缀照常成链：${WS}/docs/a.md → docs/a.md', () => {
+    const html = renderMarkdownHtml('配置见 ${WS}/docs/a.md 那份')
+    expect(paths(html)).toEqual(['docs/a.md'])
+  })
+
+  it('设备路径 \\?\\C:\\x.md：盘符命中带根，不受丢头尾巴规则影响', () => {
+    // markdown 反转义后文本为 \?\C:\x.md——盘符命中 C:\x.md 自带根，
+    // isAbsoluteHeadTail 只对相对形态生效。
+    const html = renderMarkdownHtml('设备路径 \\\\?\\C:\\x.md 打开')
+    expect(paths(html)).toEqual(['C:\\x.md'])
+  })
+
+  // ---- v3 词首单字母:// = 盘符形态（恢复旧行为）----
+
+  it('C://Temp/a.md：单字母+:// 按盘符成链', () => {
+    const html = renderMarkdownHtml('文件在 C://Temp/a.md')
+    expect(paths(html)).toEqual(['C://Temp/a.md'])
+  })
+
+  it('多字符 scheme 紧贴盘符：xxC:\\Temp\\a.md 整段落禁区不成链（词中盘符退化，取舍披露）', () => {
+    // xx 尾接 C: 构成合法 scheme 形态（xxC:），URL 结构段整段占位后非
+    // http(s)/ftp → 禁区；代价是词中紧贴的盘符路径不再单独成链。
+    const html = renderMarkdownHtml('标识 xxC:\\Temp\\a.md 特殊')
+    expect(paths(html)).toEqual([])
+    expect(html).not.toContain('href=')
+    expect(html).toContain('xxC:\\Temp\\a.md')
+  })
+
+  it('多字符 scheme 紧贴盘符：v1C:\\x.md 不成链', () => {
+    const html = renderMarkdownHtml('标识 v1C:\\x.md 特殊')
+    expect(paths(html)).toEqual([])
+    expect(html).not.toContain('href=')
+  })
+
+  it('多字符 scheme 单分隔符：AB:/x.md 禁区不成链', () => {
+    const html = renderMarkdownHtml('标识 AB:/x.md 特殊')
+    expect(paths(html)).toEqual([])
+    expect(html).not.toContain('href=')
+  })
+
+  it('非 scheme 前缀紧贴盘符仍成链：1C:\\Temp\\a.md、=C:\\Temp\\a.md', () => {
+    // 数字/符号起头不成 scheme（scheme 首字符必须是字母）——盘符命中照常。
+    const a = renderMarkdownHtml('版本 1C:\\Temp\\a.md 记录')
+    expect(paths(a)).toEqual(['C:\\Temp\\a.md'])
+    const b = renderMarkdownHtml('赋值 =C:\\Temp\\a.md 记录')
+    expect(paths(b)).toEqual(['C:\\Temp\\a.md'])
+  })
+
+  // ---- v3 href 侧（authored 链接，normalizeAnchors 契约）----
+
+  it('authored host:port 死锚（[x](localhost:8080/docs)）：DOMPurify 摘 href 后解包', () => {
+    const html = renderMarkdownHtml('[x](localhost:8080/docs)')
+    expect(html).not.toContain('<a')
+    expect(html).not.toContain('href=')
+    expect(html).toContain('x')
+  })
+
+  it('authored 自定义 scheme 死锚（[应用](myapp://open)）：解包为纯文本', () => {
+    const html = renderMarkdownHtml('[应用](myapp://open/settings)')
+    expect(html).not.toContain('<a')
+    expect(html).not.toContain('href=')
+    expect(html).toContain('应用')
+  })
+
+  it('authored 盘符链接（[打开](C:\\Temp\\a.md)）：href 被 DOMPurify 摘只剩 label（HEAD 起即如此，已知边界）', () => {
+    const html = renderMarkdownHtml('[打开](C:\\Temp\\a.md)')
+    expect(html).not.toContain('href=')
+    expect(html).not.toContain('data-path')
+    expect(html).toContain('打开')
+  })
+
+  it('authored 协议相对链接（[x](//evil.com/file.md)）：收编 file-link 消灭跨站导航面', () => {
+    // 非字母起头 href 能穿过 DOMPurify；href 在场=页面导航面（跨站跳转），
+    // 收编即消灭（HEAD 起既有行为，与 origin 绝对路径同臂）——点击走
+    // fs.open 对工作区外路径诚实报错兜底，不做页面导航。
+    const html = renderMarkdownHtml('[x](//evil.com/file.md)')
+    expect(paths(html)).toEqual(['//evil.com/file.md'])
+    expect(html).not.toContain('href=')
+    expect(html).not.toContain('target="_blank"')
+  })
+
+  it('authored POSIX 绝对路径（[配置](/home/user/proj/a.md)）：收编消灭同源路由导航面', () => {
+    const html = renderMarkdownHtml('[配置](/home/user/proj/a.md)')
+    expect(paths(html)).toEqual(['/home/user/proj/a.md'])
+    expect(html).not.toContain('href=')
+  })
+
+  it('authored home 词头（[笔记](~/docs/a.md)）：收编消灭相对路由导航面', () => {
+    const html = renderMarkdownHtml('[笔记](~/docs/a.md)')
+    expect(paths(html)).toEqual(['~/docs/a.md'])
+    expect(html).not.toContain('href=')
+  })
+})
