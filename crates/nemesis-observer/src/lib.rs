@@ -79,7 +79,7 @@ pub struct ConversationEndData {
 /// The `messages` and `tools` fields contain the full conversation context
 /// sent to the LLM, while `messages_count` and `tools_count` are convenience
 /// fields for quick access.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LlmRequestData {
     pub round: u32,
     pub model: String,
@@ -97,6 +97,47 @@ pub struct LlmRequestData {
     pub messages_count: usize,
     /// Convenience: number of tools (mirrors Go's len(Tools)).
     pub tools_count: usize,
+}
+
+impl std::fmt::Debug for LlmRequestData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // SEC-002（BUG-20261228-100，BUG-20261207-034 挂账 api_key 观察链族）：
+        // api_key / http_headers（可携带 Authorization）/ full_config（可内嵌
+        // api_key）三个凭据面字段非空整体脱敏不逐键判断（空集合/None 传真实
+        // 容器保留原形态），其余字段原样保留诊断价值。
+        let headers_redacted = format!("<redacted {} headers>", self.http_headers.len());
+        let config_redacted = "<redacted>".to_string();
+        let headers_dbg: &dyn std::fmt::Debug = if self.http_headers.is_empty() {
+            &self.http_headers
+        } else {
+            &headers_redacted
+        };
+        let config_dbg: &dyn std::fmt::Debug = if self.full_config.is_some() {
+            &config_redacted
+        } else {
+            &self.full_config
+        };
+        f.debug_struct("LlmRequestData")
+            .field("round", &self.round)
+            .field("model", &self.model)
+            .field("provider_name", &self.provider_name)
+            .field(
+                "api_key",
+                &if self.api_key.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("api_base", &self.api_base)
+            .field("http_headers", headers_dbg)
+            .field("full_config", config_dbg)
+            .field("messages", &self.messages)
+            .field("tools", &self.tools)
+            .field("messages_count", &self.messages_count)
+            .field("tools_count", &self.tools_count)
+            .finish()
+    }
 }
 
 /// Data for LLM response events.

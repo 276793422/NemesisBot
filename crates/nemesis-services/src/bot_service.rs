@@ -226,7 +226,7 @@ pub trait SkillsService: Send + Sync {}
 // ---------------------------------------------------------------------------
 
 /// Model entry from the configuration file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ModelEntry {
     /// Model identifier (e.g. "zhipu/glm-4.7").
     pub model: String,
@@ -239,6 +239,26 @@ pub struct ModelEntry {
     /// Whether this is the default model.
     #[serde(default)]
     pub is_default: bool,
+}
+
+impl std::fmt::Debug for ModelEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // SEC-002（BUG-20261228-100）：api_key 不落 Debug 面；序列化面
+        // （config 落盘/回读语义）保持不变。
+        f.debug_struct("ModelEntry")
+            .field("model", &self.model)
+            .field(
+                "api_key",
+                &if self.api_key.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("base_url", &self.base_url)
+            .field("is_default", &self.is_default)
+            .finish()
+    }
 }
 
 /// Configuration accepted by [`BotService::new`].

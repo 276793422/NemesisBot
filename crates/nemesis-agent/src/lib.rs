@@ -172,6 +172,11 @@ mod test_support;
 #[cfg(test)]
 mod test_home;
 
+#[cfg(test)]
+/// ：SEC-002 Debug 脱敏（BUG-20261228-100，BUG-20261207-034 挂账追单）
+/// 观察链五结构 api_key 不落 Debug 面回归断言（独立测试文件）。
+mod debug_redact_tests;
+
 pub use background_registry::BackgroundProcessRegistry;
 pub use background_registry::JobOrigin;
 pub use capture_sink::{CaptureSink, SessionWriteCapture, ToolCapture};

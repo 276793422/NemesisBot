@@ -67,12 +67,33 @@ pub struct UserRequestInfo {
     pub content: String,
 }
 
+/// 凭据字段 Debug 形态（SEC-002 同族口径，BUG-20261207-034 挂账追单
+/// BUG-20261228-100）：空值 `<empty>`、非空 `<redacted>`——诊断信息以
+/// 写盘面 mask_api_key 输出为准，Debug 面不落明文凭据。
+fn redact_secret(v: &str) -> &'static str {
+    if v.is_empty() {
+        "<empty>"
+    } else {
+        "<redacted>"
+    }
+}
+
 /// Provider metadata for logging.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProviderMetadata {
     pub name: String,
     pub api_key: String,
     pub api_base: String,
+}
+
+impl std::fmt::Debug for ProviderMetadata {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderMetadata")
+            .field("name", &self.name)
+            .field("api_key", &redact_secret(&self.api_key))
+            .field("api_base", &self.api_base)
+            .finish()
+    }
 }
 
 /// Information about a single tool call in an LLM response.
@@ -84,7 +105,7 @@ pub struct ToolCallDetail {
 }
 
 /// Information about an LLM request.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LLMRequestInfo {
     pub round: usize,
     pub timestamp: DateTime<Local>,
@@ -102,6 +123,41 @@ pub struct LLMRequestInfo {
     pub config: std::collections::HashMap<String, String>,
     /// Fallback attempt details (mirrors Go's FallbackAttempts field).
     pub fallback_attempts: Vec<FallbackAttemptInfo>,
+}
+
+impl std::fmt::Debug for LLMRequestInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // SEC-002（BUG-20261228-100）：api_key/http_headers/config 为凭据面
+        // 字段——headers 可携带 Authorization，config 可内嵌 api_key，非空
+        // 整体脱敏不逐键判断（空集合传真实容器保留原形态）；messages/
+        // fallback_attempts 元素自带同源脱敏 Debug。
+        let headers_redacted = format!("<redacted {} headers>", self.http_headers.len());
+        let config_redacted = format!("<redacted {} entries>", self.config.len());
+        let headers_dbg: &dyn std::fmt::Debug = if self.http_headers.is_empty() {
+            &self.http_headers
+        } else {
+            &headers_redacted
+        };
+        let config_dbg: &dyn std::fmt::Debug = if self.config.is_empty() {
+            &self.config
+        } else {
+            &config_redacted
+        };
+        f.debug_struct("LLMRequestInfo")
+            .field("round", &self.round)
+            .field("timestamp", &self.timestamp)
+            .field("model", &self.model)
+            .field("provider_name", &self.provider_name)
+            .field("api_key", &redact_secret(&self.api_key))
+            .field("api_base", &self.api_base)
+            .field("messages_count", &self.messages_count)
+            .field("tools_count", &self.tools_count)
+            .field("messages", &self.messages)
+            .field("http_headers", headers_dbg)
+            .field("config", config_dbg)
+            .field("fallback_attempts", &self.fallback_attempts)
+            .finish()
+    }
 }
 
 impl Default for LLMRequestInfo {
@@ -124,7 +180,7 @@ impl Default for LLMRequestInfo {
 }
 
 /// Information about a fallback attempt.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FallbackAttemptInfo {
     pub provider: String,
     pub model: String,
@@ -132,6 +188,19 @@ pub struct FallbackAttemptInfo {
     pub api_base: String,
     pub error: String,
     pub duration_ms: u64,
+}
+
+impl std::fmt::Debug for FallbackAttemptInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FallbackAttemptInfo")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("api_key", &redact_secret(&self.api_key))
+            .field("api_base", &self.api_base)
+            .field("error", &self.error)
+            .field("duration_ms", &self.duration_ms)
+            .finish()
+    }
 }
 
 /// Token usage information from an LLM response.

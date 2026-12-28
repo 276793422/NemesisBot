@@ -38,7 +38,7 @@ pub struct ObserverUsageInfo {
 /// This wraps the `nemesis_observer::ConversationEvent` types into a
 /// self-contained enum that can be emitted synchronously or asynchronously
 /// through the `ObserverManager`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum ObserverEvent {
     /// Conversation started.
     ConversationStart {
@@ -99,6 +99,124 @@ pub enum ObserverEvent {
         arguments: String,
         result: String,
     },
+}
+
+impl std::fmt::Debug for ObserverEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // SEC-002（BUG-20261228-100）：LlmRequest.api_key 不落 Debug 面，
+        // 其余变体字段全部原样（与 derive(Debug) 形态一致，仅脱敏一处）。
+        match self {
+            ObserverEvent::ConversationStart {
+                trace_id,
+                session_key,
+                channel,
+                chat_id,
+                sender_id,
+                content,
+            } => f
+                .debug_struct("ConversationStart")
+                .field("trace_id", trace_id)
+                .field("session_key", session_key)
+                .field("channel", channel)
+                .field("chat_id", chat_id)
+                .field("sender_id", sender_id)
+                .field("content", content)
+                .finish(),
+            ObserverEvent::ConversationEnd {
+                trace_id,
+                session_key,
+                total_rounds,
+                duration_ms,
+                content,
+                channel,
+                chat_id,
+            } => f
+                .debug_struct("ConversationEnd")
+                .field("trace_id", trace_id)
+                .field("session_key", session_key)
+                .field("total_rounds", total_rounds)
+                .field("duration_ms", duration_ms)
+                .field("content", content)
+                .field("channel", channel)
+                .field("chat_id", chat_id)
+                .finish(),
+            ObserverEvent::LlmRequest {
+                trace_id,
+                round,
+                model,
+                messages,
+                tools,
+                messages_count,
+                tools_count,
+                provider_name,
+                api_key,
+                api_base,
+            } => f
+                .debug_struct("LlmRequest")
+                .field("trace_id", trace_id)
+                .field("round", round)
+                .field("model", model)
+                .field("messages", messages)
+                .field("tools", tools)
+                .field("messages_count", messages_count)
+                .field("tools_count", tools_count)
+                .field("provider_name", provider_name)
+                .field(
+                    "api_key",
+                    &if api_key.is_empty() {
+                        "<empty>"
+                    } else {
+                        "<redacted>"
+                    },
+                )
+                .field("api_base", api_base)
+                .finish(),
+            ObserverEvent::LlmResponse {
+                trace_id,
+                round,
+                duration_ms,
+                has_tool_calls,
+                content,
+                tool_calls,
+                tool_calls_count,
+                finish_reason,
+                usage,
+                raw_request_body,
+                raw_response_body,
+            } => f
+                .debug_struct("LlmResponse")
+                .field("trace_id", trace_id)
+                .field("round", round)
+                .field("duration_ms", duration_ms)
+                .field("has_tool_calls", has_tool_calls)
+                .field("content", content)
+                .field("tool_calls", tool_calls)
+                .field("tool_calls_count", tool_calls_count)
+                .field("finish_reason", finish_reason)
+                .field("usage", usage)
+                .field("raw_request_body", raw_request_body)
+                .field("raw_response_body", raw_response_body)
+                .finish(),
+            ObserverEvent::ToolCall {
+                trace_id,
+                tool_name,
+                success,
+                duration_ms,
+                round,
+                arguments,
+                result,
+            } => f
+                .debug_struct("ToolCall")
+                .field("trace_id", trace_id)
+                .field("tool_name", tool_name)
+                .field("success", success)
+                .field("duration_ms", duration_ms)
+                .field("round", round)
+                .field("arguments", arguments)
+                .field("result", result)
+                .finish(),
+        }
+    }
 }
 
 impl ObserverEvent {

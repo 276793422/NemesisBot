@@ -93,11 +93,31 @@ pub struct StreamDelta {
 }
 
 /// Provider configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub provider: String,
     pub model: String,
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub is_default: bool,
+}
+
+impl std::fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // SEC-002（BUG-20261228-100）：api_key 不落 Debug 面；序列化面
+        // （config.json 落盘语义）保持不变。
+        f.debug_struct("ProviderConfig")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field(
+                "api_key",
+                &match self.api_key.as_deref() {
+                    Some(k) if !k.is_empty() => "<redacted>",
+                    _ => "<empty>",
+                },
+            )
+            .field("base_url", &self.base_url)
+            .field("is_default", &self.is_default)
+            .finish()
+    }
 }

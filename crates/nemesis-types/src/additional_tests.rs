@@ -942,6 +942,41 @@ fn test_provider_config_serialization() {
     assert_eq!(deserialized.is_default, config.is_default);
 }
 
+/// SEC-002 Debug 脱敏回归锁（BUG-20261228-100：BUG-20261207-034 挂账
+/// provider 配置族追单）：api_key 不落 Debug 面；序列化面（config 落盘
+/// 语义）保持不变。
+#[test]
+fn test_provider_config_debug_redacts_api_key() {
+    let secret = "sk-live-abc123SECRET";
+    let config = ProviderConfig {
+        provider: "openai".to_string(),
+        model: "gpt-4".to_string(),
+        api_key: Some(secret.to_string()),
+        base_url: Some("https://api.openai.com".to_string()),
+        is_default: true,
+    };
+
+    let s = format!("{config:?}");
+    assert!(!s.contains(secret), "明文 api_key 泄漏进 Debug 面: {s}");
+    assert!(s.contains("<redacted>"), "脱敏形态缺失: {s}");
+    // plain 字段诊断价值保留
+    assert!(s.contains("gpt-4"));
+    assert!(s.contains("https://api.openai.com"));
+
+    // None / Some(空串) 落 <empty> 形态
+    let none_cfg = ProviderConfig {
+        api_key: None,
+        ..config.clone()
+    };
+    let s2 = format!("{none_cfg:?}");
+    assert!(s2.contains("<empty>"), "None api_key 应为 <empty>: {s2}");
+    assert!(!s2.contains("<redacted>"));
+
+    // 序列化面不受手写 Debug 影响（config.json 落盘语义）
+    let json = to_value(&config).unwrap();
+    assert_eq!(json["api_key"], secret);
+}
+
 // ============================================================================
 // Security Tests
 // ============================================================================

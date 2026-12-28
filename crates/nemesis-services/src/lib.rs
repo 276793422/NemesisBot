@@ -22,6 +22,11 @@ pub mod state;
 #[cfg(test)]
 mod test_util;
 
+#[cfg(test)]
+/// ：SEC-002 Debug 脱敏回归锁（BUG-20261228-100）——ModelEntry api_key
+/// 不落 Debug 面、序列化面不变（独立测试文件）。
+mod debug_redact_tests;
+
 pub use bot_service::{
     AgentLoopService,
     BotService,

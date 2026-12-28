@@ -69,7 +69,7 @@ pub struct ConversationEndData {
 }
 
 /// Data for llm_request events.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LLMRequestEventData {
     pub round: usize,
     pub model: String,
@@ -82,6 +82,30 @@ pub struct LLMRequestEventData {
     pub messages: Vec<serde_json::Value>,
     /// Serialized tool definitions sent to LLM.
     pub tools: Vec<serde_json::Value>,
+}
+
+impl std::fmt::Debug for LLMRequestEventData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // SEC-002（BUG-20261228-100）：api_key 不落 Debug 面。
+        f.debug_struct("LLMRequestEventData")
+            .field("round", &self.round)
+            .field("model", &self.model)
+            .field("provider_name", &self.provider_name)
+            .field(
+                "api_key",
+                &if self.api_key.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("api_base", &self.api_base)
+            .field("messages_count", &self.messages_count)
+            .field("tools_count", &self.tools_count)
+            .field("messages", &self.messages)
+            .field("tools", &self.tools)
+            .finish()
+    }
 }
 
 /// Data for llm_response events.

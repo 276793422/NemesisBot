@@ -945,3 +945,69 @@ async fn test_emit_sync_survives_observer_reentrancy() {
     // 不进本次快照（本次迭代冻结语义）。
     assert!(manager.has_observers().await);
 }
+
+/// SEC-002 Debug 脱敏回归锁（BUG-20261228-100：BUG-20261207-034 挂账
+/// api_key 观察链族追单）：LlmRequestData 的 api_key / http_headers /
+/// full_config 三个凭据面字段不落 Debug 明文。
+#[test]
+fn test_llm_request_data_debug_redacts_credentials() {
+    let secret = "sk-live-abc123SECRET";
+    let mut headers = HashMap::new();
+    headers.insert("Authorization".to_string(), format!("Bearer {secret}"));
+
+    let data = LlmRequestData {
+        round: 1,
+        model: "gpt-4".to_string(),
+        provider_name: "openai".to_string(),
+        api_key: secret.to_string(),
+        api_base: "https://api.openai.com/v1".to_string(),
+        http_headers: headers,
+        full_config: Some(serde_json::json!({"api_key": secret, "temperature": 0.7})),
+        messages: vec![serde_json::json!({"role": "user", "content": "hello"})],
+        tools: vec![],
+        messages_count: 1,
+        tools_count: 0,
+    };
+
+    let s = format!("{data:?}");
+    assert!(
+        !s.contains(secret),
+        "明文凭据经 api_key/headers/full_config 泄漏进 Debug 面: {s}"
+    );
+    assert!(s.contains("<redacted>"), "api_key 脱敏形态缺失: {s}");
+    assert!(
+        s.contains("<redacted 1 headers>"),
+        "非空 headers 整体脱敏缺失: {s}"
+    );
+    assert!(
+        s.contains("full_config: <redacted>")
+            || s.contains("\"full_config\": Some(\"<redacted>\")")
+            || (s.contains("full_config") && s.contains("<redacted>")),
+        "full_config 脱敏形态缺失: {s}"
+    );
+    // plain 字段诊断价值保留
+    assert!(s.contains("gpt-4"));
+    assert!(s.contains("https://api.openai.com/v1"));
+}
+
+/// 同上回归锁的空值形态：空 api_key/空 headers/None full_config 保持
+/// 原形态（`<empty>` / `{}` / `None`），不伪装成已脱敏假象。
+#[test]
+fn test_llm_request_data_debug_empty_markers() {
+    let data = LlmRequestData {
+        round: 0,
+        model: String::new(),
+        provider_name: String::new(),
+        api_key: String::new(),
+        api_base: String::new(),
+        http_headers: HashMap::new(),
+        full_config: None,
+        messages: vec![],
+        tools: vec![],
+        messages_count: 0,
+        tools_count: 0,
+    };
+    let s = format!("{data:?}");
+    assert!(s.contains("<empty>"), "空 api_key 应为 <empty>: {s}");
+    assert!(!s.contains("<redacted>"));
+}
