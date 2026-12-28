@@ -1051,16 +1051,11 @@ fn dkim_keygen_impl(arg_json: &str) -> Result<String, String> {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("创建私钥目录失败（{}）：{e}", parent.display()))?;
         }
-        std::fs::write(path, &kp.private_pem)
-            .map_err(|e| format!("私钥落盘失败（{key_path}）：{e}"))?;
-        // 私钥 0600（Unix）：泄露 = 他人可代发本域签名邮件。Windows 走目录
-        // ACL 继承（单用户部署形态通常已限同机用户），无额外收紧。
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("私钥权限收紧失败（{key_path}）：{e}"))?;
-        }
+        // BUG-20261228-093：私钥 0600 在创建时即挂——旧形态「先明文写后
+        // chmod」存在 0644 崩溃窗口（首个字节落盘到收紧之间进程死 = 私钥
+        // 全局可读；泄露 = 他人可代发本域签名邮件）。Windows 无 POSIX mode，
+        // 走目录 ACL 继承（单用户部署形态通常已限同机用户）。
+        write_private_pem_mode600(path, &kp.private_pem)?;
 
         let rec = txt_record(&domain, &selector, &kp.public_spki_b64)?;
         // 审计只记路径与参数——私钥内容绝不落审计。
@@ -1084,6 +1079,32 @@ fn dkim_keygen_impl(arg_json: &str) -> Result<String, String> {
         })
         .to_string())
     })
+}
+
+/// BUG-20261228-093：DKIM 私钥落盘——权限创建时即挂（unix 0600），
+/// 消灭「先明文写后 chmod」的 0644 崩溃窗口。`create_new` 顺带把上游
+/// exists 守卫升级为 TOCTOU 安全（竞态窗口 = 诚实报错，不覆盖）。
+#[cfg(unix)]
+fn write_private_pem_mode600(path: &std::path::Path, pem: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("私钥落盘失败（{}）：{e}", path.display()))?;
+    f.write_all(pem.as_bytes())
+        .map_err(|e| format!("私钥写入失败（{}）：{e}", path.display()))?;
+    Ok(())
+}
+
+/// Windows 无 POSIX mode：裸写（目录 ACL 继承，单用户部署形态已限同机用户）。
+#[cfg(not(unix))]
+fn write_private_pem_mode600(path: &std::path::Path, pem: &str) -> Result<(), String> {
+    std::fs::write(path, pem.as_bytes())
+        .map_err(|e| format!("私钥落盘失败（{}）：{e}", path.display()))?;
+    Ok(())
 }
 
 /// 入参字符串字段：非空即用，否则回落（fallback 亦须非空，否则报错点名字段）。

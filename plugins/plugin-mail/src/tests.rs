@@ -2910,6 +2910,49 @@ fn dkim_keygen_rejects_existing_key_file() {
     clear_state();
 }
 
+/// BUG-20261228-093：DKIM 私钥落盘权限——0600 必须在创建时即挂（unix）。
+/// 窗口属性（写与收紧之间的崩溃窗口）不可进程内观测，RED 不可构造；本锁
+/// 钉终态 0600 + 覆盖护栏仍生效，机制由 OpenOptions.mode 创建即挂保证
+/// （roaming identity.rs 同款先例）。
+#[cfg(unix)]
+#[test]
+fn dkim_keygen_private_pem_mode_0600_at_creation() {
+    let _g = DKIM_TEST_LOCK.lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    inject_state(
+        dir.path(),
+        crate::client::DkimSettings {
+            domain: "cfg.example".into(),
+            selector: "cfgsel".into(),
+            ..Default::default()
+        },
+    );
+    let key_path = dir.path().join("perm").join("dkim.priv.pem");
+    let json = crate::dkim_keygen_impl(&format!(
+        r#"{{"key_path":{}}}"#,
+        serde_json::json!(key_path.to_string_lossy())
+    ))
+    .expect("keygen 成功");
+    out(&json);
+
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&key_path)
+        .expect("私钥已落盘")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "DKIM 私钥必须 0600（BUG-20261228-093）");
+
+    // 覆盖护栏在 mode 收紧后仍生效（二次 keygen 同路径 = 点名拒绝）。
+    let err = crate::dkim_keygen_impl(&format!(
+        r#"{{"key_path":{}}}"#,
+        serde_json::json!(key_path.to_string_lossy())
+    ))
+    .expect_err("已存在必须拒绝");
+    assert!(err.contains("已存在"), "覆盖护栏：{err}");
+    clear_state();
+}
+
 #[test]
 fn dkim_keygen_requires_key_path_and_identity() {
     let _g = DKIM_TEST_LOCK.lock();

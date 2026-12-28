@@ -2203,3 +2203,41 @@ fn test_execute_convert_config_merges_and_writes_atomically() {
         .collect();
     assert!(residue.is_empty(), "no temp residue, got {residue:?}");
 }
+
+/// BUG-20261228-092：迁移产物 config.json 含 api_key（openclaw providers
+/// 转入 model_list），canonical 写点全 0600（credentials 读侧对 loose 权限
+/// 直接 WARN），迁移写点曾落 0o644 → Linux 上 api_key 全局可读。
+/// 回归锁：迁移产物必须 0600（unix 权限位；Windows 无 POSIX mode 不跑）。
+#[cfg(unix)]
+#[test]
+fn test_execute_config_migration_writes_private_mode() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src = tmp.path().join("openclaw.json");
+    std::fs::write(
+        &src,
+        r#"{"providers": {"zhipu": {"api_key": "sk-secret-092"}}}"#,
+    )
+    .unwrap();
+    let dst = tmp.path().join("config").join("config.json");
+
+    execute_config_migration(
+        src.to_string_lossy().as_ref(),
+        dst.to_string_lossy().as_ref(),
+    )
+    .unwrap();
+
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "迁移产物含 api_key 必须 0600（BUG-20261228-092）"
+    );
+
+    // 内容面不变：api_key 照常迁入 model_list（只收紧权限，不改行为）。
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&dst).unwrap()).unwrap();
+    assert_eq!(
+        written["model_list"][0]["api_key"], "sk-secret-092",
+        "api_key 迁入 model_list（仅权限收紧）"
+    );
+}

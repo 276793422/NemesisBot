@@ -2043,3 +2043,28 @@ fn test_repair_046_skips_when_incoming_llm_also_unresolvable() {
         "incoming llm 同样不可解析时不得盲改（双方同为推断回落残值）"
     );
 }
+
+/// BUG-20261228-092：`nemesisbot migrate` 合并写 config.json 曾落 0o644；
+/// 迁移内容含 api_key（openclaw providers → model_list），canonical 写点
+/// 全 0600。回归锁：合并产物必须 0600（unix 权限位；Windows 无 POSIX
+/// mode 不跑）。
+#[cfg(unix)]
+#[test]
+fn test_write_migrated_config_private_mode() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    let incoming = serde_json::json!({
+        "model_list": [
+            {"model_name": "glm-4.7", "model": "zhipu/glm-4.7", "api_key": "sk-secret-092"}
+        ]
+    });
+
+    write_migrated_config(&cfg, &incoming).unwrap();
+
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "迁移合并产物含 api_key 必须 0600（BUG-20261228-092）"
+    );
+}

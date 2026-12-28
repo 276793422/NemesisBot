@@ -174,7 +174,8 @@ fn write_migrated_config(cfg_path: &Path, incoming: &serde_json::Value) -> Resul
     }
     let json = serde_json::to_string_pretty(&merged)
         .map_err(|e| anyhow::anyhow!("serializing migrated config: {e}"))?;
-    nemesis_utils::file::write_file_atomic(&cfg_path.to_string_lossy(), json.as_bytes(), 0o644)
+    // BUG-20261228-092：迁移合并产物含 api_key，0600 对齐 canonical 写点纪律。
+    nemesis_utils::file::write_file_atomic(&cfg_path.to_string_lossy(), json.as_bytes(), 0o600)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(merged_with_existing)
 }
