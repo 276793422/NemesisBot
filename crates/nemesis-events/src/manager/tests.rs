@@ -216,10 +216,10 @@ fn check_reload_applies_changes_and_rearm_roots_follow() {
     st.load_rules(&path);
     assert_eq!(st.rules.len(), 1);
     assert_eq!(st.watch_roots().len(), 1);
-    // 同 mtime → 不重载
+    // 同内容 → 不重载（内容比对；BUG-20261229-003 起 sleep 推 mtime 的
+    // 赌粒度形态撤除——内容本身就是信号，与时钟粒度无关）
     assert!(!st.check_reload(&path));
     // 规则换根 → 重载 + 新根
-    std::thread::sleep(std::time::Duration::from_millis(50));
     crate::rules::save_rules(&path, &[rule("r1", "C:/other")]).unwrap();
     assert!(st.check_reload(&path));
     assert_eq!(
@@ -283,44 +283,134 @@ fn check_reload_keeps_old_rules_on_parse_error() {
     st.load_rules(&path);
     assert_eq!(st.rules.len(), 1);
     // 半写文件（解析失败）→ 保留旧规则
-    std::thread::sleep(std::time::Duration::from_millis(50));
     std::fs::write(&path, "[{broken").unwrap();
     assert!(st.check_reload(&path));
     assert_eq!(st.rules.len(), 1, "解析失败必须保留旧规则，不清空在监听集");
     // 规则删除（文件不存在）→ 空规则集
-    std::thread::sleep(std::time::Duration::from_millis(50));
     std::fs::remove_file(&path).unwrap();
     assert!(st.check_reload(&path));
     assert!(st.rules.is_empty());
 }
 
-/// BUG-20261117-063 回归锁：坏文件重载失败后必须钉住 mtime 游标——
-/// 此前 Err 臂不钉，同一坏文件持续在盘期间每个泵 tick（250ms）都
-/// stat+read+parse+warn 一轮（4Hz 无限重试 + warn 洪水）。
-/// 修复语义：第一次 check_reload 尝试并失败（返回 true），此后同 mtime
-/// 不再重试（返回 false）；文件修复（新 mtime）后恢复重载。
+/// BUG-20261117-063 回归锁（BUG-20261229-003 起游标 = 盘上文本）：坏文件
+/// 重载失败后必须钉住消费文本游标——此前 Err 臂不钉，同一坏文件持续在盘
+/// 期间每个泵 tick（250ms）都 stat+read+parse+warn 一轮（4Hz 无限重试 +
+/// warn 洪水）。修复语义：第一次 check_reload 尝试并失败（返回 true），此后
+/// 同文本不再重试（返回 false）；文件修复（内容变化）后恢复重载。
 #[test]
-fn check_reload_failure_pins_mtime_no_infinite_retry() {
+fn check_reload_failure_pins_text_cursor_no_infinite_retry() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("events.json");
-    // 启动即坏文件：startup load_rules 失败（游标仍是 None）
+    // 启动即坏文件：startup load_rules 失败（游标仍钉到坏文本——失败也是消费）
     std::fs::write(&path, "[{broken").unwrap();
     let mut st = ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP);
     st.load_rules(&path);
     assert!(st.rules.is_empty());
-    // 第一个泵 tick：尝试重载（仍失败 → true，且钉住游标）
-    assert!(st.check_reload(&path));
-    assert!(st.rules_mtime.is_some(), "失败臂之后游标必须被钉住");
-    // 同一坏文件持续在盘（修复前这里每个 tick 都返回 true）：
-    // 不再重试——连续两个 tick 均为 false
-    assert!(!st.check_reload(&path), "同 mtime 失败后不得再次重试");
+    assert!(st.rules_raw.is_some(), "解析失败也必须钉住消费文本游标");
+    // 第一个泵 tick：尝试重载（同文本 → 游标相等 → false，不再重试）
+    assert!(
+        !st.check_reload(&path),
+        "游标已钉到坏文本，同文本不得再次重试"
+    );
     assert!(!st.check_reload(&path));
     assert!(st.rules.is_empty());
-    // 文件修复（新 mtime）→ 恢复重载成功
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    // 文件修复（新内容）→ 恢复重载成功
     crate::rules::save_rules(&path, &[rule("r1", "C:/logs")]).unwrap();
     assert!(st.check_reload(&path));
     assert_eq!(st.rules.len(), 1, "修复后必须恢复正常重载");
+}
+
+/// 把 mtime 钉回指定值（内容不动）——确定性复现 Windows 毫秒级粒度下
+/// 「同刻改写」形态（346d3dc2/c584086a CI 实证：write_file_atomic 同 tick
+/// 同 nanos 连写撞同值 mtime）。
+fn pin_mtime(path: &std::path::Path, t: std::time::SystemTime) {
+    let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    f.set_times(std::fs::FileTimes::new().set_modified(t))
+        .unwrap();
+}
+
+/// BUG-20261229-003 回归钉（BUG-20261104-359 族收编，nemesis-events 出生晚
+/// 于该轮横扫、继承了已废弃形态）：同刻改写（mtime 钉回旧值）也必须重载
+/// ——内容比对不赌钟。旧 mtime 等值闸在此直接跳过 = 规则静默永久陈旧。
+#[test]
+fn check_reload_same_tick_rewrite_reloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.json");
+    crate::rules::save_rules(&path, &[rule("r1", "C:/logs")]).unwrap();
+    let mut st = ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP);
+    st.load_rules(&path);
+    assert_eq!(st.rules.len(), 1);
+    let old_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+    // 同刻改写：规则换根，mtime 钉回旧值 → check_reload 必须重载。
+    crate::rules::save_rules(&path, &[rule("r1", "C:/other")]).unwrap();
+    pin_mtime(&path, old_mtime);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        old_mtime,
+        "前置：mtime 已钉回旧值"
+    );
+    assert!(
+        st.check_reload(&path),
+        "同刻改写也必须重载（内容比对不赌钟）"
+    );
+    assert_eq!(
+        st.watch_roots().iter().next().unwrap(),
+        &PathBuf::from("C:/other")
+    );
+
+    // 同内容覆写（mtime 前进）→ no-op：内容未变不冗余重载。
+    crate::rules::save_rules(&path, &[rule("r1", "C:/other")]).unwrap();
+    assert!(!st.check_reload(&path), "同内容重写不触发冗余重载");
+    assert_eq!(st.rules.len(), 1);
+}
+
+/// BUG-20261229-003 回归钉（BUG-20261229-002 同族纪律）：非 NotFound 读失败
+/// 必须跳过而不触发重载、不动游标——旧 mtime 形态下 metadata 探测失败折叠
+/// None 假触发重载 + load 失败后照样钉游标（None 落账）；内容游标形态下
+/// 探测失败 = 本轮跳过、游标只在消费成功时前进。独占句柄（share_mode(0)）
+/// 确定性模拟 AV/索引器瞬时锁。
+#[cfg(windows)]
+#[test]
+fn check_reload_transient_read_failure_skips_without_poison() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.json");
+    crate::rules::save_rules(&path, &[rule("r1", "C:/logs")]).unwrap();
+    let mut st = ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP);
+    st.load_rules(&path);
+    assert_eq!(st.rules.len(), 1);
+
+    // 锁定期 check：探测读失败 fast-skip——false、规则不动、游标不动。
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    assert!(!st.check_reload(&path), "读失败必须跳过而非触发重载");
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(100),
+        "探测读是单发 fast-skip（泵 250ms tick 不阻塞），不得进退避重试"
+    );
+    assert_eq!(st.rules.len(), 1);
+    drop(held);
+
+    // 解锁后内容未变：无补触发（游标未被读失败毒化——旧缺陷此处会假重载）。
+    assert!(
+        !st.check_reload(&path),
+        "解锁后无变化不得补触发（游标未毒化）"
+    );
+    assert_eq!(st.rules.len(), 1);
+
+    // 真实内容变化照常检测（游标健康）。
+    crate::rules::save_rules(&path, &[rule("r1", "C:/other")]).unwrap();
+    assert!(st.check_reload(&path));
+    assert_eq!(
+        st.watch_roots().iter().next().unwrap(),
+        &PathBuf::from("C:/other")
+    );
 }
 
 #[test]
@@ -332,7 +422,6 @@ fn reload_drops_pending_of_removed_rules() {
     st.load_rules(&path);
     st.ingest(ev("C:/logs/a.txt", 0));
     st.ingest(ev("C:/other/b.txt", 0));
-    std::thread::sleep(std::time::Duration::from_millis(50));
     crate::rules::save_rules(&path, &[rule("r1", "C:/logs")]).unwrap(); // r2 消失
     st.check_reload(&path);
     assert!(st.pending.contains_key("r1"));
@@ -362,7 +451,6 @@ fn reload_drops_gate_state_of_removed_rules() {
     st.run_cycle(0, false, &inj);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     assert!(st.cooldowns.contains_key("r1") && st.cooldowns.contains_key("r2"));
-    std::thread::sleep(std::time::Duration::from_millis(50));
     crate::rules::save_rules(&path, &[rule_with("r1", "C:/logs", 0, 0, 0)]).unwrap(); // r2 消失
     st.check_reload(&path);
     assert!(st.cooldowns.contains_key("r1"), "存活规则闸状态保留");
@@ -933,13 +1021,15 @@ async fn reload_reconciles_proc_offset_and_sys_firing_state() {
     });
     st.sample_procs(Some(&reader), 0).await;
     assert_eq!(st.proc_state["pr1"].offset, 2);
-    // 同 watch 段热重载 → offset 保留（不重扫历史）
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    save_rules(&path, &[proc_rule("pr1", 7, "err", false)]).unwrap();
+    // 同 watch 段热重载 → offset 保留（不重扫历史）。内容比对不赌钟
+    // （BUG-20261104-359 族）：sleep 推 mtime 形态撤除；重写改 prompt 制造
+    // 真实内容变化（不触碰 proc 对账键 job_id/pattern），同内容重写=不重载。
+    let mut rewritten = proc_rule("pr1", 7, "err", false);
+    rewritten.deliver.prompt = "变更后的投递模板 #{line}".to_string();
+    save_rules(&path, &[rewritten]).unwrap();
     assert!(st.check_reload(&path));
     assert_eq!(st.proc_state["pr1"].offset, 2, "watch 段未变 offset 不回退");
     // pattern 变更 → 状态丢弃（新 offset 从 0 重扫）
-    std::thread::sleep(std::time::Duration::from_millis(50));
     save_rules(&path, &[proc_rule("pr1", 7, "err|warn", false)]).unwrap();
     assert!(st.check_reload(&path));
     assert!(!st.proc_state.contains_key("pr1"));
@@ -972,7 +1062,6 @@ async fn reload_proc_job_id_change_drops_state_fresh_rescan() {
     assert!(st.proc_state["pr1"].seen_running);
     // 同 id 同 pattern 换 job_id（7→9）→ 状态必须整丢弃（不能把 job 7 的
     // offset/tail/seen_running 搬进 job 9）
-    std::thread::sleep(std::time::Duration::from_millis(50));
     save_rules(&path, &[proc_rule("pr1", 9, "err", false)]).unwrap();
     assert!(st.check_reload(&path));
     assert!(
@@ -1475,8 +1564,8 @@ async fn reload_carries_content_offset_and_probe_baseline_drops_on_change() {
     assert_eq!(reqs[0].generation, 1);
     st.apply_probe(outcome("pb1", 1, true, "连接成功"), 10_000_000);
     assert_eq!(st.probe_state["pb1"].up, Some(true));
-    // 同 watch 段热重载（改 deliver prompt）→ 两态全保留
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    // 同 watch 段热重载（改 deliver prompt）→ 两态全保留（内容比对不赌钟，
+    // BUG-20261104-359 族：sleep 推 mtime 形态撤除）
     cr.deliver.prompt = "改了模板：{paths}".to_string();
     pr.deliver.prompt = "改了模板：{payload}".to_string();
     save_rules(&path, &[cr.clone(), pr.clone()]).unwrap();
@@ -1485,14 +1574,12 @@ async fn reload_carries_content_offset_and_probe_baseline_drops_on_change() {
     assert_eq!(st.probe_state["pb1"].up, Some(true));
     assert_eq!(st.probe_state["pb1"].generation, 1, "target 未变代次不推进");
     // content_pattern 变更 → offset 保留（坐标与 pattern 无关）、正则换新
-    std::thread::sleep(std::time::Duration::from_millis(50));
     cr.watch.content_pattern = Some("panic".to_string());
     save_rules(&path, &[cr.clone(), pr.clone()]).unwrap();
     assert!(st.check_reload(&path));
     assert_eq!(st.content_state["c1"].offsets.get(&file), Some(&12));
     assert_eq!(st.content_state["c1"].regex.as_str(), "panic", "滤网换新");
     // probe target 变更 → 基态丢弃 + 代次推进（旧目标在途回结果按代次丢）
-    std::thread::sleep(std::time::Duration::from_millis(50));
     pr.watch.target = Some("127.0.0.1:2".to_string());
     save_rules(&path, &[cr, pr]).unwrap();
     assert!(st.check_reload(&path));

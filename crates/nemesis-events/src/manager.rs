@@ -345,7 +345,10 @@ pub struct SysCurrentView {
 /// 泵任务持有的全部状态（单线程所有权，无锁）。
 pub struct ManagerState {
     pub rules: Vec<crate::rules::EventRule>,
-    pub rules_mtime: Option<std::time::SystemTime>,
+    /// 规则热重载游标 = 上次消费的盘上原始文本（剥 BOM；None = 缺席）。
+    /// BUG-20261229-003 收编 BUG-20261104-359 族：mtime 等值闸在 Windows
+    /// 毫秒级粒度同刻改写下漏检（规则静默永久陈旧），改内容比对不赌钟。
+    pub rules_raw: Option<String>,
     pub pending: HashMap<String, MergeBuffer>,
     cooldowns: HashMap<String, CooldownGate>,
     hour_windows: HashMap<String, HourWindow>,
@@ -377,7 +380,7 @@ impl ManagerState {
     pub fn new(global_hourly_cap: u32) -> Self {
         Self {
             rules: Vec::new(),
-            rules_mtime: None,
+            rules_raw: None,
             pending: HashMap::new(),
             cooldowns: HashMap::new(),
             hour_windows: HashMap::new(),
@@ -396,54 +399,78 @@ impl ManagerState {
         }
     }
 
-    /// 加载 + 校验规则。Err（读/解析失败）= 保留旧规则（半写文件不清空在监听
-    /// 规则）；Ok = 应用新集（消失规则的 pending 诚实丢弃计数）。
+    /// 加载 + 校验规则并钉住文本游标。读失败（非 NotFound）= 保留旧规则旧
+    /// 游标（读不到 ≠ 不存在，BUG-20261229-002 同族纪律），下轮 check_reload
+    /// 重试；NotFound（文件缺席）= 空规则集（删文件=清规则既有语义）；解析
+    /// 失败 = 保留旧规则但游标照钉（BUG-20261117-063：失败也要钉游标——
+    /// 游标是「已消费到哪个版本」的盘上文本，坏文件只 warn 一轮不 4Hz 重试）；
+    /// 成功 = 应用新集（消失规则的 pending 诚实丢弃计数）。
     pub fn load_rules(&mut self, path: &Path) {
-        match crate::rules::load_rules(path) {
+        // 单读同源：游标（记账）与解析消费同一份文本——两读分离会把「记的」
+        // 与「消费的」劈开（记账=消费不变量，BUG-20261229-002 同族）。退避重
+        // 试变体吸收 AV/索引器瞬时句柄窗口；NotFound 即时不重试（真缺席）。
+        let raw = match nemesis_utils::fsutil::read_config_string_retry(path) {
+            Ok(t) => Some(t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
+                tracing::warn!(
+                    "[Events] rules read failed, keeping {} old rule(s): {e}",
+                    self.rules.len()
+                );
+                return;
+            }
+        };
+        // BUG-20261117-063：失败也要钉游标——解析失败也是消费，钉住后同文本
+        // 不再重试（告警洪水纪律），文件修复（内容变化）后自愈。
+        self.rules_raw = raw.clone();
+        let loaded = match raw.as_deref().map(crate::rules::parse_rules_str) {
+            None => crate::rules::LoadedRules::default(),
+            Some(Err(e)) => {
                 tracing::warn!(
                     "[Events] rules reload failed, keeping {} old rule(s): {e}",
                     self.rules.len()
                 );
+                return;
             }
-            Ok(loaded) => {
-                for w in &loaded.warnings {
-                    tracing::warn!("[Events] {w}");
-                }
-                let new_ids: HashSet<&str> = loaded.rules.iter().map(|r| r.id.as_str()).collect();
-                let gone: Vec<String> = self
-                    .pending
-                    .keys()
-                    .filter(|id| !new_ids.contains(id.as_str()))
-                    .cloned()
-                    .collect();
-                for id in gone {
-                    if let Some(b) = self.pending.remove(&id) {
-                        self.stats.dropped_reload += b.into_count() as u64;
-                    }
-                }
-                // 闸状态对账（BUG-20261212-038）：冷却/小时窗与同文件其余
-                // per-rule 状态族同约定——规则消失即丢（pending 诚实计数、
-                // proc/sys/probe/content 语义对账均如此）。残留 = 慢泄漏
-                // （历史规则 id 集合只增不减）+ 同 id 重建静默继承旧冷却/
-                // 配额（滑动窗 ≤1h 内无解释节流）。闸内无事件载荷，免入账。
-                self.cooldowns.retain(|id, _| new_ids.contains(id.as_str()));
-                self.hour_windows
-                    .retain(|id, _| new_ids.contains(id.as_str()));
-                // proc/sys/probe/content 采样状态对账：watch 身份轴未变的规则
-                // 保留采样进度（offset 不回退 → 不重扫历史输出不重复触发），
-                // 变更/消失的丢弃（新 pattern/job_id 重新编译并从 0 重扫——
-                // offset/tail/seen_running 锚定在旧任务的输出流上，BUG-20261221-058；
-                // 新阈值滞回基态从 normal 重置、新 probe 目标重新定基态——
-                // 代次自增防在途回结果串台）。
-                let old_proc = std::mem::take(&mut self.proc_state);
-                let old_sys = std::mem::take(&mut self.sys_state);
-                let old_probe = std::mem::take(&mut self.probe_state);
-                let old_content = std::mem::take(&mut self.content_state);
-                self.proc_warned.clear();
-                self.content_warned.clear();
-                for r in &loaded.rules {
-                    if r.watch.kind == "proc"
+            Some(Ok(rules)) => crate::rules::validate(rules),
+        };
+        for w in &loaded.warnings {
+            tracing::warn!("[Events] {w}");
+        }
+        let new_ids: HashSet<&str> = loaded.rules.iter().map(|r| r.id.as_str()).collect();
+        let gone: Vec<String> = self
+            .pending
+            .keys()
+            .filter(|id| !new_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for id in gone {
+            if let Some(b) = self.pending.remove(&id) {
+                self.stats.dropped_reload += b.into_count() as u64;
+            }
+        }
+        // 闸状态对账（BUG-20261212-038）：冷却/小时窗与同文件其余
+        // per-rule 状态族同约定——规则消失即丢（pending 诚实计数、
+        // proc/sys/probe/content 语义对账均如此）。残留 = 慢泄漏
+        // （历史规则 id 集合只增不减）+ 同 id 重建静默继承旧冷却/
+        // 配额（滑动窗 ≤1h 内无解释节流）。闸内无事件载荷，免入账。
+        self.cooldowns.retain(|id, _| new_ids.contains(id.as_str()));
+        self.hour_windows
+            .retain(|id, _| new_ids.contains(id.as_str()));
+        // proc/sys/probe/content 采样状态对账：watch 身份轴未变的规则
+        // 保留采样进度（offset 不回退 → 不重扫历史输出不重复触发），
+        // 变更/消失的丢弃（新 pattern/job_id 重新编译并从 0 重扫——
+        // offset/tail/seen_running 锚定在旧任务的输出流上，BUG-20261221-058；
+        // 新阈值滞回基态从 normal 重置、新 probe 目标重新定基态——
+        // 代次自增防在途回结果串台）。
+        let old_proc = std::mem::take(&mut self.proc_state);
+        let old_sys = std::mem::take(&mut self.sys_state);
+        let old_probe = std::mem::take(&mut self.probe_state);
+        let old_content = std::mem::take(&mut self.content_state);
+        self.proc_warned.clear();
+        self.content_warned.clear();
+        for r in &loaded.rules {
+            if r.watch.kind == "proc"
                         && let Some(old) = old_proc.get(&r.id)
                         // job_id 是采样坐标的身份轴（BUG-20261221-058）：offset/
                         // tail/seen_running 全部锚定在「同一个后台任务的输出流」
@@ -455,18 +482,18 @@ impl ManagerState {
                         && let Some(old_rule) = self.rules.iter().find(|o| o.id == r.id)
                         && old_rule.watch.job_id == r.watch.job_id
                         && old.regex.as_str() == r.watch.pattern.as_deref().unwrap_or("")
-                    {
-                        self.proc_state.insert(
-                            r.id.clone(),
-                            ProcWatchState {
-                                regex: old.regex.clone(),
-                                offset: old.offset,
-                                tail: old.tail.clone(),
-                                seen_running: old.seen_running,
-                            },
-                        );
-                    }
-                    if r.watch.kind == "sys"
+            {
+                self.proc_state.insert(
+                    r.id.clone(),
+                    ProcWatchState {
+                        regex: old.regex.clone(),
+                        offset: old.offset,
+                        tail: old.tail.clone(),
+                        seen_running: old.seen_running,
+                    },
+                );
+            }
+            if r.watch.kind == "sys"
                         && let Some(old) = old_sys.get(&r.id)
                         // watch 段（metric/above/below）未变才保留滞回基态；
                         // 阈值变更 = 语义变更，从 normal 重置重新武装。
@@ -475,11 +502,11 @@ impl ManagerState {
                         && old_rule.watch.metric == r.watch.metric
                         && old_rule.watch.above == r.watch.above
                         && old_rule.watch.below == r.watch.below
-                    {
-                        self.sys_state
-                            .insert(r.id.clone(), SysWatchState { firing: old.firing });
-                    }
-                    if r.watch.kind == "probe"
+            {
+                self.sys_state
+                    .insert(r.id.clone(), SysWatchState { firing: old.firing });
+            }
+            if r.watch.kind == "probe"
                         && let Some(old) = old_probe.get(&r.id)
                         // probe_type/target 未变才保留基态与代次（目标变更 =
                         // 新语义，重新定基态；generation 随 probe_gen 自增，旧
@@ -487,57 +514,59 @@ impl ManagerState {
                         && let Some(old_rule) = self.rules.iter().find(|o| o.id == r.id)
                         && old_rule.watch.probe_type == r.watch.probe_type
                         && old_rule.watch.target == r.watch.target
-                    {
-                        self.probe_state.insert(r.id.clone(), old.clone());
-                    }
-                }
-                self.rules = loaded.rules;
-                // content offset 对账：坐标是文件字节位置、与 pattern 无关——
-                // 规则仍是带 content_pattern 的 fs 规则就保留 offset（pattern
-                // 变更不重扫历史，只换滤网：正则按当前 pattern 重编译）；
-                // 规则消失/去掉了 content_pattern / 编译失败 = 条目丢弃。
-                let mut carried_content = HashMap::new();
-                for (id, old) in old_content.into_iter() {
-                    if let Some(r) = self.rules.iter().find(|r| r.id == id)
-                        && r.watch.kind == "fs"
-                        && let Some(pattern) = r.watch.content_pattern.as_deref()
-                        && let Ok(regex) = regex::Regex::new(pattern)
-                    {
-                        carried_content.insert(
-                            id,
-                            ContentRuleState {
-                                regex,
-                                offsets: old.offsets,
-                            },
-                        );
-                    }
-                }
-                self.content_state = carried_content;
-                self.rules_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-                self.stats.reloads += 1;
-                tracing::info!(
-                    "[Events] rules loaded: {} rule(s), {} warning(s)",
-                    self.rules.len(),
-                    loaded.warnings.len()
+            {
+                self.probe_state.insert(r.id.clone(), old.clone());
+            }
+        }
+        self.rules = loaded.rules;
+        // content offset 对账：坐标是文件字节位置、与 pattern 无关——
+        // 规则仍是带 content_pattern 的 fs 规则就保留 offset（pattern
+        // 变更不重扫历史，只换滤网：正则按当前 pattern 重编译）；
+        // 规则消失/去掉了 content_pattern / 编译失败 = 条目丢弃。
+        let mut carried_content = HashMap::new();
+        for (id, old) in old_content.into_iter() {
+            if let Some(r) = self.rules.iter().find(|r| r.id == id)
+                && r.watch.kind == "fs"
+                && let Some(pattern) = r.watch.content_pattern.as_deref()
+                && let Ok(regex) = regex::Regex::new(pattern)
+            {
+                carried_content.insert(
+                    id,
+                    ContentRuleState {
+                        regex,
+                        offsets: old.offsets,
+                    },
                 );
             }
         }
+        self.content_state = carried_content;
+        self.stats.reloads += 1;
+        tracing::info!(
+            "[Events] rules loaded: {} rule(s), {} warning(s)",
+            self.rules.len(),
+            loaded.warnings.len()
+        );
     }
 
-    /// mtime 变化检测（含文件删除）。变化 = 重载并返回 true（调用方 rearm）。
+    /// 内容比对变更检测（含文件删除）。变化 = 重载并返回 true（调用方
+    /// rearm）。BUG-20261229-003 收编 BUG-20261104-359 族（hooks/HotReloader/
+    /// mcp 同族收编先例）：旧 mtime 等值闸在 Windows 毫秒级粒度同刻改写
+    /// （346d3dc2/c584086a CI 实证）下漏检 → 规则静默永久陈旧；且 load 读
+    /// 失败时旧形态照样钉 mtime——内容从未消费游标已钉，第二条永久陈旧
+    /// 路径。探测读走单发（fast-skip：泵 250ms tick 内不阻塞；读失败不记账
+    /// 不重载，下轮重试——游标只在 load_rules 消费成功时前进，无毒化）；
+    /// 消费读在 load_rules 内部退避重试 + 单读同源记账（BUG-20261117-063
+    /// 失败也要钉游标语义移入 load_rules：解析失败也钉消费文本）。
     pub fn check_reload(&mut self, path: &Path) -> bool {
-        let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        if mtime == self.rules_mtime {
+        let raw = match nemesis_utils::fsutil::read_config_string(path) {
+            Ok(t) => Some(t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return false,
+        };
+        if raw == self.rules_raw {
             return false;
         }
         self.load_rules(path);
-        // BUG-20261117-063：失败也要钉游标——mtime 是「已消费到哪个版本」
-        // 的游标，不是「解析成功」的证明。此前 Err 臂不钉，坏文件（半写/
-        // 手改坏）期间每个泵 tick（250ms）都 stat+read+parse+warn 一轮：
-        // 4Hz 无限重试，warn 洪水经 sse_log_layer 直刷 Dashboard 实时事件
-        // 流。钉住后只在文件再次变化（修复）时重试；半写竞态下编辑器完成
-        // 写入必产生新 mtime，自愈路径保留。
-        self.rules_mtime = mtime;
         true
     }
 

@@ -339,8 +339,10 @@ async fn startup_verify_repairs_broken_builtin_override_and_custom_independently
     assert_eq!(custom_b.path, "/deleted/bin/toolb");
 }
 
+/// 内容比对热生效：改写后下一轮 load 立即感知（不赌 mtime——sleep 赌粒度
+/// 形态撤除，BUG-20261104-359 族纪律；同刻改写见 same_tick 回归钉）。
 #[test]
-fn dev_env_handle_hot_reloads_on_mtime_change() {
+fn dev_env_handle_hot_reloads_on_content_change() {
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join("config.dev_env.json");
     let fake_bin = dir.path().join("mytool.exe");
@@ -366,4 +368,50 @@ fn dev_env_handle_hot_reloads_on_mtime_change() {
     let section = handle.render_section().expect("should hot reload");
     assert!(section.contains("My Tool"));
     assert!(section.contains("热生效验证"));
+}
+
+/// BUG-20261229-003 回归钉（BUG-20261104-359 族）：同刻改写（mtime 钉回
+/// 旧值）也必须重读——内容比对不赌钟。旧 mtime 等值缓存在此永久返回旧配置。
+#[test]
+fn dev_env_handle_same_tick_rewrite_reloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.dev_env.json");
+    let fake_bin = dir.path().join("mytool.exe");
+    std::fs::write(&fake_bin, b"bin").unwrap();
+
+    let handle = DevEnvHandle::new(cfg_path.clone());
+    let mut cfg = DevEnvConfig::default();
+    cfg.custom.push(CustomToolEntry {
+        id: "my-tool".to_string(),
+        name: "My Tool".to_string(),
+        category: DevEnvCategory::Compilers,
+        path: fake_bin.to_string_lossy().into_owned(),
+        init_script: None,
+        version: None,
+        note: None,
+        enabled: true,
+        auto_fixed_note: None,
+    });
+    save_dev_env_config(&cfg_path, &cfg).unwrap();
+    assert!(handle.load().custom.len() == 1);
+    let old_mtime = std::fs::metadata(&cfg_path).unwrap().modified().unwrap();
+
+    // 同刻改写：清空 custom，mtime 钉回旧值 → load 必须读到新配置。
+    cfg.custom.clear();
+    save_dev_env_config(&cfg_path, &cfg).unwrap();
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&cfg_path)
+        .unwrap();
+    f.set_times(std::fs::FileTimes::new().set_modified(old_mtime))
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&cfg_path).unwrap().modified().unwrap(),
+        old_mtime,
+        "前置：mtime 已钉回旧值"
+    );
+    assert!(
+        handle.load().custom.is_empty(),
+        "同刻改写也必须重读（内容比对不赌钟）"
+    );
 }

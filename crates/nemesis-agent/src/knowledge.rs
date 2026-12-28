@@ -24,8 +24,9 @@
 //! 开关 fail-closed：`enabled=false`（默认 / 配置缺席 / 坏 JSON）时声明
 //! 返回 None、重定向原样返回——系统行为与功能不存在时逐字节一致。
 //!
-//! 热生效：[`KnowledgeHandle`] 按配置文件 mtime 缓存——knowledge.set 写盘
-//! 后下一次工具调用 / 下一轮 build_messages 自动重读，无需重启。
+//! 热生效：[`KnowledgeHandle`] 按配置文件内容比对缓存——knowledge.set 写盘
+//! 后下一次工具调用 / 下一轮 build_messages 自动重读，无需重启（同刻改写
+//! 也必检出，不赌 mtime）。
 
 use nemesis_config::knowledge::{
     KnowledgeConfig, KnowledgePair, TIANGONG_LOAD_FULL, path_components_prefix_of,
@@ -34,8 +35,6 @@ use nemesis_config::knowledge::{
 use nemesis_path::paths::canonicalize_for_compare;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
-
 /// 三件套：AGENTS.md / CLAUDE.md / TIANGONG.md——「以知识库为主」语义档
 /// 的适用面（2026-12-02：三件套读写均镜像优先，普通文件读侧本地优先）。
 pub const INSTRUCTION_FILE_NAMES: [&str; 3] = ["AGENTS.md", "CLAUDE.md", "TIANGONG.md"];
@@ -83,16 +82,19 @@ fn instruction_file_canonical(name: &str) -> Option<&'static str> {
     }
 }
 
-/// 知识库配置运行时句柄：配置路径 + mtime 缓存。
+/// 知识库配置运行时句柄：配置路径 + 内容键控缓存。
 ///
-/// 每次工具调用 / 每轮 build_messages 走 [`Self::get`]——mtime 没变直接
-/// 用缓存（一次 metadata 的成本），变了重读。读盘 fail-closed（缺席 /
-/// 坏 JSON = Default 关闭态，与 load_knowledge_config 契约一致）。
-/// 恒装形态：配置缺席时句柄照常构造（get 恒返回关闭 Default）——装配点
-/// 无分支，行为与「不装」逐字节一致。
+/// 每次工具调用 / 每轮 build_messages 走 [`Self::get`]——盘上文本没变直接
+/// 用缓存（一次小文件直读的成本，跳过反序列化），变了重读。BUG-20261229-003
+/// 收编 BUG-20261104-359 族：mtime 等值键控在 Windows 毫秒级粒度同刻改写
+/// 下漏检（配置静默永久陈旧）。读盘 fail-closed（缺席 / 坏 JSON = Default
+/// 关闭态，与 load_knowledge_config 契约一致）；非 NotFound 读失败保留已
+/// 缓存配置不翻转（BUG-20261229-002 同族纪律：读不到 ≠ 不存在）。恒装
+/// 形态：配置缺席时句柄照常构造（get 恒返回关闭 Default）——装配点无分支，
+/// 行为与「不装」逐字节一致。
 pub struct KnowledgeHandle {
     config_path: PathBuf,
-    cache: parking_lot::RwLock<Option<(Option<SystemTime>, Arc<KnowledgeConfig>)>>,
+    cache: parking_lot::RwLock<Option<(Option<String>, Arc<KnowledgeConfig>)>>,
 }
 
 impl KnowledgeHandle {
@@ -107,15 +109,29 @@ impl KnowledgeHandle {
         &self.config_path
     }
 
-    /// 当前生效配置（mtime 缓存；fail-closed）。
+    /// 当前生效配置（文本比对缓存；fail-closed）。
     pub fn get(&self) -> Arc<KnowledgeConfig> {
-        let mtime = std::fs::metadata(&self.config_path)
-            .and_then(|m| m.modified())
-            .ok();
+        let raw = match nemesis_utils::fsutil::read_config_string(&self.config_path) {
+            Ok(t) => Some(t),
+            // 真缺席 → 键 None（缺席语义由 fail-closed 装载承担）
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            // 非 NotFound 读失败：保留已缓存配置不翻转（读不到 ≠ 不存在，
+            // BUG-20261229-002 同族纪律）；无缓存时回落装载（fail-closed）。
+            Err(_) => {
+                let cache = self.cache.read();
+                if let Some((_, cfg)) = cache.as_ref() {
+                    return Arc::clone(cfg);
+                }
+                drop(cache);
+                return Arc::new(nemesis_config::knowledge::load_knowledge_config(
+                    &self.config_path,
+                ));
+            }
+        };
         {
             let cache = self.cache.read();
-            if let Some((cached_mtime, cfg)) = cache.as_ref()
-                && *cached_mtime == mtime
+            if let Some((cached_raw, cfg)) = cache.as_ref()
+                && *cached_raw == raw
             {
                 return Arc::clone(cfg);
             }
@@ -123,7 +139,7 @@ impl KnowledgeHandle {
         let cfg = Arc::new(nemesis_config::knowledge::load_knowledge_config(
             &self.config_path,
         ));
-        *self.cache.write() = Some((mtime, Arc::clone(&cfg)));
+        *self.cache.write() = Some((raw, Arc::clone(&cfg)));
         cfg
     }
 

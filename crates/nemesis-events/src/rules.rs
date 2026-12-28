@@ -291,6 +291,15 @@ pub fn load_rules(path: &Path) -> Result<LoadedRules, String> {
     Ok(validate(parse_rules(path)?))
 }
 
+/// [`parse_rules`] 的文本入参变体：调用方已持有盘上原始文本（剥 BOM）时用
+/// 它解析，保证「记账游标」与「解析消费」是同一份文本（BUG-20261229-003
+/// 同族纪律，BUG-20261229-002 先例：探测读与消费读分离会把「记的」与
+/// 「消费的」劈开）。语义与 [`parse_rules`] 一致：不做语义校验（坏规则
+/// 原样返回）。
+pub fn parse_rules_str(raw: &str) -> Result<Vec<EventRule>, String> {
+    serde_json::from_str(raw).map_err(|e| format!("parse events rules: {e}"))
+}
+
 /// 校验（去重 id / kind 白名单 / 非空必填 / session_key preset 形态），
 /// 坏规则剔除并收集 warning，好规则全部保留。
 pub fn validate(rules: Vec<EventRule>) -> LoadedRules {

@@ -1,10 +1,10 @@
 //! knowledge 模块测试：重定向纯函数（命中/本地优先/非挂载/开关关/重叠）
 //! + 声明注入（开关关=None/命中=声明/多层合并/full 模式/镜像 fallback）
-//! + KnowledgeHandle mtime 缓存与 fail-closed。
+//! + KnowledgeHandle 内容比对缓存与 fail-closed。
 
 use super::*;
 use nemesis_config::knowledge::{KnowledgePair, TIANGONG_LOAD_FULL, TIANGONG_LOAD_POINTER};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn tmp_dir(name: &str) -> PathBuf {
     let dir =
@@ -990,8 +990,8 @@ fn test_handle_missing_config_fail_closed() {
 }
 
 #[test]
-fn test_handle_mtime_cache_rereads_on_change() {
-    let dir = tmp_dir("handle_mtime");
+fn test_handle_text_cache_rereads_on_change() {
+    let dir = tmp_dir("handle_text_cache");
     let path = dir.join("config.knowledge.json");
     std::fs::write(
         &path,
@@ -1001,26 +1001,61 @@ fn test_handle_mtime_cache_rereads_on_change() {
     let h = KnowledgeHandle::new(path.clone());
     assert!(!h.get().enabled, "初始关闭");
 
-    // 改配置（含 mtime 变化）→ 下次 get 重读。
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    // 改配置 → 下次 get 重读（内容比对，不赌 mtime——sleep 赌粒度形态撤除）。
     std::fs::write(
         &path,
         r#"{"enabled":true,"pairs":[{"code_root":"C:/a","info_root":"C:/b","tiangong_load":"pointer"}]}"#,
     )
     .unwrap();
-    assert!(h.get().enabled, "mtime 变化后重读");
+    assert!(h.get().enabled, "内容变化后重读");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 把 mtime 钉回指定值（内容不动）——确定性复现 Windows 毫秒级粒度下
+/// 「同刻改写」形态（BUG-20261104-359 族 CI 实证）。
+fn pin_mtime(path: &Path, t: std::time::SystemTime) {
+    let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    f.set_times(std::fs::FileTimes::new().set_modified(t))
+        .unwrap();
+}
+
+/// BUG-20261229-003 回归钉（BUG-20261104-359 族）：同刻改写（mtime 钉回
+/// 旧值）也必须重读——内容比对不赌钟。旧 mtime 等值缓存在此永久返回旧配置。
+#[test]
+fn test_handle_same_tick_rewrite_reloads() {
+    let dir = tmp_dir("handle_same_tick");
+    let path = dir.join("config.knowledge.json");
+    std::fs::write(&path, r#"{"enabled":false,"pairs":[]}"#).unwrap();
+    let h = KnowledgeHandle::new(path.clone());
+    assert!(!h.get().enabled);
+    let old_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+    // 同刻改写：enabled 翻转，mtime 钉回旧值 → get 必须读到新配置。
+    std::fs::write(&path, r#"{"enabled":true,"pairs":[]}"#).unwrap();
+    pin_mtime(&path, old_mtime);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        old_mtime,
+        "前置：mtime 已钉回旧值"
+    );
+    assert!(h.get().enabled, "同刻改写也必须重读（内容比对不赌钟）");
+
+    // 同内容重读 → 缓存命中（Arc 同一）。
+    let first = h.get();
+    let second = h.get();
+    assert!(Arc::ptr_eq(&first, &second), "内容未变应命中缓存");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn test_handle_caches_unchanged_mtime() {
+fn test_handle_caches_unchanged_content() {
     let dir = tmp_dir("handle_cache");
     let path = dir.join("config.knowledge.json");
     std::fs::write(&path, r#"{"enabled":true,"pairs":[]}"#).unwrap();
     let h = KnowledgeHandle::new(path.clone());
     let first = h.get();
     let second = h.get();
-    assert!(Arc::ptr_eq(&first, &second), "mtime 未变应命中缓存");
+    assert!(Arc::ptr_eq(&first, &second), "内容未变应命中缓存");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

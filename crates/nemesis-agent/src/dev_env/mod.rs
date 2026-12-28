@@ -1,5 +1,5 @@
 //! 本机开发环境工具链运行时：
-//! - [`DevEnvHandle`]：按 `config.dev_env.json` 文件 mtime 缓存的热生效句柄（复刻 `KnowledgeHandle` 模式），
+//! - [`DevEnvHandle`]：按 `config.dev_env.json` 内容键控缓存的热生效句柄（复刻 `KnowledgeHandle` 模式），
 //!   Dashboard 修改或重扫写盘后下一轮 LLM 调用立即感知，无需重启 Agent。
 //! - [`verify_and_repair_on_startup`]：启动按锚点存在性验证，有效项不动（零子进程、零写盘），
 //!   仅对锚点失效的内置项、用户覆盖项与自定义项定向重探修正。
@@ -18,7 +18,6 @@ use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::SystemTime;
 
 /// 全局单飞扫描锁：避免开机后台校验与前端手动「重新扫描」同时并发跑两套子进程。
 static SCAN_IN_FLIGHT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -46,11 +45,14 @@ pub struct StartupVerifyReport {
     pub saved: bool,
 }
 
-/// 按 `config.dev_env.json` mtime 缓存的运行时热生效句柄。
+/// 按 `config.dev_env.json` 内容键控缓存的运行时热生效句柄。
 #[derive(Debug)]
 pub struct DevEnvHandle {
     config_path: PathBuf,
-    cache: RwLock<Option<(Option<SystemTime>, Arc<DevEnvConfig>)>>,
+    /// 内容键控缓存（BUG-20261229-003 收编 BUG-20261104-359 族：mtime 等值
+    /// 在 Windows 毫秒级粒度同刻改写下漏检 → 配置静默永久陈旧）：键 = 盘上
+    /// 原始文本（剥 BOM；None = 缺席），命中复用 Arc 跳过反序列化。
+    cache: RwLock<Option<(Option<String>, Arc<DevEnvConfig>)>>,
 }
 
 impl DevEnvHandle {
@@ -71,21 +73,33 @@ impl DevEnvHandle {
         &self.config_path
     }
 
-    /// 按 mtime 缓存读取 `DevEnvConfig`（配置未改时零磁盘读取与反序列化）。
+    /// 读取 `DevEnvConfig`（文本比对缓存：内容未变时零反序列化）。
     pub fn load(&self) -> Arc<DevEnvConfig> {
-        let mtime = std::fs::metadata(&self.config_path)
-            .ok()
-            .and_then(|m| m.modified().ok());
+        let raw = match nemesis_utils::fsutil::read_config_string(&self.config_path) {
+            Ok(t) => Some(t),
+            // 真缺席 → 键 None（缺席语义由 load 的 fail-closed 承担）
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            // 非 NotFound 读失败（AV/索引器瞬时句柄）：读不到 ≠ 不存在，
+            // 保留已缓存配置不翻转（BUG-20261229-002 同族纪律——不把在盘
+            // 合法配置换缺省一轮）；无缓存时回落装载（fail-closed）。
+            Err(_) => {
+                let guard = self.cache.read();
+                if let Some((_, ref cfg)) = *guard {
+                    return Arc::clone(cfg);
+                }
+                return Arc::new(load_dev_env_config(&self.config_path));
+            }
+        };
         {
             let guard = self.cache.read();
-            if let Some((cached_mtime, ref cfg)) = *guard
-                && cached_mtime == mtime
+            if let Some((cached_raw, cfg)) = guard.as_ref()
+                && cached_raw == &raw
             {
                 return Arc::clone(cfg);
             }
         }
         let fresh = Arc::new(load_dev_env_config(&self.config_path));
-        *self.cache.write() = Some((mtime, Arc::clone(&fresh)));
+        *self.cache.write() = Some((raw, Arc::clone(&fresh)));
         fresh
     }
 
