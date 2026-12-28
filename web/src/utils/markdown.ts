@@ -279,9 +279,11 @@ function isLinkablePath(tok: string): boolean {
   return m !== null
 }
 
-/// URL token 裁尾后的括号平衡回补：TRAILING_PUNCT 的 `)` 臂会把维基形态
-/// `http://x/A_(b)` 的闭合括号裁掉（URL 破损）——被裁段以 `)` 起头且 token
-/// 内 `(` 多于 `)` 时逐个还原，平衡即停（正文括号 `http://x/a)` 仍被裁）。
+/// URL token 裁尾后的括号平衡回补：TRAILING_PUNCT 的 `)`/`]` 臂会把维基形态
+/// `http://x/A_(b)`、引用形态 `http://x/a[1]` 的闭合括号裁掉（URL 破损）——
+/// 被裁段以 `)`/`]` 起头且 token 内对应开括号更多时逐个还原，平衡即停
+/// （正文括号 `http://x/a)` 仍被裁）。BUG-20261228-099：回补原先只认 `)`，
+/// `]` 形态在行内代码语境成链破损。
 function countChar(s: string, ch: string): number {
   let n = 0
   for (const c of s) if (c === ch) n++
@@ -290,12 +292,11 @@ function countChar(s: string, ch: string): number {
 
 function trimUrlToken(raw: string): string {
   let t = raw.replace(TRAILING_PUNCT_RE, '')
-  while (
-    t.length < raw.length &&
-    raw[t.length] === ')' &&
-    countChar(t, '(') > countChar(t, ')')
-  ) {
-    t += ')'
+  while (t.length < raw.length) {
+    const ch = raw[t.length]
+    if (ch === ')' && countChar(t, '(') > countChar(t, ')')) t += ')'
+    else if (ch === ']' && countChar(t, '[') > countChar(t, ']')) t += ']'
+    else break
   }
   return t
 }

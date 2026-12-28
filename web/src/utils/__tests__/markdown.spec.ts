@@ -561,6 +561,16 @@ describe('URL 与路径识别边界（2026-12-28 撕裂修复）', () => {
     expect(extLinks(trim)).toContain('http://example.com/a')
   })
 
+  it('URL 内平衡方括号（引用形态）完整保留；正文方括号仍裁（BUG-20261228-099：回补只认 ) 的撕裂）', () => {
+    const keep = renderMarkdownHtml('条目 `http://example.com/a[1]` 引用')
+    expect(extLinks(keep)).toContain('http://example.com/a[1]')
+    expect(keep).not.toContain('</a>]')
+    const mixed = renderMarkdownHtml('条目 `http://example.com/a([1])` 引用')
+    expect(extLinks(mixed)).toContain('http://example.com/a([1])')
+    const body = renderMarkdownHtml('条目 `http://example.com/a]` 引用')
+    expect(extLinks(body)).toContain('http://example.com/a')
+  })
+
   it('行内代码里的 ftp:// 段：双分隔符外链（v3：ftp 纳入外链集，marked autolink 同款 scheme 集）', () => {
     const html = renderMarkdownHtml('镜像在 `ftp://evil.com/file.md`')
     expect(paths(html)).toEqual([])
