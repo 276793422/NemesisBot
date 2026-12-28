@@ -299,3 +299,55 @@ fn composite_named_fields_restore_masked_values_roundtrip() {
     );
     assert_eq!(incoming["email"]["smtp_password"], "smtp-passphrase-456");
 }
+
+/// BUG-20261228-090 回归锁：`channels.outbox` 是 B60 续投策略段（非通道），
+/// 随 ChannelsConfig typed 序列化泄漏进 `channels.list` 清单——前端
+/// ChannelsView 把不在 localNames 白名单里的条目全渲染成「云端通道」行
+/// （带一键开关），翻动的是续投箱总闸。清单必须只含真通道。
+#[tokio::test]
+async fn channels_list_excludes_non_channel_outbox_section() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(&dir, true); // typed Config::default() 序列化必含 channels.outbox
+    let handler = ChannelsHandler::new();
+
+    let out = handler
+        .handle_cmd("list", None, &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    let names: Vec<&str> = out["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        !names.contains(&"outbox"),
+        "outbox 是续投策略段不是通道，不得出现在通道清单: {names:?}"
+    );
+    assert!(names.contains(&"web"), "真通道必须在清单里: {names:?}");
+    assert!(names.contains(&"telegram"), "真通道必须在清单里: {names:?}");
+}
+
+/// BUG-20261228-090 回归锁：清单隐藏后，直接 WSAPI 调 set_enabled 也不能
+/// 绕道翻续投箱总闸——非通道段 loud 拒且 config.json 字节不动。
+#[tokio::test]
+async fn channels_set_enabled_rejects_non_channel_outbox_section() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(&dir, true);
+    let handler = ChannelsHandler::new();
+
+    let before = std::fs::read(dir.path().join("config.json")).unwrap();
+    let err = handler
+        .handle_cmd(
+            "set_enabled",
+            Some(serde_json::json!({ "name": "outbox", "enabled": false })),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("outbox"), "{err}");
+    assert!(err.contains("不是通道"), "{err}");
+    let after = std::fs::read(dir.path().join("config.json")).unwrap();
+    assert_eq!(before, after, "拒绝路径必须零写盘");
+}

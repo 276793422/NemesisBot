@@ -68,6 +68,14 @@ impl ModuleHandler for ChannelsHandler {
 }
 
 impl ChannelsHandler {
+    /// channels.* 命名空间下的非通道辅助段：随 ChannelsConfig typed 序列化
+    /// 出现在 channels 段对象里，但不是通道——不进 channels.list 清单，
+    /// 也不接受 set_enabled 通道一键开关（BUG-20261228-090：outbox 泄漏成
+    /// 伪通道行，前端把它渲染成带开关的云端通道，翻动的是 B60 续投箱总闸；
+    /// outbox 的管理面在 ClusterSettings 死信面板）。新增非通道段时必须
+    /// 加入此表。
+    const NON_CHANNEL_SECTIONS: &'static [&'static str] = &["outbox"];
+
     fn list(&self, home: &str) -> Result<Option<serde_json::Value>, String> {
         let config = super::config::load_config(home)?;
         let json = serde_json::to_value(&config.channels)
@@ -77,6 +85,7 @@ impl ChannelsHandler {
         let channels_map = json.as_object().unwrap_or(&empty_map);
         let summary: Vec<serde_json::Value> = channels_map
             .iter()
+            .filter(|(name, _)| !Self::NON_CHANNEL_SECTIONS.contains(&name.as_str()))
             .map(|(name, value)| {
                 let enabled = value
                     .get("enabled")
@@ -143,6 +152,14 @@ impl ChannelsHandler {
         name: &str,
         enabled: bool,
     ) -> Result<Option<serde_json::Value>, String> {
+        // 非通道辅助段不接受通道一键开关（BUG-20261228-090）：清单里看不到
+        // 的段，直接 WSAPI 调用也不能绕道——loud 拒且零写盘。
+        if Self::NON_CHANNEL_SECTIONS.contains(&name) {
+            return Err(format!(
+                "'{}' 不是通道（channels.{0} 是内部策略段，不走通道一键开关；如需调整请直接编辑 config.json）",
+                name
+            ));
+        }
         // 通道一键开关（2026-12-25 桌宠批）：typed 定位 channels 段子项
         // `enabled` 键写盘。与 update 同走 update_config 锁内「serialize
         // → 校验在册 → 回写 → re-parse」串行模式，只动 enabled 键不触碰
