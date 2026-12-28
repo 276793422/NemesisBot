@@ -463,6 +463,68 @@ fn latest_checkpoint_in_entries_healthy_returns_latest() {
     assert_eq!(ts, newer.saved_at);
 }
 
+/// BUG-20261228-096 回归锁：saved_at 同刻 tie 用 id 字典序裁决（157 同一
+/// 不变量——read_dir 枚举序是平台细节，tie 谁胜不得随平台漂移）。夹具按
+/// 文件名排序产生确定性流序：小 id 先入流，旧形态（strict `>` 首遇者胜）
+/// 错保小 id = RED，新形态恒取大 id。
+#[test]
+fn latest_checkpoint_in_entries_tie_breaks_by_id_when_smaller_id_streams_first() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("exec_x");
+    std::fs::create_dir_all(&dir).unwrap();
+    let small = make_checkpoint("exec_x", "cp_a", 0);
+    let mut large = make_checkpoint("exec_x", "cp_b", 0);
+    large.saved_at = small.saved_at; // 同刻 tie（构造对齐，不靠时钟粒度）
+    std::fs::write(
+        dir.join("a_small.json"),
+        serde_json::to_vec(&small).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("z_large.json"),
+        serde_json::to_vec(&large).unwrap(),
+    )
+    .unwrap();
+
+    // 文件名排序 ⇒ cp_a（小 id）先入流。
+    let stream = entries_with_fault_at(&dir, None);
+    let (cp, ts) = super::latest_checkpoint_in_entries(stream.into_iter())
+        .expect("trusted listing must be Ok")
+        .expect("two parseable checkpoints must yield Some");
+    assert_eq!(
+        cp.id, "cp_b",
+        "tie 必须按 id 字典序取大者，不得随枚举序漂移"
+    );
+    assert_eq!(ts, small.saved_at);
+}
+
+/// 镜向：大 id 先入流，结果同为大 id（裁决只看 (saved_at, id)，与入流序无关）。
+#[test]
+fn latest_checkpoint_in_entries_tie_breaks_by_id_when_larger_id_streams_first() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("exec_x");
+    std::fs::create_dir_all(&dir).unwrap();
+    let small = make_checkpoint("exec_x", "cp_a", 0);
+    let mut large = make_checkpoint("exec_x", "cp_b", 0);
+    large.saved_at = small.saved_at;
+    std::fs::write(
+        dir.join("a_large.json"),
+        serde_json::to_vec(&large).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("z_small.json"),
+        serde_json::to_vec(&small).unwrap(),
+    )
+    .unwrap();
+
+    let stream = entries_with_fault_at(&dir, None);
+    let (cp, _) = super::latest_checkpoint_in_entries(stream.into_iter())
+        .expect("trusted listing must be Ok")
+        .expect("two parseable checkpoints must yield Some");
+    assert_eq!(cp.id, "cp_b", "tie 裁决与入流序无关");
+}
+
 /// 外层注入核：checkpoints 根枚举中途 Err = 按已枚举部分收尾（确定序下
 /// 故障位之后的目录不扫、故障位之前照常清扫），不 panic、不删未枚举面。
 #[tokio::test]

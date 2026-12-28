@@ -413,9 +413,9 @@ fn sweep_stale_checkpoint_dirs_in(
     removed
 }
 
-/// 执行目录内最新可解析 checkpoint（按 `saved_at`）。枚举不可信（打开
-/// 失败 / 中途 Err）= `Err` 上抛，调用方 fail-closed 跳过该目录
-/// （BUG-20261223-043）。
+/// 执行目录内最新可解析 checkpoint（按 `saved_at`，同刻 tie 按 id 字典序
+/// ——BUG-20261113-157 同一不变量）。枚举不可信（打开失败 / 中途 Err）=
+/// `Err` 上抛，调用方 fail-closed 跳过该目录（BUG-20261223-043）。
 fn latest_checkpoint_in(
     path: &Path,
 ) -> std::io::Result<Option<(Checkpoint, chrono::DateTime<chrono::Utc>)>> {
@@ -439,8 +439,10 @@ fn latest_checkpoint_in_entries(
         if let Ok(cp) = serde_json::from_slice::<Checkpoint>(&bytes) {
             match &latest {
                 None => latest = Some((cp.clone(), cp.saved_at)),
-                Some((_, ts)) => {
-                    if cp.saved_at > *ts {
+                Some((best, ts)) => {
+                    // BUG-20261228-096：saved_at 同刻 tie 用 id 字典序裁决
+                    // （157 同一不变量；同文件 latest() 已裁决，本清扫核漏接）。
+                    if cp.saved_at > *ts || (cp.saved_at == *ts && cp.id > best.id) {
                         latest = Some((cp.clone(), cp.saved_at));
                     }
                 }
