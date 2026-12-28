@@ -18,6 +18,7 @@ pub mod provider;
 pub mod resources;
 pub mod safety;
 pub mod security;
+pub mod token_estimate;
 pub mod tools;
 pub mod traits;
 pub mod utils;
@@ -51,3 +52,6 @@ mod resources_tests;
 
 #[cfg(test)]
 mod safety_tests;
+
+#[cfg(test)]
+mod token_estimate_tests;

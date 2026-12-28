@@ -125,14 +125,16 @@ pub fn apply(
     } else {
         format!("{fm}\n{new_body}")
     };
-    let budget_chars = budget_tokens as usize * 2;
     // 预算闸（0=关）：与 board.budget.* / max_tool_iterations 家族同惯例
     // ——0 是「关闭预算闸」哨兵，不是「预算为零全拒绝」（否则配置 0 会
     // 把特性整体砖死，报错形态「exceeds budget 0」对用户是噪声）。
-    if budget_tokens > 0 && new_content.chars().count() > budget_chars {
+    // 量纲（BUG-20261229-008）：旧形态手搓 `chars×2` 折算（0.5 token/字
+    // 假设）与共享估算器「常见 CJK 1.0 token/字」矛盾 2 倍——中文候选
+    // 预算松 2 倍放行、ASCII 候选误拒 2 倍。现直接用单一真相源估算。
+    let est = nemesis_types::token_estimate::estimate_tokens(&new_content);
+    if budget_tokens > 0 && est > budget_tokens as usize {
         return Err(format!(
-            "optimized content {} chars exceeds budget {budget_chars} ({budget_tokens} tokens)",
-            new_content.chars().count()
+            "optimized content ~{est} tokens exceeds budget {budget_tokens} tokens"
         ));
     }
     if new_content == content {

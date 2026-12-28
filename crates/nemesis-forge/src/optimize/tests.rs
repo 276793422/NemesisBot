@@ -119,7 +119,10 @@ fn inject_failure_case_appends() {
 
 #[test]
 fn budget_overflow_is_err() {
-    let big = "x".repeat(OPTIMIZE_BUDGET_TOKENS as usize * 2 + 1);
+    // 量纲（BUG-20261229-008）：预算闸按共享估算器（ASCII 4 chars/token）
+    // ——超预算夹具 = 4N+1 字符（旧 ×2 形态的 2N+1 在真估算下 1001 tokens
+    // < 2000 预算，会假通过）。
+    let big = "x".repeat(OPTIMIZE_BUDGET_TOKENS as usize * 4 + 1);
     let r = apply(
         Operator::AddExample,
         &big,
@@ -128,6 +131,38 @@ fn budget_overflow_is_err() {
     );
     assert!(r.is_err());
     assert!(r.unwrap_err().contains("exceeds budget"));
+}
+
+#[test]
+fn cjk_budget_uses_one_token_per_char() {
+    // 量纲回归锁（BUG-20261229-008）：常见 CJK 1.0 token/字——2100 字中文
+    // 超过 2000 token 预算必须拒绝（旧 ×2 形态按 0.5 token/字折算，4000 字
+    // 才拦，中文候选预算松 2 倍放行）。
+    let big = "中".repeat(2100);
+    let r = apply(
+        Operator::AddExample,
+        &big,
+        Some("例"),
+        OPTIMIZE_BUDGET_TOKENS,
+    );
+    assert!(r.is_err());
+    assert!(r.unwrap_err().contains("exceeds budget"));
+}
+
+#[test]
+fn ascii_content_within_token_budget_is_accepted() {
+    // 量纲回归锁（BUG-20261229-008）反方向：6000 ASCII 字符真估算
+    // ~1500 tokens < 2000 预算必须放行（旧 ×2 形态按 4000 字符线误拒
+    // ——ASCII 候选收紧 2 倍假拒绝）。
+    let big = "a".repeat(6000);
+    let c = apply(
+        Operator::AddExample,
+        &big,
+        Some("示例"),
+        OPTIMIZE_BUDGET_TOKENS,
+    )
+    .expect("6000 ASCII chars ≈ 1500 tokens 应在 2000 预算内");
+    assert!(c.content.contains("## 示例"));
 }
 
 #[test]
