@@ -15,12 +15,18 @@
 //! - 原子写（temp+rename）；损坏 fail-closed（全不加载 + WARN + 坏文件
 //!   挪 `.corrupt` 留档）；BOM 容忍（config.json 同款先例）。
 //! - 激活闸（防自激，确定性护栏）：dialogue 来源恒 candidate；同指纹复现
-//!   ≥ [`InsightStore::activation_recurrence`] → active；manual 来源直接
-//!   active（用户是权威）；veto → retired(vetoed) 且同指纹再提案**不复活**
-//!   （驻留压制，B 线画像 vetoed 语义同款——删了会重生成，驻留才压得住）。
+//!   或按 id 点名复现（[`InsightStore::record_recurrence`]，BUG-20261229
+//!   语义复现通道——措辞漂移不必逐字重合）≥ [`InsightStore::activation_recurrence`]
+//!   → active；manual 来源直接 active（用户是权威）；veto → retired(vetoed)
+//!   且同指纹再提案**不复活**（驻留压制，B 线画像 vetoed 语义同款——删了
+//!   会重生成，驻留才压得住）。
 //! - 注入渲染 [`InsightStore::render_section`]：仅 active；cap 5；排序
 //!   稳定（confidence desc, id asc）；渲染侧词表复扫（第二道闸——盘面
 //!   手编/历史残留防御）；空台账/损坏 = None（段缺席零字节）。
+//! - 对账回灌渲染 [`InsightStore::render_reconciliation_digest_for`]：
+//!   candidate + active 全量带 id/状态/次数（BUG-20261229——candidate 对
+//!   对账隐身则语义复现无处点名），供学习对话阶段 3 消费；与注入渲染是
+//!   同一盘面的两个视图。
 //! - **无 `last_injected` 字段**——注入是 per-build 无状态渲染，落字段会
 //!   造成每轮写盘放大。
 //! - `stats` 字段批次四补（纠正率 delta 实效统计）；本版 schema 预留
@@ -43,6 +49,10 @@ pub const INJECTION_CAP: usize = 5;
 /// 同指纹复现转 active 的缺省阈值。config `learn.activation_recurrence`
 /// 批次三接线；构造点 [`InsightStore::with_recurrence`] 已可调。
 pub const DEFAULT_ACTIVATION_RECURRENCE: u32 = 3;
+/// 对账回灌条目上限（学习对话阶段 3 的台账参照）。批处理参照非每轮注入，
+/// cap 放宽至 50——超出属台账病态，宁截断保对话上下文（截断的是排序
+/// 尾部，复现计数不受影响）。
+pub const RECONCILIATION_DIGEST_CAP: usize = 50;
 
 /// 条目状态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,23 +363,17 @@ impl InsightStore {
         let mut ledger = self.load_ledger();
         let now = chrono::Local::now();
         let now_s = now.to_rfc3339();
+        // 命中臂**刻意跨场景**（2026-11-24 场景拆分裁决，回归锁
+        // `tests.rs::test_scope_create_and_recurrence_keeps_identity`）：
+        // 指纹是陈述文本的全局身份——逐字相同 = 同一洞察，归并且归属
+        // 不迁移（scope 保持原条目）。与按 id 点名路径（learn_dialogue
+        // `check_recurrence_scope` 场景守卫）的分工：文本是全局词表（证据
+        // 包给全场景陈述作上下文），id 是场景局部词表（只有本场景对账
+        // 回灌给 id）。勿「顺手」给本查找加 scope 过滤。
         if let Some(existing) = ledger.entries.iter_mut().find(|e| e.fingerprint == fp) {
             existing.occurrences += 1;
             existing.last_seen = now_s.clone();
-            let mut activated = false;
-            if existing.status == InsightStatus::Candidate
-                && existing.occurrences >= self.activation_recurrence
-            {
-                existing.status = InsightStatus::Active;
-                existing.activated_at = Some(now_s.clone());
-                activated = true;
-                tracing::warn!(
-                    id = %existing.id,
-                    occurrences = existing.occurrences,
-                    statement = %existing.statement,
-                    "[insights] 洞察复现达标，自动激活进入注入面（人工可 veto）"
-                );
-            }
+            let activated = self.maybe_activate(existing, &now_s);
             let out = existing.clone();
             self.save_ledger(&ledger)?;
             return Ok((out, activated));
@@ -400,6 +404,59 @@ impl InsightStore {
         ledger.entries.push(entry.clone());
         self.save_ledger(&ledger)?;
         Ok((entry, false))
+    }
+
+    /// 激活闸（复现计数的共用尾段，BUG-20261229 起同指纹复现与按 id 点名
+    /// 复现同源一处）：candidate 且 occurrences 达阈值 → active +
+    /// activated_at + loud warn（注入面成员变化必须可观测，BUG-4；人工
+    /// 可 veto）。返回本轮是否触发激活。
+    fn maybe_activate(&self, entry: &mut InsightEntry, now_s: &str) -> bool {
+        if entry.status == InsightStatus::Candidate
+            && entry.occurrences >= self.activation_recurrence
+        {
+            entry.status = InsightStatus::Active;
+            entry.activated_at = Some(now_s.to_string());
+            tracing::warn!(
+                id = %entry.id,
+                occurrences = entry.occurrences,
+                statement = %entry.statement,
+                "[insights] 洞察复现达标，自动激活进入注入面（人工可 veto）"
+            );
+            return true;
+        }
+        false
+    }
+
+    /// 按 id 记录一次复现（BUG-20261229 语义复现通道）：occurrences+1、
+    /// 刷新 last_seen，激活闸与同指纹复现共用同一实现（[`Self::add_candidate_checked`]
+    /// 命中臂）。学习对话对账 duplicate 判决的消费口——LLM 点名「现有
+    /// 条目已覆盖同样内容」即语义复现，措辞漂移不必逐字重合（指纹只折
+    /// 形态差异，见 [`fingerprint`] 注释）。
+    ///
+    /// retired 拒绝（vetoed 驻留压制不因点名复活）；id 不在场诚实 Err。
+    /// 返回（更新后条目，本轮是否触发自动激活）。
+    pub fn record_recurrence(&self, id: &str) -> Result<(InsightEntry, bool), String> {
+        let _serial = WRITE_LOCK.lock();
+        let mut ledger = self.load_ledger();
+        let entry = ledger
+            .entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or_else(|| format!("未找到条目 {id}（forge insights list 查看现有 id）"))?;
+        if entry.status == InsightStatus::Retired {
+            return Err(format!(
+                "{} 已退役（{:?}），不再记录复现（驻留压制）",
+                entry.id,
+                entry.retire_reason.unwrap_or(RetireReason::Expired)
+            ));
+        }
+        entry.occurrences += 1;
+        let now_s = chrono::Local::now().to_rfc3339();
+        entry.last_seen = now_s.clone();
+        let activated = self.maybe_activate(entry, &now_s);
+        let out = entry.clone();
+        self.save_ledger(&ledger)?;
+        Ok((out, activated))
     }
 
     /// 人工晋升 candidate → active（用户权威面；active 幂等；retired
@@ -504,6 +561,53 @@ impl InsightStore {
             out.push_str(&format!("- [{}] {}\n", e.category, e.statement));
         }
         out.push_str("\n(以上是本机自学习积累的行为准则，持续遵循；与新指令冲突时向用户说明。)");
+        Some(out)
+    }
+
+    /// 学习对话对账回灌渲染（BUG-20261229）：candidate + active 全量在世
+    /// 条目（retired 排除——退役不是对账对象，vetoed 驻留压制靠 store
+    /// 侧拒绝兜住），每行带 `id [状态] 次数 [类别] 陈述`——duplicate
+    /// 点名 target 必须能对上真实 id。scope 语义与
+    /// [`Self::render_section_for`] 一致（对话洞察与项目洞察不串台）；
+    /// 排序同注入渲染（confidence desc, id asc）截 [`RECONCILIATION_DIGEST_CAP`]；
+    /// 渲染侧词表复扫；空 = None；字节稳定（文件不变 ⇒ 输出不变）。
+    ///
+    /// 与 [`Self::render_section`] 的分工：注入段只喂 agent（active-only
+    /// cap 5，每轮字节纪律）；对账段喂学习对话（candidate 也是语义复现
+    /// 的合法 target——candidate 对对账隐身时模型不可能点名它，这是
+    /// 「只命中一次」的根因之二）。换名换形不是换真相源：台账与过滤
+    /// 语义仍以本模块为单一出处，两渲染是同一盘面的两个视图。
+    pub fn render_reconciliation_digest_for(&self, scope: Option<&str>) -> Option<String> {
+        let ledger = self.load_ledger();
+        let mut items: Vec<&InsightEntry> = ledger
+            .entries
+            .iter()
+            .filter(|e| e.status != InsightStatus::Retired)
+            .filter(|e| e.scope.as_deref() == scope)
+            .filter(|e| !nemesis_types::safety::violates_security_boundary(&e.statement))
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        items.sort_by(|a, b| {
+            b.confidence
+                .partial_cmp(&a.confidence)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        items.truncate(RECONCILIATION_DIGEST_CAP);
+        let mut out = String::from("# Insight Ledger（对账参照：候选与已生效条目）\n");
+        for e in items {
+            let status = match e.status {
+                InsightStatus::Candidate => "candidate",
+                InsightStatus::Active => "active",
+                InsightStatus::Retired => "retired",
+            };
+            out.push_str(&format!(
+                "- {} [{}] 次数 {} [{}] {}\n",
+                e.id, status, e.occurrences, e.category, e.statement
+            ));
+        }
         Some(out)
     }
 

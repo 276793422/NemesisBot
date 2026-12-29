@@ -24,7 +24,9 @@
 //! - 落库：洞察走 [`InsightStore`] 全闸（安全词表/长度/钳制），被拒条
 //!   目记入 `dropped` 不炸对话；对账判 supersede 且目标为 active 洞察
 //!   时自动退役（`RetireReason::Superseded`）——对话已裁定旧条目错误，
-//!   留着 = 注入面自相矛盾；复现达标自动激活的条目 id 记入
+//!   留着 = 注入面自相矛盾；对账判 duplicate 且点名 ins- 条目时记一次
+//!   语义复现（BUG-20261229：occ+1、达标自动激活——措辞漂移的复现走
+//!   点名通道，不点名不计数）；复现达标自动激活的条目 id 记入
 //!   `LearnDialogueOutcome::activated`（激活进注入面必须可观测）。
 //!
 //! 真相源：`docs/REPORT/2026-11-24_自学习铺路计划.md` §3 / §6 / §7。
@@ -590,9 +592,13 @@ pub async fn run(
         persist(&transcript, &outcome);
         return Err(err);
     }
-    // 台账对账原料 = 注入段同源渲染（模型在对话里看到的与运行时看到的
-    // 一致，「是否重复」才有同一参照系）。
-    let ledger_digest = insights.render_section().unwrap_or_default();
+    // 台账对账原料 = 对账参照渲染（BUG-20261229：candidate + active 全量
+    // 带 id/状态/次数——candidate 对对账隐身时模型不可能点名它，而指纹
+    // 只折形态，措辞漂移的语义复现必须走点名通道才能凑齐激活闸）。scope
+    // 过滤与落库同参——对话洞察与项目洞察不串台。
+    let ledger_digest = insights
+        .render_reconciliation_digest_for(scope)
+        .unwrap_or_default();
     let p3_prompt = learn_phase3_prompt(&transcript, &ledger_digest, skills_digest);
     transcript.push_str("\n## 阶段 3 对账\n\n### user\n\n");
     transcript.push_str(&p3_prompt);
@@ -643,16 +649,52 @@ pub async fn run(
                 id: item.id,
                 supersede_target: Some(item.target.trim().to_string()),
             }),
-            "duplicate" => outcome.dropped.push(format!(
-                "{}：对账 duplicate（与 {} 重复）——不沉淀{}",
-                item.id,
-                if item.target.trim().is_empty() {
-                    "现有条目"
+            "duplicate" => {
+                // BUG-20261229：duplicate = LLM 点名「现有条目已覆盖同样
+                // 内容」= 语义复现——点名 ins- 条目记一次复现（occ+1，达标
+                // 自动激活进 outcome.activated）。措辞漂移的 LLM 复现不必
+                // 逐字重合；判了 duplicate 却不计数 = 正确去重反而不产生
+                // 复现记录（「只命中一次」的根因之三）。场景守卫（同批）：
+                // 模型的 id 词表只有本场景对账回灌（与落库同参过滤），跨
+                // 场景 id 只可能是幻觉，拒绝计数。非 ins- target（技能名/
+                // 空）维持旧纯丢弃语义（技能无复现计数面）。
+                let target = item.target.trim();
+                if target.starts_with("ins-") {
+                    match check_recurrence_scope(insights, target, scope)
+                        .and_then(|()| insights.record_recurrence(target))
+                    {
+                        Ok((entry, activated)) => {
+                            if activated {
+                                outcome.activated.push(entry.id.clone());
+                            }
+                            outcome.dropped.push(format!(
+                                "{}：对账 duplicate（与 {} 同义，记复现共 {} 次）——不沉淀{}",
+                                item.id,
+                                entry.id,
+                                entry.occurrences,
+                                note_suffix(&item.note)
+                            ));
+                        }
+                        Err(e) => outcome.dropped.push(format!(
+                            "{}：对账 duplicate 点名 {} 无效（{e}）——不沉淀{}",
+                            item.id,
+                            target,
+                            note_suffix(&item.note)
+                        )),
+                    }
                 } else {
-                    item.target.trim()
-                },
-                note_suffix(&item.note)
-            )),
+                    outcome.dropped.push(format!(
+                        "{}：对账 duplicate（与 {} 重复）——不沉淀{}",
+                        item.id,
+                        if target.is_empty() {
+                            "现有条目"
+                        } else {
+                            target
+                        },
+                        note_suffix(&item.note)
+                    ));
+                }
+            }
             "conflict_drop" => outcome.dropped.push(format!(
                 "{}：对账 conflict_drop（证据不足推翻 {}）——不沉淀{}",
                 item.id,
@@ -772,7 +814,7 @@ pub async fn run(
                     .find(|k| k.id == fi.id)
                     .and_then(|k| k.supersede_target.clone());
                 if let Some(target) = target.filter(|t| t.starts_with("ins-")) {
-                    match retire_if_active(insights, &target) {
+                    match retire_if_active(insights, &target, scope) {
                         Ok(true) => outcome.retired.push(target),
                         Ok(false) => {}
                         Err(e) => outcome
@@ -840,13 +882,38 @@ pub async fn run(
     Ok(outcome)
 }
 
-/// supersede 目标退役守卫：只退役在场且 **active** 的条目（candidate 目
-/// 标共存不矛盾；已 retired 幂等拒绝由 store 把守）。
-fn retire_if_active(insights: &InsightStore, target: &str) -> Result<bool, String> {
+/// duplicate 点名场景守卫（BUG-20261229）：点名目标若在台账但 scope 与本
+/// 对话不同 = 跨场景幻觉（模型的 id 词表只有本场景对账回灌，证据包洞察
+/// 节只给陈述不给 id）→ 拒绝计数；id 完全不在台账 → `Ok(())`，交给
+/// [`InsightStore::record_recurrence`] 报「未找到」。
+fn check_recurrence_scope(
+    insights: &InsightStore,
+    target: &str,
+    scope: Option<&str>,
+) -> Result<(), String> {
     let all = insights.list(None)?;
-    let is_active = all
+    if all
         .iter()
-        .any(|e| e.id == target && e.status == InsightStatus::Active);
+        .any(|e| e.id == target && e.scope.as_deref() != scope)
+    {
+        return Err(format!("目标属于另一场景（本对话 scope={scope:?}）"));
+    }
+    Ok(())
+}
+
+/// supersede 目标退役守卫：只退役在场且 **active** 且**本场景**（scope 同
+/// 参，BUG-20261229 补——跨场景 id 只可能是幻觉，误退役=不可见条目被逐出
+/// 注入面）的条目（candidate 目标共存不矛盾；已 retired 幂等拒绝由 store
+/// 把守）。
+fn retire_if_active(
+    insights: &InsightStore,
+    target: &str,
+    scope: Option<&str>,
+) -> Result<bool, String> {
+    let all = insights.list(None)?;
+    let is_active = all.iter().any(|e| {
+        e.id == target && e.status == InsightStatus::Active && e.scope.as_deref() == scope
+    });
     if !is_active {
         return Ok(false);
     }
