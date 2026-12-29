@@ -868,23 +868,7 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                         let path = std::path::Path::new(&input_exe);
                         if path.exists() {
                             // Try to run it briefly
-                            let mut probe = std::process::Command::new(&input_exe);
-                            probe
-                                .stdin(std::process::Stdio::piped())
-                                .stdout(std::process::Stdio::piped())
-                                .stderr(std::process::Stdio::piped());
-                            // BUG-20261223-025：release 镜像无 console，抑制探测子进程新窗口
-                            #[cfg(target_os = "windows")]
-                            {
-                                use std::os::windows::process::CommandExt as _;
-                                probe.creation_flags(0x0800_0000);
-                            }
-                            // Unix 组杀前提：子进程自成一进程组（pgid == pid）
-                            #[cfg(not(target_os = "windows"))]
-                            {
-                                use std::os::unix::process::CommandExt;
-                                probe.process_group(0);
-                            }
+                            let mut probe = build_channel_probe(&input_exe, true);
                             match probe.spawn() {
                                 Ok(mut child) => {
                                     // Kill immediately, we just wanted to verify it starts
@@ -906,22 +890,7 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                         print!("  Output program ({}): ", output_exe);
                         let path = std::path::Path::new(&output_exe);
                         if path.exists() {
-                            let mut probe = std::process::Command::new(&output_exe);
-                            probe
-                                .stdout(std::process::Stdio::piped())
-                                .stderr(std::process::Stdio::piped());
-                            // BUG-20261223-025：release 镜像无 console，抑制探测子进程新窗口
-                            #[cfg(target_os = "windows")]
-                            {
-                                use std::os::windows::process::CommandExt as _;
-                                probe.creation_flags(0x0800_0000);
-                            }
-                            // Unix 组杀前提：子进程自成一进程组（pgid == pid）
-                            #[cfg(not(target_os = "windows"))]
-                            {
-                                use std::os::unix::process::CommandExt;
-                                probe.process_group(0);
-                            }
+                            let mut probe = build_channel_probe(&output_exe, false);
                             match probe.spawn() {
                                 Ok(mut child) => {
                                     kill_probe_tree(&mut child);
@@ -1102,6 +1071,35 @@ fn web_port_effective(web: Option<&serde_json::Value>) -> String {
     nemesis_config::env_web_port()
         .map(|n| n.to_string())
         .unwrap_or_else(|| read_port_flex(web.and_then(|w| w.get("port")), 8080).to_string())
+}
+
+/// BUG-20261229-010：外部通道脚本探针构造单点（input/output 两臂共用）。
+/// 窄版 env 剥离与 runtime 面（external.rs sanitize_tokio_command_narrow，
+/// BUG-20261123-012 同源语义）一致：用户脚本不继承 bot 内部命名空间变量
+/// （NEMESISBOT_VAULT_PASSPHRASE 主口令通道等）；第三方 auth env 保留。
+/// 新增探针位点必须经此构造，不得绕开。
+fn build_channel_probe(exe: &str, pipe_stdin: bool) -> std::process::Command {
+    let mut probe = std::process::Command::new(exe);
+    let _stripped = nemesis_utils::env_sanitize::sanitize_command_narrow(&mut probe);
+    if pipe_stdin {
+        probe.stdin(std::process::Stdio::piped());
+    }
+    probe
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // BUG-20261223-025：release 镜像无 console，抑制探测子进程新窗口
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        probe.creation_flags(0x0800_0000);
+    }
+    // Unix 组杀前提：子进程自成一进程组（pgid == pid）
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::os::unix::process::CommandExt;
+        probe.process_group(0);
+    }
+    probe
 }
 
 /// BUG-20261205-063：凭据键判定词表（子串匹配，大小写不敏感）。

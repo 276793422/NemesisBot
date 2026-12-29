@@ -3571,3 +3571,61 @@ fn test_set_value_rejects_scalar_channels_section() {
         "损坏段拒绝后不得被静默整段替换（channels.<channel> 损坏臂同款纪律）"
     );
 }
+
+// ── BUG-20261229-010: 探针 lane 窄版 env 剥离差分钉 ─────────────────────
+//
+// `channel test` 的 input/output 探针此前裸 Command::new 起用户脚本，
+// 与 runtime 面（external.rs BUG-20261123-012 窄版剥离）不对称。修复 =
+// 两臂收敛到 build_channel_probe 单点（漏斗本体）。本钉用 Command::
+// get_envs() 的显式操作记录做确定性断言（env_remove 以 (key, None) 形态
+// 留痕），无进程 spawn、无竞态；负对照 = 裸 Command 无任何记录。
+
+#[test]
+fn test_channel_probe_strips_internal_env_namespace_narrow_only() {
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        std::env::set_var("NEMESISBOT_PROBE_CANARY", "leak-me");
+        std::env::set_var("THIRD_PARTY_API_KEY", "keep-me");
+    }
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::remove_var("NEMESISBOT_PROBE_CANARY");
+                std::env::remove_var("THIRD_PARTY_API_KEY");
+            }
+        }
+    }
+    let _cleanup = Cleanup;
+
+    // input 槽形态（stdin piped）与 output 槽形态都必须带剥离记录
+    let canary = std::ffi::OsStr::new("NEMESISBOT_PROBE_CANARY");
+    for (label, probe) in [
+        ("input", build_channel_probe("whatever.exe", true)),
+        ("output", build_channel_probe("whatever.exe", false)),
+    ] {
+        assert!(
+            probe.get_envs().any(|(k, v)| k == canary && v.is_none()),
+            "{label} 槽探针必须剥离 NEMESISBOT_* 内部命名空间（移除记录缺失 = 闸未接）"
+        );
+    }
+
+    // 窄版语义差分：第三方 auth env 必须保留（external 脚本登录态依赖）
+    let probe = build_channel_probe("whatever.exe", true);
+    assert!(
+        !probe
+            .get_envs()
+            .any(|(k, _)| k == std::ffi::OsStr::new("THIRD_PARTY_API_KEY")),
+        "窄版闸不得碰第三方变量（全词表剥离会砍掉脚本 auth 登录态）"
+    );
+
+    // 负对照：裸 Command 的显式 env 记录为空——证明上面的断言锚的是
+    // 构造函数内的 sanitize 调用，而非环境巧合
+    let bare = std::process::Command::new("whatever.exe");
+    assert!(
+        bare.get_envs().next().is_none(),
+        "裸 Command 不得有显式 env 记录（负对照失效 = 断言失真）"
+    );
+}
