@@ -171,9 +171,10 @@ pub async fn run(
             // background). new_arc（非 new）：注册真实 sub_workflow 执行器，
             // workflow 工具（action=run）触发的含子工作流节点的 workflow
             // 可真实执行（new() 的 stub 会让该类节点恒 Failed "no engine
-            // configured"）。
+            // configured"）。new_arc_strict（BUG-20261229-014）：生产裸引擎
+            // llm 诚实闸——默认 llm 执行器是测试 mock，含 llm 节点拒绝启动。
             #[cfg(feature = "workflow")]
-            let workflow_engine = nemesis_workflow::engine::WorkflowEngine::new_arc();
+            let workflow_engine = nemesis_workflow::engine::WorkflowEngine::new_arc_strict();
             let cron_service = Arc::new(std::sync::Mutex::new(
                 nemesis_cron::service::CronService::new(
                     &common::cron_store_path(&home).to_string_lossy(),

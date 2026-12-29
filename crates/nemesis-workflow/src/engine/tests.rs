@@ -1490,17 +1490,18 @@ async fn test_sub_workflow_child_cancelled_fails_parent_honestly() {
         ExecutionState::Failed,
         "子执行被取消时父执行必须诚实失败，不得 Completed（取消语义不得静默吞掉）"
     );
-    // 调度器失败臂不写 node_result（与所有 Failed 节点同款），取消现场在
-    // 执行级 error 上：必须点名子执行 id 与取消语义。
+    // 调度器失败臂写 node_result（BUG-20261229-015 失败节点收账），取消
+    // 现场在执行级 error 上：必须点名子执行 id 与取消语义。
     let err = parent.error.as_deref().unwrap_or("");
     assert!(
         err.contains(&child_id) && err.contains("取消"),
         "执行错误必须点名子执行 id 与取消语义，got: {}",
         err
     );
-    assert!(
-        !parent.node_results.contains_key("call_child"),
-        "失败节点不得写 node_result（调度器失败臂惯例）"
+    assert_eq!(
+        parent.node_results["call_child"].state,
+        ExecutionState::Failed,
+        "失败节点收账进 node_results（BUG-20261229-015）"
     );
     assert!(
         !parent.node_results.contains_key("after"),
@@ -4226,10 +4227,21 @@ async fn w4a_failed_state_with_none_error_is_failure_not_success() {
         err.contains("reported Failed state without an error detail"),
         "错误串应为合成占位文案，实际: {err}"
     );
+    // BUG-20261229-015 后的诚实收账形态：Failed 节点进 node_results 但
+    // 记为 Failed（不当成功收账）；毒输出只留档，不进下游变量
+    // （fail-fast 立即终止，下游无从读到）。
+    let nr = exec
+        .node_results
+        .get("n1")
+        .expect("Failed 节点必须收账进 node_results（BUG-20261229-015）");
+    assert_eq!(nr.state, ExecutionState::Failed);
     assert!(
-        !exec.node_results.contains_key("n1"),
-        "Failed 节点的结果不得按成功收账写 node_results，实际: {:?}",
-        exec.node_results.get("n1")
+        nr.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("reported Failed state without an error detail"),
+        "节点级 error = 合成占位文案: {:?}",
+        nr.error
     );
 }
 
@@ -7966,5 +7978,124 @@ async fn test_bug_20261201_152_early_fail_flips_restored_checkpoint() {
     assert_eq!(
         restored_c, 0,
         "Failed 执行的终态 checkpoint 不得被 restore 复活"
+    );
+}
+
+// ============================================================
+// BUG-20261229-014：生产裸引擎 llm 诚实闸
+// ============================================================
+
+/// `new_arc_strict` 引擎对含 llm 节点的 workflow 拒绝启动：StartBlocked
+/// 文案点名节点 + 造假性质 + gateway 真实执行路径；执行记录零 mint。
+#[tokio::test]
+async fn strict_engine_refuses_llm_workflow() {
+    let engine = WorkflowEngine::new_arc_strict();
+    engine
+        .register_workflow(make_workflow(
+            "strict_llm_wf",
+            vec![make_node("l1", "llm", vec![])],
+        ))
+        .unwrap();
+
+    let err = engine
+        .run("strict_llm_wf", HashMap::new(), None)
+        .await
+        .expect_err("strict 引擎必须拒绝 llm 节点，不得走 mock 伪造成功");
+    match &err {
+        EngineError::StartBlocked(msg) => {
+            assert!(msg.contains("l1"), "文案必须点名节点: {msg}");
+            assert!(msg.contains("mock"), "文案必须说明 mock 造假性质: {msg}");
+            assert!(
+                msg.contains("new_integrated_with_dirs"),
+                "文案必须指向真实执行路径: {msg}"
+            );
+        }
+        other => panic!("expected StartBlocked, got {:?}", other),
+    }
+    assert!(
+        engine.list_executions(None).await.is_empty(),
+        "拒绝发生在 ID mint 之前：执行记录零落表"
+    );
+}
+
+/// 对照组：测试引擎 `new_arc` 的 mock llm 测试替身面不受闸影响（191 处
+/// 既有测试形态的契约钉）。
+#[tokio::test]
+async fn test_engine_new_arc_still_runs_mock_llm() {
+    let engine = WorkflowEngine::new_arc();
+    engine
+        .register_workflow(make_workflow(
+            "mock_llm_wf",
+            vec![make_node("l1", "llm", vec![])],
+        ))
+        .unwrap();
+
+    let exec = engine
+        .run("mock_llm_wf", HashMap::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(exec.state, ExecutionState::Completed);
+    let nr = exec.node_results.get("l1").expect("llm node result");
+    let text = nr.output.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(
+        text.contains("LLM execution (model="),
+        "mock 测试替身形态保持不变: {text}"
+    );
+}
+
+/// 闸的下钻收集：llm 藏在 parallel 复合子节点同样被点名（路径标签
+/// `复合id/子id`）；干净 workflow 零命中。
+#[test]
+fn collect_mock_only_node_ids_walks_composite_children() {
+    // 干净 workflow。
+    let clean = make_workflow("clean_wf", vec![make_node("t1", "transform", vec![])]);
+    assert!(super::collect_mock_only_node_ids(&clean).is_empty());
+
+    // llm 在 parallel 子节点。
+    let mut parallel = make_node("p1", "parallel", vec![]);
+    parallel.config.insert(
+        "nodes".to_string(),
+        serde_json::json!([
+            {"id": "c1", "node_type": "llm", "config": {}},
+            {"id": "c2", "node_type": "transform", "config": {}}
+        ]),
+    );
+    let wf = make_workflow("comp_wf", vec![parallel]);
+    let hits = super::collect_mock_only_node_ids(&wf);
+    assert_eq!(hits, vec!["p1/c1".to_string()], "实际: {hits:?}");
+}
+
+// ============================================================
+// BUG-20261229-015：调度器失败节点结果收账
+// ============================================================
+
+/// 生产 `run` 路径：失败节点的 Failed NodeResult 必须进执行档案
+/// node_results（与 deprecated start_execution 路径同款；旧写法丢弃后
+/// workflow status / 审计面无从回查节点级现场）。
+#[tokio::test]
+async fn scheduler_run_records_failed_node_result() {
+    let engine = WorkflowEngine::new();
+    engine.register_node_executor("r15_boom", std::sync::Arc::new(W4aFailingExecutor));
+    engine
+        .register_workflow(make_workflow(
+            "r15_boom_wf",
+            vec![make_node("n1", "r15_boom", vec![])],
+        ))
+        .unwrap();
+
+    let exec = engine
+        .run("r15_boom_wf", HashMap::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(exec.state, ExecutionState::Failed);
+    let nr = exec
+        .node_results
+        .get("n1")
+        .expect("BUG-20261229-015: 失败节点必须进 node_results");
+    assert_eq!(nr.state, ExecutionState::Failed);
+    assert!(
+        nr.error.as_deref().unwrap_or("").contains("boom"),
+        "节点级 error 保留现场: {:?}",
+        nr.error
     );
 }

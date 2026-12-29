@@ -296,6 +296,67 @@ const MAX_TRACKED_EXECUTIONS: usize = 256;
 /// Stores registered workflows, tracks executions, and supports optional
 /// persistence to disk. Execution runs nodes in topological order based
 /// on their `depends_on` fields and edges.
+/// BUG-20261229-014：收集 workflow 中依赖「仅在 gateway 集成引擎注册的真实
+/// 执行器」的节点 id——当前唯一造假者 = `llm`（裸引擎默认注册 mock，无模型
+/// 调用伪造成功回复；`tool` 裸引擎本就诚实报错，不在列）。顶层节点记裸 id，
+/// parallel/loop 复合子节点记 `复合id/子id`（与
+/// `parser::validate_transform_composite_children` 同款 `nodes`/`branches`
+/// 下钻形态）。
+pub(crate) fn collect_mock_only_node_ids(workflow: &Workflow) -> Vec<String> {
+    fn walk(prefix: &str, config: &serde_json::Value, hits: &mut Vec<String>) {
+        for key in &["nodes", "branches"] {
+            let Some(arr) = config.get(*key).and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for child in arr {
+                let Some(obj) = child.as_object() else {
+                    continue;
+                };
+                let child_type = obj
+                    .get("node_type")
+                    .or_else(|| obj.get("type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let child_id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let label = format!("{prefix}/{child_id}");
+                if child_type == "llm" {
+                    hits.push(label.clone());
+                }
+                if matches!(child_type, "parallel" | "loop") {
+                    let child_config = obj
+                        .get("config")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    walk(&label, &child_config, hits);
+                }
+            }
+        }
+    }
+
+    let mut hits = Vec::new();
+    for node in &workflow.nodes {
+        if node.node_type == "llm" {
+            hits.push(node.id.clone());
+        }
+        if matches!(node.node_type.as_str(), "parallel" | "loop") {
+            let config = serde_json::to_value(&node.config).unwrap_or(serde_json::Value::Null);
+            walk(&node.id, &config, &mut hits);
+        }
+    }
+    hits
+}
+
+/// BUG-20261229-014：诚实拒绝文案——点名节点、造假性质与真实执行路径。
+pub(crate) fn mock_only_node_refusal_message(workflow_name: &str, nodes: &[String]) -> String {
+    format!(
+        "workflow \"{workflow_name}\" contains llm node(s) [{}] that cannot run on this engine: \
+the bare-engine default `llm` executor is a test mock which fabricates a canned reply without \
+calling any model (未配置真实 LLM 执行器，拒绝伪造成功). Run it through the gateway-integrated \
+engine (new_integrated_with_dirs wires RealLLMNodeExecutor) or remove the llm nodes",
+        nodes.join(", ")
+    )
+}
+
 pub struct WorkflowEngine {
     /// Registered workflow definitions (name -> Workflow).
     workflows: DashMap<String, Workflow>,
@@ -400,6 +461,12 @@ pub struct WorkflowEngine {
     /// 成环。注册/更新是低频操作，整段持锁无代价。`unregister` 只删边
     /// 不成环，无需参与。
     register_lock: parking_lot::Mutex<()>,
+    /// BUG-20261229-014：生产裸引擎 llm 诚实闸。默认注册的 `llm` 执行器
+    /// 是测试 mock（无模型调用即伪造成功回复）；生产裸引擎入口经
+    /// [`Self::new_arc_strict`] 置位后，含 llm 节点的 workflow 在
+    /// `create_execution` 启动闸拒绝（先于 ID mint，零落表）。
+    /// 测试构造器（`new`/`new_arc` 等）恒 false——mock 测试替身面不变。
+    mock_llm_forbidden: std::sync::atomic::AtomicBool,
 }
 
 impl WorkflowEngine {
@@ -433,6 +500,7 @@ impl WorkflowEngine {
             self_weak: std::sync::OnceLock::new(),
             start_gate: parking_lot::RwLock::new(None),
             register_lock: parking_lot::Mutex::new(()),
+            mock_llm_forbidden: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -466,6 +534,7 @@ impl WorkflowEngine {
             self_weak: std::sync::OnceLock::new(),
             start_gate: parking_lot::RwLock::new(None),
             register_lock: parking_lot::Mutex::new(()),
+            mock_llm_forbidden: std::sync::atomic::AtomicBool::new(false),
         });
 
         // 自引用（cron 热同步：register/delete 经 Weak 升级 resync）。
@@ -479,6 +548,20 @@ impl WorkflowEngine {
             Arc::new(SubWorkflowNodeExecutor::new(engine.clone())),
         );
 
+        engine
+    }
+
+    /// BUG-20261229-014：生产裸引擎入口（CLI `workflow run` / `agent`
+    /// workflow_run 工具）。与 [`Self::new_arc`] 同装配（真实 sub_workflow
+    /// 执行器），但对含 `llm` 节点的 workflow 拒绝启动——默认注册的 `llm`
+    /// 执行器是测试 mock，会在不调用任何模型的情况下伪造成功回复
+    /// （兄弟类型 `tool` 裸引擎下本就诚实报错，llm 是唯一造假者）。
+    /// 真实执行走 gateway 的 [`Self::new_integrated_with_dirs`]。
+    pub fn new_arc_strict() -> Arc<Self> {
+        let engine = Self::new_arc();
+        engine
+            .mock_llm_forbidden
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         engine
     }
 
@@ -509,6 +592,7 @@ impl WorkflowEngine {
             self_weak: std::sync::OnceLock::new(),
             start_gate: parking_lot::RwLock::new(None),
             register_lock: parking_lot::Mutex::new(()),
+            mock_llm_forbidden: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -539,6 +623,7 @@ impl WorkflowEngine {
             self_weak: std::sync::OnceLock::new(),
             start_gate: parking_lot::RwLock::new(None),
             register_lock: parking_lot::Mutex::new(()),
+            mock_llm_forbidden: std::sync::atomic::AtomicBool::new(false),
         });
 
         // 自引用（cron 热同步：register/delete 经 Weak 升级 resync）。
@@ -577,6 +662,7 @@ impl WorkflowEngine {
             self_weak: std::sync::OnceLock::new(),
             start_gate: parking_lot::RwLock::new(None),
             register_lock: parking_lot::Mutex::new(()),
+            mock_llm_forbidden: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -608,6 +694,7 @@ impl WorkflowEngine {
             self_weak: std::sync::OnceLock::new(),
             start_gate: parking_lot::RwLock::new(None),
             register_lock: parking_lot::Mutex::new(()),
+            mock_llm_forbidden: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -690,6 +777,7 @@ impl WorkflowEngine {
             self_weak: std::sync::OnceLock::new(),
             start_gate: parking_lot::RwLock::new(None),
             register_lock: parking_lot::Mutex::new(()),
+            mock_llm_forbidden: std::sync::atomic::AtomicBool::new(false),
         });
 
         // 自引用（cron 热同步：register/delete 经 Weak 升级 resync）。
@@ -2053,9 +2141,25 @@ impl WorkflowEngine {
 
         // Verify the workflow is registered before we mint an execution ID,
         // so callers get a clean WorkflowNotFound error up front.
-        let _workflow = self
+        let workflow = self
             .get_workflow(workflow_name)
             .ok_or_else(|| EngineError::WorkflowNotFound(workflow_name.to_string()))?;
+
+        // BUG-20261229-014：生产裸引擎 llm 诚实闸——禁用旗标在场时含 llm
+        // 节点即拒绝启动（同款先于 ID mint：记录零落表、Started 事件零
+        // 广播）。测试引擎旗标恒 false，mock 测试替身面零影响。
+        if self
+            .mock_llm_forbidden
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let offenders = collect_mock_only_node_ids(&workflow);
+            if !offenders.is_empty() {
+                return Err(EngineError::StartBlocked(mock_only_node_refusal_message(
+                    &workflow.name,
+                    &offenders,
+                )));
+            }
+        }
 
         let mut execution = Execution::new(workflow_name.to_string(), input);
         execution.state = ExecutionState::Running;

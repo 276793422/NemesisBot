@@ -535,7 +535,38 @@ async fn schedule_inner(
                     }
                     wf_ctx.set_node_result(&node_id, result);
                 }
-                Ok((node_id, _, Some(err))) => {
+                Ok((node_id, result_opt, Some(err))) => {
+                    // BUG-20261229-015：失败节点结果收账——重试 helper 特意把
+                    // Failed NodeResult 带回（BUG-20261123-030），旧写法在此
+                    // 直接丢弃，执行档案 node_results 缺失败节点（workflow
+                    // status / 审计面无从回查节点级现场）。失败节点的部分
+                    // 输出不回灌变量（fail-fast 立即终止，不得当可用产出）。
+                    // 与 deprecated start_execution 路径（记录 Failed 节点）
+                    // 对齐。取消竞态臂同样先收账再裁决（现场不丢）。
+                    match result_opt {
+                        Some(mut result) => {
+                            // BUG-20261229-015：Failed+error=None 的结果
+                            // （BUG-20261123-030 合成占位文案只进 last_error，
+                            // 结果对象自带 error 仍 None）回填同一文案——
+                            // 节点级档案不得留 Failed+None 反模式。
+                            if result.error.is_none() {
+                                result.error = Some(err.clone());
+                            }
+                            wf_ctx.set_node_result(&node_id, result);
+                        }
+                        None => wf_ctx.set_node_result(
+                            &node_id,
+                            NodeResult {
+                                node_id: node_id.clone(),
+                                output: serde_json::Value::Null,
+                                error: Some(err.clone()),
+                                state: ExecutionState::Failed,
+                                started_at: chrono::Local::now(),
+                                ended_at: chrono::Local::now(),
+                                metadata: Default::default(),
+                            },
+                        ),
+                    }
                     // A user cancel racing a failure (or cancel fallout after
                     // an already-recorded error) must not overwrite the first
                     // outcome: no failure recorded yet → user cancel wins.
@@ -560,6 +591,9 @@ async fn schedule_inner(
                     }
                 }
                 Err(panic_msg) => {
+                    // panic 臂无节点身份（JoinError 不携带 node_id）——不合成
+                    // 节点级记录（伪造 id 比缺记录更糟），现场在执行级 error
+                    // （BUG-20261229-015 只收账可诚实归因的节点）。
                     if cancel.is_cancelled() {
                         if first_err.is_none() {
                             return Ok(ScheduleOutcome::Cancelled);

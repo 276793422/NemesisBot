@@ -493,7 +493,9 @@ async fn cmd_run(
 
     // Create engine and run. new_arc（非 new）：注册真实 sub_workflow 执行器
     // ——new() 的 stub 会让子工作流节点恒 Failed "no engine configured"。
-    let engine = nemesis_workflow::engine::WorkflowEngine::new_arc();
+    // new_arc_strict（BUG-20261229-014）：生产裸引擎 llm 诚实闸——默认 llm
+    // 执行器是测试 mock（无模型调用伪造成功），含 llm 节点拒绝启动。
+    let engine = nemesis_workflow::engine::WorkflowEngine::new_arc_strict();
 
     // 墙钟保险丝（A 批批 4）：`workflow.wall_clock_budget_secs`（缺省
     // 3600，0=关）——超时执行由引擎看门狗取消，落 Failed + 原因注记。
