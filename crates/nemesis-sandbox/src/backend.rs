@@ -88,7 +88,9 @@
 //!   诚实标注，mac 半边保留欠账。
 //! - bwrap 需要发行版安装（Ubuntu 24.04 自带）；`availability()` 做**功能
 //!   探针**（BUG-20261230-006：二进制在场但 userns 被关 = Unavailable——
-//!   「检测到」≠「能跑」，探针 = 自身 wrap_command 包 trivial 命令实跑）。
+//!   「检测到」≠「能跑」，探针 = 自身 wrap_command 以生产主形态（含
+//!   `--unshare-net`，BUG-20261230-007：netns 失败形态 `Failed RTM_NEWADDR`
+//!   只有带网隔离的探针测得到）包 trivial 命令实跑）。
 //!   Unavailable 链条降级终止（warn + 无盒 / landlock 缺口档），不阻断执行。
 //! - AclBackend（Windows）：半档隔离 + 实验性，见 `acl_impl` 文档与上节。
 

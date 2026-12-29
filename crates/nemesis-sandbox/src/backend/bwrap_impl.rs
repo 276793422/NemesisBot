@@ -8,7 +8,9 @@
 //! 开；受限容器 / CI runner 可能被 sysctl `kernel.unprivileged_userns_clone=0`
 //! 或 AppArmor `apparmor_restrict_unprivileged_userns` 关掉）。二进制在场
 //! ≠ 可用，因此 [`BwrapBackend::availability`] 做**功能探针**
-//! （BUG-20261230-006）：用自身 `wrap_command` 包一个 trivial 命令实跑，
+//! （BUG-20261230-006）：用自身 `wrap_command` 以生产主形态（含
+//! `--unshare-net`——netns 失败形态 `Failed RTM_NEWADDR` 只有带网隔离的
+//! 探针测得到，BUG-20261230-007）包一个 trivial 命令实跑，
 //! 跑不动 = `Unavailable`——「检测到」≠「能跑」（同款判据见本 crate
 //! backend/tests.rs `bwrap_sandbox_capable` 与 nemesisbot/tests/executor.rs；
 //! Ubuntu 24.04 runner 实录：bwrap 在场、沙盒起不来 `Failed RTM_NEWADDR`）。
@@ -74,17 +76,31 @@ fn which_bwrap() -> Option<PathBuf> {
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// bwrap 可用性功能探针（BUG-20261230-006）：用后端自身的 `wrap_command`
-/// 组生产同形参数（`for_executor` + 全盘 ro-bind + dev/proc/tmpfs）包一个
-/// trivial 命令实跑。成功 = `Full`；失败 / 超时 = `Unavailable`（reason 带
-/// 退出形态与 bwrap stderr，状态页直接可读）。`allow_network=true`——探针
-/// 只验 userns/mount 能力，不捎带网络策略依赖。每调用一次实跑不缓存：
-/// 与 landlock availability（每次构造 Ruleset 探测）同频同级，选型 /
-/// 状态页 / 每任务 executor 子进程各付一次 trivial spawn，量级可忽略。
+/// 组生产主形态参数（`for_executor` + 全盘 ro-bind + dev/proc/tmpfs +
+/// **`--unshare-net`**）包一个 trivial 命令实跑。成功 = `Full`；失败 /
+/// 超时 = `Unavailable`（reason 带退出形态与 bwrap stderr，状态页直接可读）。
+///
+/// conf 必须带 `--unshare-net`（`allow_network=false`，BUG-20261230-007）：
+/// 决策表里 bwrap 的生产主形态就是禁网面（`--unshare-net` 是唯一真禁网；
+/// 放网场景优先 landlock），而 006 修复批自引的失败形态
+/// `Failed RTM_NEWADDR (Operation not permitted)` 恰是 netns 内 loopback
+/// 带起失败——netns 带起是纯本地内核操作、不依赖任何外部网络或策略，
+/// 网外探针在这类宿主（userns/mount 可用、net 带起被限）谎报 Full，
+/// 禁网 exec 照样每次 reexec 硬死；同 crate 测试层先例
+/// `bwrap_sandbox_capable` 与 nemesisbot/tests/executor.rs 判据也都以
+/// 带网隔离形态实跑。探针必须测真正要跑的那个形态。代价（诚实标注）：
+/// 放网 + landlock 缺内核 + netns 坏的宿主上 bwrap 兜底臂同样报
+/// Unavailable（None → 调用方 warn 无盒降级——超收敛方向诚实，不硬死）。
+/// 每调用一次实跑不缓存：与 landlock availability（每次构造 Ruleset 探测）
+/// 同频同级，选型 / 状态页 / 每任务 executor 子进程各付一次 trivial spawn，
+/// 量级可忽略。
 pub(crate) fn probe_runnable(bwrap: &Path) -> Availability {
     let probe_backend = BwrapBackend {
         bwrap_path: Some(bwrap.to_path_buf()),
     };
-    let conf = SandboxConf::for_executor(Path::new("/tmp"), true);
+    // BUG-20261230-007：allow_network=false——探针 conf 必须含
+    // --unshare-net（生产主形态；见函数 doc 的保真度论证）。
+    let conf = SandboxConf::for_executor(Path::new("/tmp"), false);
     let mut wrapped = match probe_backend.wrap_command(&conf, &Command::new("true")) {
         Ok(cmd) => cmd,
         Err(err) => return Availability::Unavailable(format!("bwrap probe wrap failed: {err}")),

@@ -509,6 +509,31 @@ mod linux_live {
         assert!(matches!(availability, Availability::Unavailable(_)));
     }
 
+    /// 探针 conf 形态钉（BUG-20261230-007）：探针必须以生产主形态实跑
+    /// （argv 含 `--unshare-net` 禁网面）——conf 退回 `allow_network=true`
+    /// 时本断言红。netns loopback 带起失败（`Failed RTM_NEWADDR`，006 修复批
+    /// 自引的宿主形态）只有带网隔离的探针才测得到；网外探针在该宿主类
+    /// （userns/mount 可用、net 带起被限）谎报 Full，禁网选型照旧硬死。
+    #[test]
+    fn bwrap_probe_conf_carries_unshare_net() {
+        let (dir, shim) = write_probe_shim(
+            "netshape",
+            "printf '%s\\n' \"$@\" > \"$(dirname \"$0\")/argv.txt\"\nexit 0\n",
+        );
+        assert!(
+            matches!(
+                crate::backend::bwrap_impl::probe_runnable(&shim),
+                Availability::Full
+            ),
+            "exit-0 shim must probe Full"
+        );
+        let argv = std::fs::read_to_string(dir.path().join("argv.txt")).expect("argv dump");
+        assert!(
+            argv.contains("--unshare-net"),
+            "probe argv must carry --unshare-net (BUG-20261230-007): {argv}"
+        );
+    }
+
     /// 写一个可执行假 shim（顶探针的 bwrap 位；参数收下不用，退出码定局）。
     /// TempDir 随返回值带出——drop 即删，探针必须趁它活着跑。
     fn write_probe_shim(tag: &str, body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
