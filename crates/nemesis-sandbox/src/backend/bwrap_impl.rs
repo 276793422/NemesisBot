@@ -5,15 +5,24 @@
 //! 组好沙盒参数再 spawn 子进程。
 //!
 //! ⚠️ bwrap 的 mount-namespace 隔离需要用户命名空间支持（Ubuntu 24.04 默认
-//! 开；受限容器里可能被 sysctl `kernel.unprivileged_userns_clone=0` 关掉）——
-//! `wrap_command` 只是组参数，真正失败会出现在 spawn 时（ENOENT/EPERM）。
-//! 注意 spawn 失败走的是**诚实失败**出口（engage Err → 协议错误回 gateway，
-//! 非 strict 也失败——禁网承诺不静默丢失），不是「降级 warn + 无盒继续」
-//! 路径；完整组合语义见
-//! linux-userland-sandbox-composition-semantics。
+//! 开；受限容器 / CI runner 可能被 sysctl `kernel.unprivileged_userns_clone=0`
+//! 或 AppArmor `apparmor_restrict_unprivileged_userns` 关掉）。二进制在场
+//! ≠ 可用，因此 [`BwrapBackend::availability`] 做**功能探针**
+//! （BUG-20261230-006）：用自身 `wrap_command` 包一个 trivial 命令实跑，
+//! 跑不动 = `Unavailable`——「检测到」≠「能跑」（同款判据见本 crate
+//! backend/tests.rs `bwrap_sandbox_capable` 与 nemesisbot/tests/executor.rs；
+//! Ubuntu 24.04 runner 实录：bwrap 在场、沙盒起不来 `Failed RTM_NEWADDR`）。
+//! 探针失败后选型链与「二进制缺席」同路降级（禁网场景落 landlock Partial +
+//! 网络缺口诚实标注，不再让每次 MOVE_TOOLS 调用硬死在 reexec spawn）。
+//! 探针通过但后续 reexec 仍死（竞争窗口 / 参数面差异）时，spawn 失败走
+//! **诚实失败**出口（engage Err → 协议错误回 gateway，非 strict 也失败——
+//! 禁网承诺不静默丢失），不是「降级 warn + 无盒继续」路径；完整组合语义
+//! 见 linux-userland-sandbox-composition-semantics。
 
-use std::path::PathBuf;
-use std::process::Command;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use super::{Availability, SandboxBackend, SandboxConf, bwrap_args};
 
@@ -60,6 +69,70 @@ fn which_bwrap() -> Option<PathBuf> {
     None
 }
 
+/// 功能探针的墙钟上限（trivial 命令通常 <100ms；卡死按不可用收口，
+/// 不拖住选型 / 状态页）。
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// bwrap 可用性功能探针（BUG-20261230-006）：用后端自身的 `wrap_command`
+/// 组生产同形参数（`for_executor` + 全盘 ro-bind + dev/proc/tmpfs）包一个
+/// trivial 命令实跑。成功 = `Full`；失败 / 超时 = `Unavailable`（reason 带
+/// 退出形态与 bwrap stderr，状态页直接可读）。`allow_network=true`——探针
+/// 只验 userns/mount 能力，不捎带网络策略依赖。每调用一次实跑不缓存：
+/// 与 landlock availability（每次构造 Ruleset 探测）同频同级，选型 /
+/// 状态页 / 每任务 executor 子进程各付一次 trivial spawn，量级可忽略。
+pub(crate) fn probe_runnable(bwrap: &Path) -> Availability {
+    let probe_backend = BwrapBackend {
+        bwrap_path: Some(bwrap.to_path_buf()),
+    };
+    let conf = SandboxConf::for_executor(Path::new("/tmp"), true);
+    let mut wrapped = match probe_backend.wrap_command(&conf, &Command::new("true")) {
+        Ok(cmd) => cmd,
+        Err(err) => return Availability::Unavailable(format!("bwrap probe wrap failed: {err}")),
+    };
+    wrapped
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = match wrapped.spawn() {
+        Ok(child) => child,
+        Err(err) => return Availability::Unavailable(format!("bwrap probe spawn failed: {err}")),
+    };
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Availability::Full;
+                }
+                let mut stderr = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    let _ = pipe.read_to_string(&mut stderr);
+                }
+                let stderr = stderr.trim();
+                return Availability::Unavailable(format!(
+                    "bwrap probe failed ({status}){}",
+                    if stderr.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {stderr}")
+                    }
+                ));
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Availability::Unavailable(format!(
+                    "bwrap probe timed out after {PROBE_TIMEOUT:?}"
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(err) => {
+                return Availability::Unavailable(format!("bwrap probe wait failed: {err}"));
+            }
+        }
+    }
+}
+
 impl SandboxBackend for BwrapBackend {
     fn name(&self) -> &str {
         "bwrap"
@@ -71,7 +144,11 @@ impl SandboxBackend for BwrapBackend {
 
     fn availability(&self) -> Availability {
         match &self.bwrap_path {
-            Some(_) => Availability::Full,
+            // BUG-20261230-006：二进制在场 ≠ 可用——功能探针实跑定档
+            // （userns 被 sysctl/AppArmor 关掉的宿主上，此前恒 Full，
+            // 禁网选型落 bwrap → 每次 reexec spawn 硬死；诚实 Unavailable
+            // 让选型链走 landlock 缺口降级，与二进制缺席同路）。
+            Some(path) => probe_runnable(path),
             None => Availability::Unavailable(
                 "bwrap binary not found (install bubblewrap: apt install bubblewrap)".to_string(),
             ),

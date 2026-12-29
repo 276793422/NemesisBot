@@ -123,7 +123,10 @@ fn seatbelt_profile_escapes_quotes_and_backslashes() {
 }
 
 #[test]
-fn seatbelt_profile_no_network_deny_when_allowed() {
+fn seatbelt_profile_network_rule_follows_allow_network() {
+    // BUG-20261230-006：`(deny default)` 基线吞掉一切未显式放行的操作
+    // （含网络）——allow_network=true 必须显式 `(allow network*)`，只省略
+    // deny 等于静默禁网；false 臂维持显式 `(deny network*)`。
     let conf = SandboxConf {
         writable_roots: vec![std::path::PathBuf::from("/ws")],
         read_exec_roots: vec![std::path::PathBuf::from("/")],
@@ -131,7 +134,19 @@ fn seatbelt_profile_no_network_deny_when_allowed() {
         label: "test".into(),
     };
     let profile = seatbelt_profile(&conf);
+    assert!(
+        profile.contains("(allow network*)"),
+        "allow_network=true must emit explicit allow (deny default swallows network): {profile}"
+    );
     assert!(!profile.contains("(deny network*)"));
+
+    let denied = SandboxConf {
+        allow_network: false,
+        ..conf
+    };
+    let profile = seatbelt_profile(&denied);
+    assert!(profile.contains("(deny network*)"));
+    assert!(!profile.contains("(allow network*)"));
 }
 
 #[test]
@@ -443,7 +458,9 @@ mod linux_live {
         }
     }
 
-    /// bwrap 可用性（Ubuntu 24.04 自带 /usr/bin/bwrap；缺失时跳过并注明）。
+    /// bwrap 可用性（真机：Ubuntu 24.04 自带 /usr/bin/bwrap）。BUG-20261230-006
+    /// 起 `availability()` 是功能探针——二进制在场但 userns 被关的宿主
+    /// （CI runner 实录）也在此处诚实报 Unavailable，下游 live 测试照常 SKIP。
     #[test]
     fn bwrap_availability_probe() {
         let backend = crate::backend::bwrap_impl::BwrapBackend::new();
@@ -451,6 +468,57 @@ mod linux_live {
             Availability::Full => eprintln!("bwrap found at {:?}", backend.path()),
             other => eprintln!("SKIP bwrap live tests: {other:?}"),
         }
+    }
+
+    /// 假 shim 探针（BUG-20261230-006）：`availability()` 功能探针机制
+    /// 全链验证——不需要真 bubblewrap，WSL / 容器（无 bwrap）照常跑。
+    /// exit 0 shim = 能实跑 → Full；exit 1 shim = 起得来但失败 →
+    /// Unavailable（reason 带 probe 形态）；路径不存在 = spawn ENOENT →
+    /// Unavailable。
+    #[test]
+    fn bwrap_probe_shim_exit0_is_full() {
+        let (_dir, shim) = write_probe_shim("exit0", "exit 0\n");
+        assert!(
+            matches!(
+                crate::backend::bwrap_impl::probe_runnable(&shim),
+                Availability::Full
+            ),
+            "exit-0 shim must probe Full"
+        );
+    }
+
+    #[test]
+    fn bwrap_probe_shim_exit1_is_unavailable_with_reason() {
+        let (_dir, shim) = write_probe_shim("exit1", "exit 1\n");
+        match crate::backend::bwrap_impl::probe_runnable(&shim) {
+            Availability::Unavailable(reason) => {
+                assert!(
+                    reason.contains("probe failed"),
+                    "reason must carry probe outcome: {reason}"
+                );
+            }
+            other => panic!("exit-1 shim must be Unavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bwrap_probe_missing_binary_is_unavailable() {
+        let availability = crate::backend::bwrap_impl::probe_runnable(std::path::Path::new(
+            "/nonexistent/nemesis_probe_bwrap",
+        ));
+        assert!(matches!(availability, Availability::Unavailable(_)));
+    }
+
+    /// 写一个可执行假 shim（顶探针的 bwrap 位；参数收下不用，退出码定局）。
+    /// TempDir 随返回值带出——drop 即删，探针必须趁它活着跑。
+    fn write_probe_shim(tag: &str, body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(format!("bwrap-{tag}"));
+        std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write shim");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod shim");
+        (dir, path)
     }
 
     /// bwrap 真·能力探针：`availability()` 只查二进制在不在；Ubuntu 24.04
