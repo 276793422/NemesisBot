@@ -1077,6 +1077,73 @@ async fn test_line_full_lifecycle_with_real_webhook() {
     ch.stop().await.unwrap();
 }
 
+/// BUG-20261230-001 回归锁：LINE 官方以 `webhookEventId` 标记重复投递
+/// （重发 webhook 同 ID）——同一事件 ID 二次投递必须只产生一条入站。
+#[tokio::test]
+async fn test_line_full_lifecycle_duplicate_event_id_dedup() {
+    let port = find_free_port();
+    let config = LineConfig {
+        channel_access_token: "token".to_string(),
+        channel_secret: "my_secret".to_string(),
+        webhook_port: port,
+        webhook_host: "0.0.0.0".to_string(),
+        webhook_path: "/webhook/line".to_string(),
+        allow_from: Vec::new(),
+    };
+    let (bus_tx, mut bus_rx) = broadcast::channel::<InboundMessage>(64);
+    let ch = LineChannel::new(config, bus_tx).unwrap();
+    ch.start().await.unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // 同一请求字节级重放（LINE 重发形态：webhookEventId 不变）
+    let body = r#"{"events":[{"type":"message","webhookEventId":"EVT-1","replyToken":"rt-dup","source":{"type":"user","user_id":"U-dup"},"message":{"type":"text","text":"dedup-me"},"timestamp":1}]}"#;
+    let sig = make_signature_b64(body.as_bytes(), "my_secret");
+    let request = format!(
+        "POST /webhook/line HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Line-Signature: {}\r\nContent-Length: {}\r\n\r\n{}",
+        sig,
+        body.len(),
+        body
+    );
+
+    // 首投：200 + 入站消息
+    let response = send_raw_http(port, request.as_bytes()).await;
+    assert!(response.starts_with("HTTP/1.1 200 OK"));
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), bus_rx.recv())
+        .await
+        .expect("首投应进 bus")
+        .unwrap();
+    assert_eq!(first.content, "dedup-me");
+
+    // 重放：HTTP 仍 200（LINE 语义：非 2xx 触发重试风暴），但不产生第二条入站
+    let response = send_raw_http(port, request.as_bytes()).await;
+    assert!(response.starts_with("HTTP/1.1 200 OK"));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        bus_rx.try_recv().is_err(),
+        "重复 webhookEventId 不应产生第二条入站消息"
+    );
+
+    // 不同事件 ID 照常放行
+    let body2 = r#"{"events":[{"type":"message","webhookEventId":"EVT-2","replyToken":"rt2","source":{"type":"user","user_id":"U-dup"},"message":{"type":"text","text":"fresh-event"},"timestamp":2}]}"#;
+    let sig2 = make_signature_b64(body2.as_bytes(), "my_secret");
+    let request2 = format!(
+        "POST /webhook/line HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Line-Signature: {}\r\nContent-Length: {}\r\n\r\n{}",
+        sig2,
+        body2.len(),
+        body2
+    );
+    let response = send_raw_http(port, request2.as_bytes()).await;
+    assert!(response.starts_with("HTTP/1.1 200 OK"));
+    let second = tokio::time::timeout(std::time::Duration::from_secs(5), bus_rx.recv())
+        .await
+        .expect("新事件 ID 应放行进 bus")
+        .unwrap();
+    assert_eq!(second.content, "fresh-event");
+
+    ch.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn test_line_full_lifecycle_invalid_signature() {
     let port = find_free_port();
@@ -1669,6 +1736,9 @@ async fn w4c_line_webhook_pair_with_path(
     let allow_from = allow_from.to_vec();
     let reply_tokens = Arc::clone(reply_tokens);
     let running = Arc::clone(running);
+    let seen_events = Arc::new(parking_lot::Mutex::new(crate::replay_guard::SeenKeys::new(
+        crate::replay_guard::SEEN_KEYS_CAPACITY,
+    )));
     let _accept_task = tokio::spawn(async move {
         if let Ok((stream, _)) = listener.accept().await {
             LineChannel::handle_webhook_connection(
@@ -1679,6 +1749,7 @@ async fn w4c_line_webhook_pair_with_path(
                 &allow_from,
                 &reply_tokens,
                 &running,
+                &seen_events,
             )
             .await;
         }

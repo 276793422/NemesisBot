@@ -84,6 +84,8 @@ async fn spawn_errcode_server(errcode: i64) -> std::net::SocketAddr {
 }
 
 /// 轮询等回调端口可用（start() 异步拉起 server，避免首请求竞态）。
+/// 预算 2s（100×20ms）：send() 对任意 HTTP 响应（含 404/500）都算就绪，
+/// Err 只来自连接失败/URL 非法——2s 对本机 bind 足够。
 async fn wait_http_ready(client: &reqwest::Client, base: &str) {
     for _ in 0..100 {
         if client.get(base).send().await.is_ok() {
@@ -422,11 +424,29 @@ fn test_wecom_config_template_shape_deserializes() {
         "listen_addr": "0.0.0.0:9898",
         "callback_path": "/wecom/callback",
         "allow_from": [],
+        "replay_window_secs": 300,
         "sync_to": []
     });
     let cfg: WeComConfig = serde_json::from_value(raw).unwrap();
     assert_eq!(cfg.listen_addr, "0.0.0.0:9898");
     assert_eq!(cfg.callback_path, "/wecom/callback");
+    assert_eq!(
+        cfg.replay_window_secs,
+        crate::replay_guard::DEFAULT_REPLAY_WINDOW_SECS
+    );
+
+    // 键缺席 → serde per-field default 落 300（部分段形态不炸防护）
+    let partial: WeComConfig = serde_json::from_value(serde_json::json!({ "token": "t" })).unwrap();
+    assert_eq!(partial.token, "t");
+    assert_eq!(
+        partial.replay_window_secs,
+        crate::replay_guard::DEFAULT_REPLAY_WINDOW_SECS
+    );
+    // impl Default 同源（整体段缺席 → typed channels 段 default 路径）
+    assert_eq!(
+        WeComConfig::default().replay_window_secs,
+        crate::replay_guard::DEFAULT_REPLAY_WINDOW_SECS
+    );
 }
 
 #[test]
@@ -578,6 +598,11 @@ async fn test_callback_url_verify_roundtrip_and_reject() {
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text().await.unwrap(), echo_plain);
 
+    // GET 握手幂等不设防：同参数重复请求恒 200（BUG-20261230-001 语义钉）
+    let resp = client.get(&url).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), echo_plain);
+
     // 坏签名 → 400 拒绝
     let bad_url = format!(
         "http://{addr}/wecom/callback?msg_signature={}&timestamp=1700000000&nonce=n1&echostr={}",
@@ -612,10 +637,11 @@ async fn test_callback_message_json_post_publishes_inbound() {
     });
     let plaintext = msg_json.to_string();
     let encrypt = crypto::encrypt_message(&key, &plaintext, "").unwrap();
-    let sig = crypto::signature(token, "1700000001", "n2", &encrypt);
+    let ts = crate::replay_guard::unix_now_secs().to_string();
+    let sig = crypto::signature(token, &ts, "n2", &encrypt);
     let resp = client
         .post(format!(
-            "{base}?msg_signature={}&timestamp=1700000001&nonce=n2",
+            "{base}?msg_signature={}&timestamp={ts}&nonce=n2",
             qenc(&sig)
         ))
         .json(&serde_json::json!({"encrypt": encrypt}))
@@ -666,13 +692,14 @@ async fn test_callback_message_xml_post_publishes_inbound() {
     })
     .to_string();
     let encrypt = crypto::encrypt_message(&key, &plaintext, "").unwrap();
-    let sig = crypto::signature(token, "1700000002", "n3", &encrypt);
+    let ts = crate::replay_guard::unix_now_secs().to_string();
+    let sig = crypto::signature(token, &ts, "n3", &encrypt);
     let body = format!(
         "<xml><ToUserName><![CDATA[corp]]></ToUserName><Encrypt><![CDATA[{encrypt}]]></Encrypt><AgentID>1</AgentID></xml>"
     );
     let resp = client
         .post(format!(
-            "{base}?msg_signature={}&timestamp=1700000002&nonce=n3",
+            "{base}?msg_signature={}&timestamp={ts}&nonce=n3",
             qenc(&sig)
         ))
         .header("Content-Type", "text/xml")
@@ -769,10 +796,11 @@ async fn test_callback_allow_list_filter() {
     })
     .to_string();
     let encrypt = crypto::encrypt_message(&key, &plaintext, "").unwrap();
-    let sig = crypto::signature(token, "1700000003", "n4", &encrypt);
+    let ts = crate::replay_guard::unix_now_secs().to_string();
+    let sig = crypto::signature(token, &ts, "n4", &encrypt);
     let resp = client
         .post(format!(
-            "{base}?msg_signature={}&timestamp=1700000003&nonce=n4",
+            "{base}?msg_signature={}&timestamp={ts}&nonce=n4",
             qenc(&sig)
         ))
         .json(&serde_json::json!({"encrypt": encrypt}))
@@ -783,6 +811,280 @@ async fn test_callback_allow_list_filter() {
 
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(rx_bus.try_recv().is_err(), "allow_list 外的消息不应进 bus");
+
+    ch.stop().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 回调重放防护（BUG-20261230-001 回归锁）
+// ---------------------------------------------------------------------------
+
+/// 构造并投递一个合法签名的 JSON 回调 POST（重放防护测试共用）。
+async fn signed_post(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    key: &[u8; 32],
+    timestamp: &str,
+    nonce: &str,
+    plaintext: &str,
+) -> reqwest::Response {
+    let encrypt = crypto::encrypt_message(key, plaintext, "").unwrap();
+    let sig = crypto::signature(token, timestamp, nonce, &encrypt);
+    client
+        .post(format!(
+            "{base}?msg_signature={}&timestamp={timestamp}&nonce={nonce}",
+            qenc(&sig)
+        ))
+        .json(&serde_json::json!({ "encrypt": encrypt }))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_post_replay_same_nonce_rejected() {
+    let (enc_key, key) = make_aes_key();
+    let token = "rp-token-1";
+    let (tx, mut rx_bus) = broadcast::channel(16);
+    let ch = WeComChannel::new(callback_config(token, &enc_key, vec![]), tx).unwrap();
+    ch.start().await.unwrap();
+
+    let addr = ch.callback_addr().unwrap();
+    let base = format!("http://{addr}/wecom/callback");
+    let client = reqwest::Client::new();
+    wait_http_ready(&client, &base).await;
+
+    let ts = crate::replay_guard::unix_now_secs().to_string();
+    let plaintext = r#"{"msgtype":"text","text":{"content":"hi"},"from":{"userId":"u-rp"}}"#;
+
+    // 首投：200 + 入站消息
+    let resp = signed_post(&client, &base, token, &key, &ts, "rp1", plaintext).await;
+    assert_eq!(resp.status(), 200);
+    let inbound = tokio::time::timeout(std::time::Duration::from_secs(3), rx_bus.recv())
+        .await
+        .expect("首投应进 bus")
+        .unwrap();
+    assert_eq!(inbound.content, "hi");
+
+    // 同 ts+nonce 重放（签名合法）：400 + 不产生第二条入站
+    let resp = signed_post(&client, &base, token, &key, &ts, "rp1", plaintext).await;
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value =
+        nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+            .await
+            .unwrap();
+    assert_eq!(v["errcode"], -1);
+    assert_eq!(v["errmsg"], "duplicate nonce");
+
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(rx_bus.try_recv().is_err(), "重放不应产生入站消息");
+
+    ch.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_post_stale_timestamp_rejected() {
+    let (enc_key, key) = make_aes_key();
+    let token = "st-token-2";
+    let (tx, mut rx_bus) = broadcast::channel(16);
+    let ch = WeComChannel::new(callback_config(token, &enc_key, vec![]), tx).unwrap();
+    ch.start().await.unwrap();
+
+    let addr = ch.callback_addr().unwrap();
+    let base = format!("http://{addr}/wecom/callback");
+    let client = reqwest::Client::new();
+    wait_http_ready(&client, &base).await;
+
+    let now = crate::replay_guard::unix_now_secs();
+
+    // 窗外（-301s）→ 400 stale timestamp，不进 bus
+    let stale = (now - 301).to_string();
+    let resp = signed_post(
+        &client,
+        &base,
+        token,
+        &key,
+        &stale,
+        "st1",
+        r#"{"msgtype":"text","text":{"content":"x"}}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value =
+        nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+            .await
+            .unwrap();
+    assert_eq!(v["errmsg"], "stale timestamp");
+
+    // 窗内（-200s）→ 放行
+    let near = (now - 200).to_string();
+    let resp = signed_post(
+        &client,
+        &base,
+        token,
+        &key,
+        &near,
+        "st2",
+        r#"{"msgtype":"text","text":{"content":"ok"}}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let inbound = tokio::time::timeout(std::time::Duration::from_secs(3), rx_bus.recv())
+        .await
+        .expect("窗内消息应进 bus")
+        .unwrap();
+    assert_eq!(inbound.content, "ok");
+
+    // 不可解析 timestamp（签名合法）→ fail-closed 400
+    let resp = signed_post(
+        &client,
+        &base,
+        token,
+        &key,
+        "not-a-number",
+        "st3",
+        r#"{"msgtype":"text","text":{"content":"y"}}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 400);
+
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(rx_bus.try_recv().is_err(), "st1/st3 不应进 bus");
+
+    ch.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_post_publish_path_failures_rollback_nonce() {
+    // 解密失败/receiveid 不匹配 → 400 平台会重试：nonce 必须回滚，
+    // 否则平台携带同 nonce 的重试被去重误拦（消息永久丢失）。
+    let (enc_key, key) = make_aes_key();
+    let token = "rb-token-3";
+    let (tx, mut rx_bus) = broadcast::channel(16);
+    let ch = WeComChannel::new(callback_config(token, &enc_key, vec![]), tx).unwrap();
+    ch.start().await.unwrap();
+
+    let addr = ch.callback_addr().unwrap();
+    let base = format!("http://{addr}/wecom/callback");
+    let client = reqwest::Client::new();
+    wait_http_ready(&client, &base).await;
+
+    let ts = crate::replay_guard::unix_now_secs().to_string();
+
+    // 解密失败：密文篡改（签名对篡改后密文合法重算）→ 400 → 重试同 nonce 应放行进解密
+    let bad_encrypt = "TAMPERED_CIPHERTEXT_NOT_VALID_AES";
+    let sig = crypto::signature(token, &ts, "rb1", bad_encrypt);
+    let resp = client
+        .post(format!(
+            "{base}?msg_signature={}&timestamp={ts}&nonce=rb1",
+            qenc(&sig)
+        ))
+        .json(&serde_json::json!({ "encrypt": bad_encrypt }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+
+    // 同 nonce 重试：这次给合法密文 → 应通过去重闸到达解密/发布（200 + 进 bus）
+    let plaintext = r#"{"msgtype":"text","text":{"content":"retry-ok"},"from":{"userId":"u-rb"}}"#;
+    let resp = signed_post(&client, &base, token, &key, &ts, "rb1", plaintext).await;
+    assert_eq!(resp.status(), 200, "回滚后同 nonce 的合法重试必须放行");
+    let inbound = tokio::time::timeout(std::time::Duration::from_secs(3), rx_bus.recv())
+        .await
+        .expect("回滚后的重试应进 bus")
+        .unwrap();
+    assert_eq!(inbound.content, "retry-ok");
+
+    ch.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_replay_window_zero_disables_protection() {
+    // replay_window_secs=0 = 显式关闭：陈旧 + 重复 nonce 全放行（逃生门语义钉）
+    let (enc_key, key) = make_aes_key();
+    let token = "zw-token-4";
+    let (tx, mut rx_bus) = broadcast::channel(16);
+    let cfg = WeComConfig {
+        replay_window_secs: 0,
+        ..callback_config(token, &enc_key, vec![])
+    };
+    let ch = WeComChannel::new(cfg, tx).unwrap();
+    ch.start().await.unwrap();
+
+    let addr = ch.callback_addr().unwrap();
+    let base = format!("http://{addr}/wecom/callback");
+    let client = reqwest::Client::new();
+    wait_http_ready(&client, &base).await;
+
+    // 同一陈旧 ts + 同 nonce 投两次：都 200、都进 bus
+    let plaintext = r#"{"msgtype":"text","text":{"content":"zw"}}"#;
+    for _ in 0..2 {
+        let resp = signed_post(&client, &base, token, &key, "1700000000", "zw1", plaintext).await;
+        assert_eq!(resp.status(), 200);
+    }
+    let first = tokio::time::timeout(std::time::Duration::from_secs(3), rx_bus.recv())
+        .await
+        .expect("关闭防护后首投应进 bus")
+        .unwrap();
+    assert_eq!(first.content, "zw");
+    let second = tokio::time::timeout(std::time::Duration::from_secs(3), rx_bus.recv())
+        .await
+        .expect("关闭防护后重放也应进 bus")
+        .unwrap();
+    assert_eq!(second.content, "zw");
+
+    ch.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_callback_replay_gate_not_hit_by_missing_encrypt_or_bad_signature() {
+    // 重放闸在验签之后：缺 encrypt / 坏签名路径不消耗 nonce（同 nonce 后续
+    // 合法请求不受影响）
+    let (enc_key, key) = make_aes_key();
+    let token = "ng-token-5";
+    let (tx, mut rx_bus) = broadcast::channel(16);
+    let ch = WeComChannel::new(callback_config(token, &enc_key, vec![]), tx).unwrap();
+    ch.start().await.unwrap();
+
+    let addr = ch.callback_addr().unwrap();
+    let base = format!("http://{addr}/wecom/callback");
+    let client = reqwest::Client::new();
+    wait_http_ready(&client, &base).await;
+
+    let ts = crate::replay_guard::unix_now_secs().to_string();
+
+    // 坏签名（同 ts/nonce）→ 400
+    let encrypt =
+        crypto::encrypt_message(&key, r#"{"msgtype":"text","text":{"content":"x"}}"#, "").unwrap();
+    let resp = client
+        .post(format!(
+            "{base}?msg_signature={}&timestamp={ts}&nonce=ng1",
+            qenc(&"f".repeat(40))
+        ))
+        .json(&serde_json::json!({ "encrypt": encrypt }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+
+    // 同 ts/nonce 合法签名 → 应正常放行（坏签名路径没登记 nonce）
+    let resp = signed_post(
+        &client,
+        &base,
+        token,
+        &key,
+        &ts,
+        "ng1",
+        r#"{"msgtype":"text","text":{"content":"after-bad-sig"}}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let inbound = tokio::time::timeout(std::time::Duration::from_secs(3), rx_bus.recv())
+        .await
+        .expect("验签前拒绝不应消耗 nonce")
+        .unwrap();
+    assert_eq!(inbound.content, "after-bad-sig");
 
     ch.stop().await.unwrap();
 }

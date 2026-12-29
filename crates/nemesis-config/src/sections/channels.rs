@@ -789,7 +789,9 @@ fn default_bluesky_poll_interval() -> i64 {
 
 /// WeCom（企业微信）通道配置（对应 `nemesis_channels::wecom::WeComConfig`）。
 /// 字段默认全空——通道侧 new 对 listen_addr/callback_path 有空值归一。
-#[derive(Clone, Serialize, Deserialize, Default)]
+/// 手写 Default（不能用 derive：replay_window_secs 缺省必须是 300，
+/// derive 会给 0 = 防护关闭）。
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WeComConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -818,6 +820,34 @@ pub struct WeComConfig {
     pub allow_from: Vec<String>,
     #[serde(default)]
     pub sync_to: Vec<String>,
+    /// 回调重放防护时效窗（秒；缺省 300，对齐
+    /// `nemesis_channels::replay_guard::DEFAULT_REPLAY_WINDOW_SECS`——依赖
+    /// 方向 nemesis-config 不能引 nemesis-channels，两侧常量由 nemesisbot
+    /// 同步钉测试钉住；0 = 关闭防护）。
+    #[serde(default = "default_wecom_replay_window_secs")]
+    pub replay_window_secs: u64,
+}
+
+fn default_wecom_replay_window_secs() -> u64 {
+    300
+}
+
+impl Default for WeComConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            webhook_url: String::new(),
+            webhooks: std::collections::BTreeMap::new(),
+            token: String::new(),
+            encoding_aes_key: String::new(),
+            corp_id: String::new(),
+            listen_addr: String::new(),
+            callback_path: String::new(),
+            allow_from: Vec::new(),
+            sync_to: Vec::new(),
+            replay_window_secs: 300,
+        }
+    }
 }
 // 手写 Debug（webhooks 是 chat_id → webhook URL 路由表，值含 webhook key
 // query 参数——宏的 &str secret 形态罩不住 map，单独实现；webhooks 空表
@@ -844,7 +874,8 @@ impl std::fmt::Debug for WeComConfig {
             .field("listen_addr", &self.listen_addr)
             .field("callback_path", &self.callback_path)
             .field("allow_from", &self.allow_from)
-            .field("sync_to", &self.sync_to);
+            .field("sync_to", &self.sync_to)
+            .field("replay_window_secs", &self.replay_window_secs);
         st.finish()
     }
 }
@@ -1053,8 +1084,18 @@ pub struct WeChatConfig {
     /// 联系人映射：user_id → 备注别名（命中时写入 metadata `contact_alias`）。
     #[serde(default)]
     pub contacts: std::collections::BTreeMap<String, String>,
+    /// 回调重放防护时效窗（秒；缺省 300，对齐
+    /// `nemesis_channels::replay_guard::DEFAULT_REPLAY_WINDOW_SECS`——依赖
+    /// 方向 nemesis-config 不能引 nemesis-channels，两侧常量由 nemesisbot
+    /// 同步钉测试钉住；0 = 关闭防护）。
+    #[serde(default = "default_wechat_replay_window_secs")]
+    pub replay_window_secs: u64,
     #[serde(default)]
     pub sync_to: Vec<String>,
+}
+
+fn default_wechat_replay_window_secs() -> u64 {
+    300
 }
 
 impl Default for WeChatConfig {
@@ -1069,12 +1110,13 @@ impl Default for WeChatConfig {
             signature_scheme: "hmac-sha256".to_string(),
             allow_from: vec![],
             contacts: std::collections::BTreeMap::new(),
+            replay_window_secs: 300,
             sync_to: vec![],
         }
     }
 }
 impl_redacted_debug!(WeChatConfig {
-    plain { enabled, base_url, send_path, callback_listen_addr, callback_path, signature_scheme, allow_from, contacts, sync_to }
+    plain { enabled, base_url, send_path, callback_listen_addr, callback_path, signature_scheme, allow_from, contacts, replay_window_secs, sync_to }
     secret { token }
 });
 

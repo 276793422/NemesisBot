@@ -28,9 +28,9 @@
 //!   BUG-20261126-106）：单次 read 不耐 TCP 分段已根修；重组后仍受 64KB
 //!   帽约束，超帽 → 400（文本消息场景足够）。
 //! - 注入检测/凭据扫描等安全层在 gateway 侧 8 层管线，通道层不重复判断。
-//! - HMAC 签名是**防伪造**而非防重放：timestamp/nonce 参与摘要但无时效窗、
-//!   无 nonce 去重——截获的合法回调可无限重放（上公网前必须补齐时效窗/
-//!   nonce 缓存，或由前置网关层防重放；见 [`SignatureScheme`] 文档）。
+//! - HMAC 签名是**防伪造**；重放防护由 POST 回调闸承担（BUG-20261230-001）：
+//!   时效窗 + nonce 去重（`replay_window_secs`，缺省 300s，0=显式关闭），
+//!   见 [`crate::replay_guard`]。GET URL 验证握手是幂等回显，不设防。
 
 #![allow(dead_code)] // 通道 API client——schema 为实现假设，字段留白待真机校准
 
@@ -71,10 +71,9 @@ pub const DEFAULT_BASE_URL: &str = "https://ilink.bot.weixin.qq.com";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SignatureScheme {
     /// HMAC-SHA256(key=token, msg=`{timestamp}\n{nonce}\n{body}`) hex 小写
-    /// （默认假设——现代 webhook 常见形态，防**伪造**）。⚠️ 当前实现只校验
-    /// 签名本身（timestamp/nonce 参与摘要但不做时效窗/去重）——截获的合法
-    /// 回调可被原样重放（签名恒有效）。重放防护（时效窗 + nonce LRU）挂账
-    /// 待做；上公网前必须补齐或由网关层防重放。
+    /// （默认假设——现代 webhook 常见形态，防**伪造**）。签名不含时效窗/
+    /// 去重语义：重放防护由 POST 回调闸承担（BUG-20261230-001，时效窗 +
+    /// nonce 去重；scheme=none 时闸随验签一并跳过）。
     #[default]
     HmacSha256,
     /// 微信经典形态：`hex_sha1(sort([token, timestamp, nonce]).join(""))`。
@@ -198,6 +197,9 @@ pub struct WeChatConfig {
     pub callback_path: String,
     /// 签名方案：`hmac-sha256`（默认）/ `sha1` / `none`。
     pub signature_scheme: String,
+    /// 回调重放防护时效窗（秒；缺省 [`crate::replay_guard::DEFAULT_REPLAY_WINDOW_SECS`]；
+    /// 0 = 显式关闭防护，start 时 loud warn）。
+    pub replay_window_secs: u64,
     /// 允许的发送者 ID（空 = 不限；被过滤的消息仍 ack 200 防平台重试）。
     pub allow_from: Vec<String>,
     /// 联系人映射：user_id → 备注别名（命中时写入 metadata `contact_alias`）。
@@ -208,7 +210,7 @@ pub struct WeChatConfig {
 }
 
 crate::debug_redact::impl_redacted_debug!(WeChatConfig {
-    plain { base_url, send_path, callback_listen_addr, callback_path, signature_scheme, allow_from, contacts }
+    plain { base_url, send_path, callback_listen_addr, callback_path, signature_scheme, replay_window_secs, allow_from, contacts }
     secret { token }
 });
 
@@ -221,6 +223,7 @@ impl Default for WeChatConfig {
             callback_listen_addr: DEFAULT_LISTEN_ADDR.to_string(),
             callback_path: DEFAULT_CALLBACK_PATH.to_string(),
             signature_scheme: "hmac-sha256".to_string(),
+            replay_window_secs: crate::replay_guard::DEFAULT_REPLAY_WINDOW_SECS,
             allow_from: Vec::new(),
             contacts: BTreeMap::new(),
         }
@@ -449,6 +452,8 @@ pub struct WeChatChannel {
     config: WeChatConfig,
     http: reqwest::Client,
     running: Arc<parking_lot::RwLock<bool>>,
+    /// 回调重放防护闸（BUG-20261230-001；Arc 槽位：spawn 闭包与实例共享）。
+    replay: Arc<crate::replay_guard::ReplayShield>,
     /// Bus sender for publishing inbound messages to the agent engine.
     bus_sender: broadcast::Sender<InboundMessage>,
 }
@@ -470,6 +475,9 @@ impl WeChatChannel {
         // allow_from 进 BaseChannel 白名单（复合 ID 匹配语义与记账同 base.handle_message）
         Ok(Self {
             base: BaseChannel::with_allow_list("wechat", config.allow_from.clone()),
+            replay: Arc::new(crate::replay_guard::ReplayShield::new(
+                config.replay_window_secs,
+            )),
             config,
             http: crate::base::outbound_http_client()?,
             running: Arc::new(parking_lot::RwLock::new(false)),
@@ -563,6 +571,7 @@ impl WeChatChannel {
         config: &WeChatConfig,
         bus_sender: &broadcast::Sender<InboundMessage>,
         base: &BaseChannel,
+        replay: &crate::replay_guard::ReplayShield,
         method: &str,
         path: &str,
         query: &str,
@@ -629,9 +638,30 @@ impl WeChatChannel {
                     warn!("[WeChatChannel] 消息回调验签失败");
                     return CallbackReply::Forbidden;
                 }
+                // BUG-20261230-001 重放防护：时效窗 → nonce 去重（scheme=none
+                // 或 window=0 时闸随验签一并跳过）。拒绝形态与验签失败一致
+                // （403，body 不回细节）。
+                if scheme != SignatureScheme::None
+                    && let Err(reason) = replay.admit(&timestamp, &nonce)
+                {
+                    match &reason {
+                        crate::replay_guard::ReplayReject::StaleTimestamp { timestamp } => warn!(
+                            timestamp = %timestamp,
+                            window_secs = replay.window_secs(),
+                            "[WeChatChannel] 回调重放防护命中：时效窗外——请校准主机时钟或调大 replay_window_secs"
+                        ),
+                        crate::replay_guard::ReplayReject::DuplicateKey => {
+                            warn!("[WeChatChannel] 回调重放防护命中：nonce 已见（重放）")
+                        }
+                    }
+                    return CallbackReply::Forbidden;
+                }
                 if Self::publish_inbound(config, bus_sender, base, body) {
                     CallbackReply::ok_json("{\"code\":0}".to_string())
                 } else {
+                    // 解析失败回 400 让平台重试——回滚 nonce 登记使重试可达
+                    // （BUG-20261230-001；平台若换新 nonce 重试则回滚无害）。
+                    replay.release(&nonce);
                     CallbackReply::BadRequest
                 }
             }
@@ -645,6 +675,7 @@ impl WeChatChannel {
         config: &WeChatConfig,
         bus_sender: &broadcast::Sender<InboundMessage>,
         base: &BaseChannel,
+        replay: &crate::replay_guard::ReplayShield,
         running: &parking_lot::RwLock<bool>,
     ) {
         use tokio::io::AsyncWriteExt;
@@ -704,6 +735,7 @@ impl WeChatChannel {
             config,
             bus_sender,
             base,
+            replay,
             method,
             path,
             query,
@@ -722,6 +754,7 @@ impl WeChatChannel {
         let bus_sender = self.bus_sender.clone();
         let config = self.config.clone();
         let base = self.base.clone();
+        let replay = self.replay.clone();
         let running = self.running.clone();
         let listen_addr = self.config.callback_listen_addr_resolved();
 
@@ -756,10 +789,12 @@ impl WeChatChannel {
                 let bus_sender = bus_sender.clone();
                 let config = config.clone();
                 let base = base.clone();
+                let replay = replay.clone();
                 let running = running.clone();
 
                 tokio::spawn(async move {
-                    Self::handle_connection(stream, &config, &bus_sender, &base, &running).await;
+                    Self::handle_connection(stream, &config, &bus_sender, &base, &replay, &running)
+                        .await;
                 });
             }
 
@@ -827,6 +862,11 @@ impl Channel for WeChatChannel {
         if scheme == SignatureScheme::None {
             warn!(
                 "[WeChatChannel] 签名校验已显式关闭（signature_scheme=none）——仅限本地开发调试，勿用于公网"
+            );
+        }
+        if self.config.replay_window_secs == 0 {
+            warn!(
+                "[WeChatChannel] 回调重放防护已关闭（replay_window_secs=0）——截获的合法回调可无限重放，勿用于公网"
             );
         }
 

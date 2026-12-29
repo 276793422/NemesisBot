@@ -34,6 +34,11 @@ mod dedup_cache;
 /// TCP 分段的根修。恒编译（消费方按各自 feature 门控，本模块零依赖开销）。
 pub mod http_min;
 
+/// 入站回调重放防护共享件（BUG-20261230-001）：wechat/wecom 统一闸
+/// （时效窗 + nonce 去重）与 line 事件 ID 去重共用的原语。恒编译
+/// （消费方按各自 feature 门控，本模块零依赖开销）。
+pub mod replay_guard;
+
 pub mod base;
 pub mod manager;
 pub mod rpc_channel;

@@ -7,6 +7,9 @@
 //! **入站**：智能机器人回调——自托管 HTTP 端点（axum），走企业微信回调
 //! 消息加解密协议（`wecom::crypto`）：GET 验证 URL（解密 echostr 回明文）+
 //! POST 收消息（SHA1 签名校验 + AES-256-CBC 解密）→ 发 bus InboundMessage。
+//! POST 闸在验签后带重放防护（BUG-20261230-001：时效窗 + nonce 去重，
+//! `replay_window_secs` 缺省 300s，0=显式关闭；GET 握手幂等不设防），
+//! 见 [`crate::replay_guard`]。
 //!
 //! 装配模式参照 feishu/dingtalk：`Channel` trait + `BaseChannel` 复用，
 //! config 由 `ChannelInitConfig.wecom` 注入（feature `wecom` 门控）。
@@ -39,7 +42,7 @@ pub mod crypto;
 /// token / encoding_aes_key 脱敏；`webhooks` 是 chat_id → webhook URL
 /// 路由表，值含 webhook key query 参数，宏的 `&str` secret 形态罩不住
 /// map，单独实现（空表原样 `{:?}` 无秘密，非空整体 `<redacted>`）。
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WeComConfig {
     /// 群机器人 webhook 地址（出站默认目标）。
     #[serde(default)]
@@ -69,6 +72,30 @@ pub struct WeComConfig {
     /// 允许的发送者 ID（空 = 不限）。
     #[serde(default)]
     pub allow_from: Vec<String>,
+    /// 回调重放防护时效窗（秒；缺省 [`crate::replay_guard::DEFAULT_REPLAY_WINDOW_SECS`]；
+    /// 0 = 显式关闭防护，start 时 loud warn）。
+    #[serde(default = "default_replay_window_secs")]
+    pub replay_window_secs: u64,
+}
+
+fn default_replay_window_secs() -> u64 {
+    crate::replay_guard::DEFAULT_REPLAY_WINDOW_SECS
+}
+
+impl Default for WeComConfig {
+    fn default() -> Self {
+        Self {
+            webhook_url: String::new(),
+            webhooks: BTreeMap::new(),
+            token: String::new(),
+            encoding_aes_key: String::new(),
+            corp_id: String::new(),
+            listen_addr: String::new(),
+            callback_path: String::new(),
+            allow_from: Vec::new(),
+            replay_window_secs: crate::replay_guard::DEFAULT_REPLAY_WINDOW_SECS,
+        }
+    }
 }
 
 impl std::fmt::Debug for WeComConfig {
@@ -97,7 +124,8 @@ impl std::fmt::Debug for WeComConfig {
         .field("corp_id", &self.corp_id)
         .field("listen_addr", &self.listen_addr)
         .field("callback_path", &self.callback_path)
-        .field("allow_from", &self.allow_from);
+        .field("allow_from", &self.allow_from)
+        .field("replay_window_secs", &self.replay_window_secs);
         st.finish()
     }
 }
@@ -124,6 +152,8 @@ pub struct WeComChannel {
     shutdown_tx: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// 回调服务实际绑定地址（start 后有值；测试用它拿随机端口）。
     callback_addr: parking_lot::RwLock<Option<std::net::SocketAddr>>,
+    /// 回调重放防护闸（BUG-20261230-001：时效窗 + nonce 去重）。
+    replay: Arc<crate::replay_guard::ReplayShield>,
 }
 
 impl WeComChannel {
@@ -161,6 +191,9 @@ impl WeComChannel {
             config.callback_path = DEFAULT_CALLBACK_PATH.to_string();
         }
 
+        let replay = Arc::new(crate::replay_guard::ReplayShield::new(
+            config.replay_window_secs,
+        ));
         Ok(Self {
             base,
             config,
@@ -169,6 +202,7 @@ impl WeComChannel {
             bus_sender,
             shutdown_tx: parking_lot::Mutex::new(None),
             callback_addr: parking_lot::RwLock::new(None),
+            replay,
         })
     }
 
@@ -287,6 +321,7 @@ impl WeComChannel {
             corp_id: self.config.corp_id.clone(),
             base: self.base.clone(),
             bus_sender: self.bus_sender.clone(),
+            replay: self.replay.clone(),
         });
 
         let app = axum::Router::new()
@@ -344,6 +379,11 @@ impl Channel for WeComChannel {
         let inbound_enabled =
             !self.config.token.is_empty() && !self.config.encoding_aes_key.is_empty();
         if inbound_enabled {
+            if self.config.replay_window_secs == 0 {
+                warn!(
+                    "[WeComChannel] 回调重放防护已关闭（replay_window_secs=0）——截获的合法回调可无限重放，勿用于公网"
+                );
+            }
             self.spawn_callback_server().await?;
         } else {
             warn!(
@@ -405,6 +445,8 @@ struct CallbackState {
     corp_id: String,
     base: BaseChannel,
     bus_sender: broadcast::Sender<InboundMessage>,
+    /// 重放防护闸（BUG-20261230-001）。
+    replay: Arc<crate::replay_guard::ReplayShield>,
 }
 
 /// 从查询串取参数（缺省空串）。
@@ -416,6 +458,7 @@ fn qp<'a>(q: &'a HashMap<String, String>, key: &str) -> &'a str {
 ///
 /// 校验 `msg_signature` → 解密 `echostr` → **明文原样**返回（企业微信按
 /// 比对解密结果确认端点归属，返回必须是纯文本明文）。
+/// 握手幂等且无副作用，不设重放防护（BUG-20261230-001）。
 async fn callback_verify(
     axum::extract::State(st): axum::extract::State<Arc<CallbackState>>,
     axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
@@ -458,9 +501,10 @@ async fn callback_verify(
 /// POST 收消息：智能机器人回调（JSON `{"encrypt":...}`）或经典应用回调
 /// （XML `<Encrypt>...</Encrypt>`）双形态。
 ///
-/// 流程：提取密文 → 验签 → 解密 → receiveid 校验 → 容忍式 JSON 解析 →
-/// allow 过滤 → 发 bus。业务侧回 `{"errcode":0,"errmsg":"ok"}`；
-/// 验签/解密失败回 400（企业微信会按失败处理）。
+/// 流程：提取密文 → 验签 → 重放防护（时效窗 + nonce 去重）→ 解密 →
+/// receiveid 校验 → 容忍式 JSON 解析 → allow 过滤 → 发 bus。
+/// 业务侧回 `{"errcode":0,"errmsg":"ok"}`；
+/// 验签/重放/解密失败回 400（企业微信会按失败处理）。
 async fn callback_message(
     axum::extract::State(st): axum::extract::State<Arc<CallbackState>>,
     axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
@@ -488,21 +532,38 @@ async fn callback_message(
     };
 
     let signature = qp(&q, "msg_signature");
-    if !crypto::verify_signature(
-        &st.token,
-        qp(&q, "timestamp"),
-        qp(&q, "nonce"),
-        &encrypt,
-        signature,
-    ) {
+    let timestamp = qp(&q, "timestamp");
+    let nonce = qp(&q, "nonce");
+    if !crypto::verify_signature(&st.token, timestamp, nonce, &encrypt, signature) {
         warn!("[WeComChannel] 消息回调签名校验失败");
         return bad("signature mismatch");
+    }
+
+    // 重放防护（BUG-20261230-001）：合法签名被截获后可无限重放——时效窗 +
+    // nonce 去重双闸（replay_window_secs=0 时整体关闭）
+    if let Err(reason) = st.replay.admit(timestamp, nonce) {
+        match &reason {
+            crate::replay_guard::ReplayReject::StaleTimestamp { timestamp: ts } => warn!(
+                timestamp = %ts,
+                window_secs = st.replay.window_secs(),
+                "[WeComChannel] 回调重放防护命中：时效窗外——请校准主机时钟或调大 replay_window_secs"
+            ),
+            crate::replay_guard::ReplayReject::DuplicateKey => {
+                warn!("[WeComChannel] 回调重放防护命中：nonce 已见（重放）")
+            }
+        }
+        return bad(match &reason {
+            crate::replay_guard::ReplayReject::StaleTimestamp { .. } => "stale timestamp",
+            crate::replay_guard::ReplayReject::DuplicateKey => "duplicate nonce",
+        });
     }
 
     let (plaintext, receiveid) = match crypto::decrypt_message(&st.aes_key, &encrypt) {
         Ok(v) => v,
         Err(e) => {
             warn!(error = %e, "[WeComChannel] 消息回调解密失败");
+            // 平台会对 400 重试：回滚 nonce 占位，避免重试被去重误拦
+            st.replay.release(nonce);
             return bad("decrypt failed");
         }
     };
@@ -514,6 +575,7 @@ async fn callback_message(
             actual = %receiveid,
             "[WeComChannel] receiveid 与 corp_id 不匹配，拒绝"
         );
+        st.replay.release(nonce);
         return bad("receiveid mismatch");
     }
 

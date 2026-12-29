@@ -62,6 +62,11 @@ fn test_config_defaults_and_resolutions() {
     assert_eq!(cfg.callback_path_resolved(), "/wechat/callback");
     assert_eq!(cfg.callback_listen_addr_resolved(), DEFAULT_LISTEN_ADDR);
     assert_eq!(cfg.signature_scheme().unwrap(), SignatureScheme::HmacSha256);
+    // BUG-20261230-001：重放防护缺省在场（300s）
+    assert_eq!(
+        cfg.replay_window_secs,
+        crate::replay_guard::DEFAULT_REPLAY_WINDOW_SECS
+    );
 
     // 出站 URL 归一：尾部斜杠去除 + path 补斜杠
     let cfg = WeChatConfig {
@@ -227,6 +232,7 @@ fn reply_of(
         &ch.config,
         &ch.bus_sender,
         &ch.base,
+        &ch.replay,
         method,
         path,
         query,
@@ -311,7 +317,8 @@ fn test_get_handshake_ok_and_forbidden() {
 fn test_post_rejects_bad_signature_and_publishes_good_one() {
     let (ch, mut rx) = test_channel(test_config(19993));
     let body = br#"{"msg_type":"text","from_user_id":"wxid_1","content":"hi"}"#;
-    let (ts, nonce) = ("1700000001", "n2");
+    // BUG-20261230-001 后 POST 有时效窗——测试 timestamp 必须取当前时刻
+    let (ts, nonce) = (crate::replay_guard::unix_now_secs().to_string(), "n2");
 
     // 错误签名 → 403 + 无消息
     let reply = reply_of(
@@ -326,7 +333,7 @@ fn test_post_rejects_bad_signature_and_publishes_good_one() {
     assert!(rx.try_recv().is_err());
 
     // 正确签名（header 携带）→ 200 ack + InboundMessage
-    let sig = compute_hmac_sha256_signature("test-token", ts, nonce, body);
+    let sig = compute_hmac_sha256_signature("test-token", &ts, nonce, body);
     let reply = reply_of(
         &ch,
         "POST",
@@ -346,9 +353,9 @@ fn test_post_rejects_bad_signature_and_publishes_good_one() {
 #[test]
 fn test_post_garbage_body_is_400() {
     let (ch, mut rx) = test_channel(test_config(19994));
-    let (ts, nonce) = ("1700000002", "n3");
+    let (ts, nonce) = (crate::replay_guard::unix_now_secs().to_string(), "n3");
     let body = b"not-json";
-    let sig = compute_hmac_sha256_signature("test-token", ts, nonce, body);
+    let sig = compute_hmac_sha256_signature("test-token", &ts, nonce, body);
     let reply = reply_of(
         &ch,
         "POST",
@@ -373,6 +380,133 @@ fn test_unsupported_method_is_405() {
         None,
     );
     assert_eq!(reply.status_code(), 405);
+}
+
+// ---------------------------------------------------------------------------
+// 回调重放防护（BUG-20261230-001 回归锁）
+// ---------------------------------------------------------------------------
+
+/// 签好的 POST 回调（query 携带 timestamp/nonce，签名放 header）。
+fn signed_post<'a>(ts: &str, nonce: &str, body: &'a [u8]) -> (String, &'a [u8], String) {
+    let sig = compute_hmac_sha256_signature("test-token", ts, nonce, body);
+    (format!("timestamp={ts}&nonce={nonce}"), body, sig)
+}
+
+#[test]
+fn test_post_replay_same_nonce_rejected() {
+    let (ch, mut rx) = test_channel(test_config(19997));
+    let body = br#"{"msg_type":"text","from_user_id":"wxid_replay","content":"hi"}"#;
+    let ts = crate::replay_guard::unix_now_secs().to_string();
+    let (query, body, sig) = signed_post(&ts, "rp1", body);
+
+    // 首见 → 200 + 入站
+    let reply = reply_of(&ch, "POST", "/wechat/callback", &query, body, Some(&sig));
+    assert_eq!(reply.status_code(), 200);
+    assert!(rx.try_recv().is_ok());
+
+    // 同 nonce 原样重放 → 403 + 无第二条入站
+    let reply = reply_of(&ch, "POST", "/wechat/callback", &query, body, Some(&sig));
+    assert_eq!(reply.status_code(), 403);
+    assert!(rx.try_recv().is_err(), "重放不得产生第二条入站");
+}
+
+#[test]
+fn test_post_stale_timestamp_rejected() {
+    let (ch, mut rx) = test_channel(test_config(19998));
+    let body = br#"{"msg_type":"text","from_user_id":"wxid_stale","content":"hi"}"#;
+    let now = crate::replay_guard::unix_now_secs();
+
+    // 窗外 301s → 403 + 无入站
+    let ts = (now - 301).to_string();
+    let (query, body, sig) = signed_post(&ts, "st1", body);
+    let reply = reply_of(&ch, "POST", "/wechat/callback", &query, body, Some(&sig));
+    assert_eq!(reply.status_code(), 403);
+    assert!(rx.try_recv().is_err());
+
+    // 窗内 200s → 200 + 入站
+    let ts = (now - 200).to_string();
+    let (query, body, sig) = signed_post(&ts, "st2", body);
+    let reply = reply_of(&ch, "POST", "/wechat/callback", &query, body, Some(&sig));
+    assert_eq!(reply.status_code(), 200);
+    assert!(rx.try_recv().is_ok());
+
+    // 不可解析 timestamp（签名按该串算得合法）→ fail-closed 403
+    let (query, body, sig) = signed_post("not-a-number", "st3", body);
+    let reply = reply_of(&ch, "POST", "/wechat/callback", &query, body, Some(&sig));
+    assert_eq!(reply.status_code(), 403);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn test_post_publish_failure_rolls_back_nonce() {
+    let (ch, mut rx) = test_channel(test_config(19999));
+    let ts = crate::replay_guard::unix_now_secs().to_string();
+
+    // 同 (ts, nonce) 先发解析失败的 body（验签合法）→ 400；nonce 回滚
+    let bad_body = b"not-json";
+    let (query, bad_body, sig) = signed_post(&ts, "rb1", bad_body);
+    let reply = reply_of(
+        &ch,
+        "POST",
+        "/wechat/callback",
+        &query,
+        bad_body,
+        Some(&sig),
+    );
+    assert_eq!(reply.status_code(), 400);
+    assert!(rx.try_recv().is_err());
+
+    // 同键换合法 body（平台侧重试形态）→ 200 + 入站（回滚生效）
+    let good_body = br#"{"msg_type":"text","from_user_id":"wxid_rb","content":"hi"}"#;
+    let sig = compute_hmac_sha256_signature("test-token", &ts, "rb1", good_body);
+    let reply = reply_of(
+        &ch,
+        "POST",
+        "/wechat/callback",
+        &query,
+        good_body,
+        Some(&sig),
+    );
+    assert_eq!(reply.status_code(), 200, "发布失败回滚后同键必须可再入");
+    assert!(rx.try_recv().is_ok());
+}
+
+#[test]
+fn test_replay_window_zero_disables_protection() {
+    let config = WeChatConfig {
+        replay_window_secs: 0,
+        ..test_config(20001)
+    };
+    let (ch, mut rx) = test_channel(config);
+    let body = br#"{"msg_type":"text","from_user_id":"wxid_off","content":"hi"}"#;
+
+    // 陈旧 timestamp + 同 nonce 两次：防护关闭 → 全部 200 + 两条入站
+    let (query, body, sig) = signed_post("1700000000", "off1", body);
+    let reply = reply_of(&ch, "POST", "/wechat/callback", &query, body, Some(&sig));
+    assert_eq!(reply.status_code(), 200);
+    let reply = reply_of(&ch, "POST", "/wechat/callback", &query, body, Some(&sig));
+    assert_eq!(reply.status_code(), 200, "window=0 = 防护全关");
+    assert!(rx.try_recv().is_ok());
+    assert!(rx.try_recv().is_ok());
+    assert!(rx.try_recv().is_err(), "恰好两条");
+}
+
+#[test]
+fn test_get_handshake_exempt_from_replay_protection() {
+    let (ch, _rx) = test_channel(test_config(20002));
+    let (ts, nonce, echo) = (
+        crate::replay_guard::unix_now_secs().to_string(),
+        "ge1",
+        "echo-x",
+    );
+    let sig = compute_hmac_sha256_signature("test-token", &ts, &nonce, b"");
+    let query = format!("signature={sig}&timestamp={ts}&nonce={nonce}&echostr={echo}");
+
+    // 同一握手查询重放两次：GET 幂等回显不设防，两笔都 200
+    let reply = reply_of(&ch, "GET", "/wechat/callback", &query, b"", None);
+    assert_eq!(reply.status_code(), 200);
+    let reply = reply_of(&ch, "GET", "/wechat/callback", &query, b"", None);
+    assert_eq!(reply.status_code(), 200, "GET 握手幂等回显，不设防");
 }
 
 // ---------------------------------------------------------------------------
@@ -401,8 +535,8 @@ fn test_inbound_mapping_aliases_and_contacts() {
     })
     .to_string();
     let body = body_str.as_bytes();
-    let (ts, nonce) = ("1700000003", "n4");
-    let sig = compute_hmac_sha256_signature("test-token", ts, nonce, body);
+    let (ts, nonce) = (crate::replay_guard::unix_now_secs().to_string(), "n4");
+    let sig = compute_hmac_sha256_signature("test-token", &ts, nonce, body);
     let reply = reply_of(
         &ch,
         "POST",
@@ -444,11 +578,11 @@ fn test_inbound_chat_id_defaults_to_sender_and_allow_from_filter() {
         ..test_config(19997)
     };
     let (ch, mut rx) = test_channel(config);
-    let (ts, nonce) = ("1700000004", "n5");
+    let (ts, nonce) = (crate::replay_guard::unix_now_secs().to_string(), "n5");
 
     // 白名单外：合法签名 → 200，无消息
     let body = br#"{"from_user_id":"wxid_stranger","content":"spam"}"#;
-    let sig = compute_hmac_sha256_signature("test-token", ts, nonce, body);
+    let sig = compute_hmac_sha256_signature("test-token", &ts, nonce, body);
     let reply = reply_of(
         &ch,
         "POST",
@@ -460,9 +594,11 @@ fn test_inbound_chat_id_defaults_to_sender_and_allow_from_filter() {
     assert_eq!(reply.status_code(), 200);
     assert!(rx.try_recv().is_err());
 
-    // 白名单内 + chat_id 缺省回落 sender_id（单聊）
+    // 白名单内 + chat_id 缺省回落 sender_id（单聊）；换 nonce（上一请求
+    // 已登记同 nonce，重放闸会对重复拒绝——BUG-20261230-001）
+    let nonce = "n5b";
     let body = br#"{"from_user_id":"wxid_allowed","content":"hello"}"#;
-    let sig = compute_hmac_sha256_signature("test-token", ts, nonce, body);
+    let sig = compute_hmac_sha256_signature("test-token", &ts, nonce, body);
     let reply = reply_of(
         &ch,
         "POST",
@@ -480,9 +616,9 @@ fn test_inbound_chat_id_defaults_to_sender_and_allow_from_filter() {
 #[test]
 fn test_inbound_empty_content_is_400() {
     let (ch, mut rx) = test_channel(test_config(19998));
-    let (ts, nonce) = ("1700000005", "n6");
+    let (ts, nonce) = (crate::replay_guard::unix_now_secs().to_string(), "n6");
     let body = br#"{"from_user_id":"wxid_x","content":""}"#;
-    let sig = compute_hmac_sha256_signature("test-token", ts, nonce, body);
+    let sig = compute_hmac_sha256_signature("test-token", &ts, nonce, body);
     let reply = reply_of(
         &ch,
         "POST",
@@ -555,11 +691,12 @@ async fn test_inbound_callback_contract_via_real_tcp() {
     // 等待 spawn 的 listener 完成绑定
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
-    let (ts, nonce) = ("1700000100", "tcp1");
+    // BUG-20261230-001 后 POST 有时效窗——timestamp 取当前时刻
+    let (ts, nonce) = (crate::replay_guard::unix_now_secs().to_string(), "tcp1");
 
     // ① GET URL 验证握手（query 携带合法签名 → 200 回显 echostr）
     let echo = "echo-tcp-1";
-    let sig = compute_hmac_sha256_signature("test-token", ts, nonce, b"");
+    let sig = compute_hmac_sha256_signature("test-token", &ts, nonce, b"");
     let resp = send_raw_http(
         port,
         format!(
@@ -594,7 +731,7 @@ async fn test_inbound_callback_contract_via_real_tcp() {
     })
     .to_string();
     let body = body_str.as_bytes();
-    let sig = compute_hmac_sha256_signature("test-token", ts, nonce, body);
+    let sig = compute_hmac_sha256_signature("test-token", &ts, nonce, body);
     let mut request = format!(
         "POST {}?timestamp={ts}&nonce={nonce} HTTP/1.1\r\nHost: t\r\nX-Wechat-Signature: {sig}\r\nContent-Length: {}\r\n\r\n",
         DEFAULT_CALLBACK_PATH,

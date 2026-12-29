@@ -5471,6 +5471,12 @@ fn test_partial_section_defaults_match_impl_default_bug_20261119_187() {
     assert_eq!(wechat.callback_listen_addr, "0.0.0.0:9541");
     assert_eq!(wechat.callback_path, "/wechat/callback");
     assert_eq!(wechat.signature_scheme, "hmac-sha256");
+    // BUG-20261230-001：重放防护窗部分节必须与缺席节同值（300 非 0）。
+    assert_eq!(wechat.replay_window_secs, 300);
+    let wecom: WeComConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(wecom.replay_window_secs, 300);
+    assert_eq!(WeChatConfig::default().replay_window_secs, 300);
+    assert_eq!(WeComConfig::default().replay_window_secs, 300);
 
     // UI 皮肤（下游 "default"/空同义，此处对齐 round-trip 形态）。
     let ui: UiConfig = serde_json::from_str("{}").unwrap();

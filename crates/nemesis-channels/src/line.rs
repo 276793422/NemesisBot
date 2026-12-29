@@ -3,6 +3,9 @@
 //! Receives webhook events via HTTP POST and verifies `X-Line-Signature`
 //! (base64 HMAC-SHA256) **fail-closed**——缺签名头/验签不过一律 401，绝不放行
 //! 未验签流量；发送走 Messaging API（reply token 优先，回落 push）。
+//! 重复投递防护（BUG-20261230-001）：LINE 平台可对同一事件重发 webhook
+//! （官方建议以 `webhookEventId` 识别重复），通道按 event ID 进程内去重，
+//! 见 [`crate::replay_guard::SeenKeys`]。
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -91,10 +94,14 @@ pub struct LineEvent {
     pub source: Option<LineSource>,
     pub message: Option<LineMessage>,
     pub timestamp: Option<i64>,
+    /// 事件唯一 ID（webhook 重发/重放时保持不变；通道按此去重，
+    /// BUG-20261230-001）。缺省事件照常处理（仅失去去重保护）。
+    #[serde(rename = "webhookEventId")]
+    pub webhook_event_id: Option<String>,
 }
 
 crate::debug_redact::impl_redacted_debug!(LineEvent {
-    plain { event_type, source, message, timestamp }
+    plain { event_type, source, message, timestamp, webhook_event_id }
     secret {}
     opt_secret { reply_token }
 });
@@ -157,6 +164,8 @@ pub struct LineChannel {
     /// Messaging API 基址（new() 置 [`DEFAULT_API_BASE`]；reply/push 单一
     /// 来源，测试注入本地桩）。
     api_base: String,
+    /// webhookEventId 去重表（进程生命周期；BUG-20261230-001）。
+    seen_events: Arc<parking_lot::Mutex<crate::replay_guard::SeenKeys>>,
 }
 
 impl LineChannel {
@@ -176,6 +185,9 @@ impl LineChannel {
             reply_tokens: Arc::new(dashmap::DashMap::new()),
             bus_sender,
             api_base: DEFAULT_API_BASE.to_string(),
+            seen_events: Arc::new(parking_lot::Mutex::new(crate::replay_guard::SeenKeys::new(
+                crate::replay_guard::SEEN_KEYS_CAPACITY,
+            ))),
         })
     }
 
@@ -292,6 +304,7 @@ impl LineChannel {
         allow_from: &[String],
         reply_tokens: &Arc<dashmap::DashMap<String, String>>,
         running: &Arc<parking_lot::RwLock<bool>>,
+        seen_events: &Arc<parking_lot::Mutex<crate::replay_guard::SeenKeys>>,
     ) {
         use tokio::io::AsyncWriteExt;
 
@@ -411,6 +424,20 @@ impl LineChannel {
                 continue;
             }
 
+            // 重复投递防护（BUG-20261230-001）：LINE 对同一事件的重发
+            // webhookEventId 不变（官方去重指引）；签名闸保证请求来自
+            // LINE，本闸按事件 ID 滤重发。缺 ID 的事件照常处理（仅失去
+            // 去重保护；签名闸仍在）。
+            if let Some(event_id) = event.webhook_event_id.as_deref()
+                && !seen_events.lock().admit(event_id)
+            {
+                warn!(
+                    event_id = %event_id,
+                    "[LineChannel] duplicate webhookEventId; skipping redelivered/replayed event"
+                );
+                continue;
+            }
+
             let msg = match event.message.as_ref() {
                 Some(m) => m,
                 None => continue,
@@ -498,6 +525,7 @@ impl Channel for LineChannel {
         let allow_from = self.config.allow_from.clone();
         let reply_tokens = self.reply_tokens.clone();
         let running = self.running.clone();
+        let seen_events = self.seen_events.clone();
         let port = if self.config.webhook_port == 0 {
             8080
         } else {
@@ -548,6 +576,7 @@ impl Channel for LineChannel {
                 let allow_from = allow_from.clone();
                 let reply_tokens = reply_tokens.clone();
                 let running = running.clone();
+                let seen_events = seen_events.clone();
 
                 tokio::spawn(async move {
                     Self::handle_webhook_connection(
@@ -558,6 +587,7 @@ impl Channel for LineChannel {
                         &allow_from,
                         &reply_tokens,
                         &running,
+                        &seen_events,
                     )
                     .await;
                 });

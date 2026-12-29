@@ -855,6 +855,8 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
                     listen_addr: cfg.channels.wecom.listen_addr.clone(),
                     callback_path: cfg.channels.wecom.callback_path.clone(),
                     allow_from: cfg.channels.wecom.allow_from.clone(),
+                    // 回调重放防护窗（BUG-20261230-001；0 = 关闭防护）
+                    replay_window_secs: cfg.channels.wecom.replay_window_secs,
                 })
             } else {
                 None
@@ -886,6 +888,8 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
                     signature_scheme: cfg.channels.wechat.signature_scheme.clone(),
                     allow_from: cfg.channels.wechat.allow_from.clone(),
                     contacts: cfg.channels.wechat.contacts.clone(),
+                    // 回调重放防护窗（BUG-20261230-001；0 = 关闭防护）
+                    replay_window_secs: cfg.channels.wechat.replay_window_secs,
                 })
             } else {
                 None

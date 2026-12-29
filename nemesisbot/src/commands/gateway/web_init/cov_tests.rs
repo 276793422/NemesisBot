@@ -672,3 +672,18 @@ async fn w5_init_web_wave3_channel_push_matrix() {
     }
     drop(w);
 }
+
+/// BUG-20261230-001 重放防护窗 typed↔通道侧常量同步钉：依赖方向
+/// nemesis-config 不能引 nemesis-channels，两侧各写 300——本钉防漂移。
+#[cfg(all(feature = "channels-wechat", feature = "channels-wecom"))]
+#[test]
+fn replay_window_typed_default_matches_channel_const() {
+    assert_eq!(
+        nemesis_config::WeChatConfig::default().replay_window_secs,
+        nemesis_channels::replay_guard::DEFAULT_REPLAY_WINDOW_SECS
+    );
+    assert_eq!(
+        nemesis_config::WeComConfig::default().replay_window_secs,
+        nemesis_channels::replay_guard::DEFAULT_REPLAY_WINDOW_SECS
+    );
+}

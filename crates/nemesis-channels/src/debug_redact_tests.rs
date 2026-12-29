@@ -444,6 +444,7 @@ fn line_event_debug_redacts_reply_token() {
         source: None,
         message: None,
         timestamp: None,
+        webhook_event_id: None,
     };
     let out = format!("{c:?}");
     assert_redacted(&out, "LineEvent");
