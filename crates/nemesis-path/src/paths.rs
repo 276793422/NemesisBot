@@ -1434,5 +1434,93 @@ pub fn is_workspace_ignored(rel: &Path) -> bool {
     }
 }
 
+/// Windows 保留名路径判定（checkpoint 快照跳过族单一真相源，2026-12-29
+/// BUG：字面 `nul` 文件打挂扩展根整根快照，横幅
+/// `checkpoint_xroot_tree 写入失败 … invalid path: 'tools/McpTest/nul';
+/// class=Index (10)`）。
+///
+/// 逐字节镜像 libgit2 1.9.7（git2 0.21 vendored）Windows 构建的 index
+/// 路径校验拒收面：`index.c::index_entry_create` 对 from_workdir 路径加
+/// `GIT_PATH_REJECT_WORKDIR_DEFAULTS` = FILESYSTEM_DEFAULTS（Windows:
+/// EMPTY_COMPONENT | TRAVERSAL | BACKSLASH | TRAILING_DOT | TRAILING_SPACE
+/// | TRAILING_COLON | DOS_PATHS | NT_CHARS，`fs_path.h:640`）| DOT_GIT
+/// （Windows 升级 LITERAL + NTFS，`path.c::dotgit_flags`）。命中 = 该路径
+/// 一旦进 `index.add_all` 必被 `invalid path: …; class=Index` 拒收并打挂
+/// 整个 add_all（单一文件拖垮整根快照）。
+///
+/// **调用方语义**：命中者按未纳管文件跳过（不进快照、rewind 不触碰——
+/// checkout 恢复同样会被拒收，进快照也无意义），绝不改名/删用户文件；
+/// 跳过方打限频 warn。
+///
+/// **从宽原则**：宁可多跳（快照小盲区）不可少跳（整根打挂）。非 UTF-8
+/// 路径无法逐组件判保留名，当命中处理。libgit2 升级若扩拒收面（如
+/// 上标数字 COM¹），新形态会再红出来再补——本函数按 1.9.7 实况书写，
+/// 不预支未来版本。
+///
+/// 参数约定：相对路径、`/` 分隔（git2 add_all 回调形态）；自切组件，
+/// 不依赖 `Path::components` 的平台分隔符行为（`\` 在本判定里是拒收
+/// 字符本身）。
+pub fn is_windows_reserved_path(rel: &Path) -> bool {
+    let Some(s) = rel.to_str() else {
+        return true; // 非 UTF-8：从宽跳过
+    };
+    s.split('/').any(is_windows_reserved_component)
+}
+
+/// 单组件判定（[`is_windows_reserved_path`] 谓词主体，规则序与 libgit2
+/// validate_component / validate_repo_component 一一对应）。
+fn is_windows_reserved_component(comp: &str) -> bool {
+    let b = comp.as_bytes();
+    if b.is_empty() {
+        return true; // EMPTY_COMPONENT
+    }
+    if b == b"." || b == b".." {
+        return true; // TRAVERSAL
+    }
+    for &c in b {
+        // BACKSLASH + NT_CHARS 逐字符拒收：`< > : " | ? * \` 与 <0x20
+        // （`\` 两表都在；冒号组件的尾点/尾空格/ADS 变体随之全被覆盖）
+        if c < 0x20 || matches!(c, b'<' | b'>' | b':' | b'"' | b'|' | b'?' | b'*' | b'\\') {
+            return true;
+        }
+    }
+    // TRAILING_DOT / TRAILING_SPACE（含冒号组件已被上闸拒收，尾字符即
+    // 文件名尾字符；libgit2 ntfs_end_of_filename 的冒号截断语义在此等价）
+    let last = b[b.len() - 1];
+    if last == b'.' || last == b' ' {
+        return true;
+    }
+    let lower = comp.to_ascii_lowercase();
+    if lower == ".git" || lower == "git~1" {
+        // DOT_GIT_LITERAL + DOT_GIT_NTFS 保留名表 `{.git, GIT~1}`
+        // （repository.h:29,35）：精确组件拒（大小写不敏感）；前缀变体
+        // `.gitignore`/`.gitmodules`/`git~1abc` libgit2 放行，同语义
+        // （带 `\`/`:` 的前缀攻击形态已被 NT_CHARS 闸覆盖）。
+        return true;
+    }
+    is_dos_reserved_device(b)
+}
+
+/// DOS 保留设备名词干判定（libgit2 `validate_dospath`，fs_path.c:1591
+/// 精确镜像）：词干命中 +（词干长==len，或下一字符恰为 `.`/`:`）才拒；
+/// 词干后接其他字符（`nulx`/`auxiliary`/`com10`）整词当普通名放行。
+/// COM/LPT 要求第 4 字符 `1`-`9`——**COM0/LPT0 不是保留名**。
+fn is_dos_reserved_device(b: &[u8]) -> bool {
+    if b.len() < 3 {
+        return false;
+    }
+    const THREE: [&[u8]; 4] = [b"con", b"prn", b"aux", b"nul"];
+    if THREE.iter().any(|p| b[..3].eq_ignore_ascii_case(p)) {
+        return b.len() == 3 || b[3] == b'.' || b[3] == b':';
+    }
+    if b.len() >= 4
+        && (b[..3].eq_ignore_ascii_case(b"com") || b[..3].eq_ignore_ascii_case(b"lpt"))
+        && (b'1'..=b'9').contains(&b[3])
+    {
+        return b.len() == 4 || b[4] == b'.' || b[4] == b':';
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests;

@@ -3526,3 +3526,72 @@ fn is_universal_ignored_matches_build_artifacts_only() {
         "大小写不敏感与全表同语义"
     );
 }
+
+/// Windows 保留名判定 vs libgit2 1.9.7 拒收面（`fs_path.c::
+/// validate_dospath` / `validate_component` / `path.c::
+/// validate_repo_component` 逐条镜像；事故原始形态
+/// `tools/McpTest/nul` 永久钉在正例首行）。
+#[test]
+fn is_windows_reserved_path_matches_libgit2_1_9_7_reject_surface() {
+    // 命中 = 必须跳过（进了 add_all 必打挂整根快照）
+    for p in [
+        "tools/McpTest/nul", // 2026-12-29 事故原始形态
+        "nul",
+        "NUL",
+        "NuL.TXT", // 词干后恰为 '.' 才拒
+        "con",
+        "prn",
+        "aux:ads", // 冒号由 NT_CHARS 闸拒收
+        "com1",
+        "lpt9",
+        "COM1.txt",
+        "lpt3:stream",
+        "foo.",    // 尾点
+        "foo ",    // 尾空格
+        "foo:ads", // ADS 冒号
+        ".git",    // DOT_GIT_LITERAL 精确组件
+        ".GIT",    // 大小写不敏感
+        "git~1",   // DOT_GIT_NTFS 保留名表第二成员
+        "Git~1",
+        "deep/nested/nul", // 中间组件命中同样拒
+        ".",               // TRAVERSAL
+        "..",
+        "a/../b",
+        "a\\b", // BACKSLASH
+        "a//b", // EMPTY_COMPONENT（split 出空组件）
+        "bad<name",
+        "what?",
+        "a|b",
+        "say \"hi\"",
+    ] {
+        assert!(
+            is_windows_reserved_path(Path::new(p)),
+            "{p:?} 应判为 Windows 保留名（libgit2 必拒收，跳过族必须命中）"
+        );
+    }
+    // 放行 = 普通文件名（libgit2 同样放行，进快照不打挂）
+    for p in [
+        "nulx", // 词干后接非 '.'/':' 字符 = 整词普通名
+        "conx",
+        "auxiliary",
+        "nul_data",
+        "com0", // 第 4 字符须 '1'-'9'，COM0/LPT0 不保留
+        "lpt0",
+        "com0.txt",
+        "com10", // 超出 COM1-COM9
+        "foo.txt",
+        "foo",
+        "null",
+        "null.txt",
+        ".gitignore", // 前缀变体 libgit2 放行
+        ".gitmodules",
+        "git~1abc",
+        "AGENTS.md",
+        "src/main.rs",
+    ] {
+        assert!(
+            !is_windows_reserved_path(Path::new(p)),
+            "{p:?} 不应判为 Windows 保留名（libgit2 放行，跳过会造盲区）"
+        );
+    }
+}

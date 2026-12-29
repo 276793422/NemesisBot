@@ -26,6 +26,8 @@
 //! 16. 扩展根套精简忽略表：通用构建产物（node_modules/）不进树、语境
 //!     条目（images/）进树（2026-12-25 提交前复审拍板；词表单一真相源
 //!     nemesis-path UNIVERSAL_IGNORED_DIRS）
+//! 17. Windows 保留设备名文件（字面 `nul`，`\\?\` verbatim 旁路落盘）
+//!     不打挂整根快照（2026-12-29 BUG 回归锁；跳过族语义 = 未纳管文件）
 //!
 //! 夹具模式借 d2_tests（真 git 仓 → 影子库后端）；xroots 的全部 git 操作
 //! 复用主 op_lock，测试走 begin/restore 公共入口，不手工持锁。唯一例外
@@ -1159,4 +1161,57 @@ async fn xroot_extra_mode_uses_universal_ignore_table() {
         "v2",
         "node_modules 命中精简表不进树，rewind 不触碰构建产物改动"
     );
+}
+
+/// 17. Windows 保留设备名文件（字面 `nul`，`\\?\` verbatim 旁路落盘——
+///     普通 Win32 API 建不出来但 WSL 等旁路能留下）不打挂整根快照。
+///     2026-12-29 BUG 回归锁：此前 add_all 回调无保留名族，libgit2
+///     index 路径校验 `invalid path: 'tools/McpTest/nul'; class=Index`
+///     整体 Err → 扩展根整根 degraded + 横幅。跳过族语义 = 未纳管文件：
+///     其余文件照常进树可回退，nul 本体不被触碰（不删不改名；两轮树里
+///     都没有它，rewind 的 diff 不产生该条目，也不会被 Added 臂误擦）。
+#[cfg(windows)]
+#[tokio::test]
+async fn xroot_windows_reserved_name_skips_without_failing_root() {
+    let (_dir, root, extra) = xroot_fixture();
+    let store = store_for(&root, None, &[&extra]);
+
+    let nul = extra.join("tools").join("McpTest").join("nul");
+    std::fs::create_dir_all(nul.parent().unwrap()).unwrap();
+    // canonicalize 返回 `\\?\` verbatim 形态，经 NT 命名空间旁路 DOS
+    // 设备名解析真造一个（正是事故文件的落盘方式）。
+    let nul_verbatim = std::fs::canonicalize(nul.parent().unwrap())
+        .unwrap()
+        .join("nul");
+    std::fs::write(&nul_verbatim, b"reserved").unwrap();
+
+    let note = extra.join("notes.txt");
+    std::fs::write(&note, "v1").unwrap();
+    std::fs::write(root.join("code.txt"), "v1").unwrap();
+    store.begin(1, "turn 1");
+
+    std::fs::write(&note, "v2").unwrap();
+    store.begin(2, "turn 2");
+
+    // 修复前：begin(1) 的扩展根快照 add_all 整体 Err → 该根 tree 缺席，
+    // restore 报 failures；修复后：nul 跳过、其余照常进树。
+    let report = store.restore_code(1).await;
+    assert!(report.ok(), "failures={:?}", report.failures);
+    assert_eq!(
+        std::fs::read_to_string(&note).unwrap(),
+        "v1",
+        "nul 在场不得拖垮整根快照：普通文件必须照常进树可回退"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("code.txt")).unwrap(),
+        "v1",
+        "主根照常（同库不同根，nul 只在扩展根）"
+    );
+    assert_eq!(
+        std::fs::read(&nul_verbatim).unwrap(),
+        b"reserved",
+        "保留名文件本体必须原样保留（bot 不动用户文件）"
+    );
+    // 显式 verbatim 删除防 tempdir Drop 卡保留名。
+    std::fs::remove_file(&nul_verbatim).unwrap();
 }

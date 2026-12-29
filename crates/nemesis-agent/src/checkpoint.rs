@@ -1129,6 +1129,35 @@ impl CheckpointStore {
         path.to_string_lossy().ends_with('/')
     }
 
+    /// Windows 保留名路径（`nul`/`con`/`com1`/尾点等，libgit2 1.9.7
+    /// index 路径校验拒收面）——add_all 裁决面第三形态坑（第一形态
+    /// `nested/` 目录见 `is_directory_form` 坑注）。跳过 = 未纳管文件：
+    /// 不进快照、rewind 不触碰（checkout 恢复同样会被拒收）；**绝不
+    /// 改名/删用户文件**。谓词单一真相源 `nemesis_path::
+    /// is_windows_reserved_path`；此处只管限频 warn（每路径进程生命
+    /// 周期一次——跨 turn 快照每轮都会走到，不限频会每 turn 刷屏）。
+    #[cfg(feature = "checkpoint-git")]
+    fn is_windows_reserved_skip(path: &Path) -> bool {
+        if !nemesis_path::is_windows_reserved_path(path) {
+            return false;
+        }
+        use std::collections::HashSet;
+        use std::sync::{Mutex, OnceLock};
+        static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+        let mut set = WARNED
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if set.insert(path.to_string_lossy().into_owned()) {
+            warn!(
+                "[checkpoint] 跳过 Windows 保留名路径（不进快照、本文件不可回滚；\
+                 改名或删除该文件后恢复纳管）: {}",
+                path.display()
+            );
+        }
+        true
+    }
+
     /// add_all → write_tree 共享实现（主根 / 扩展根两形态；libgit2 坑注
     /// 单一真相源见 `write_current_tree` 文档）。
     #[cfg(feature = "checkpoint-git")]
@@ -1185,6 +1214,7 @@ impl CheckpointStore {
                 Some(&mut |path: &Path, _spec: &[u8]| {
                     if Self::has_dotgit_component(path)
                         || Self::is_directory_form(path)
+                        || Self::is_windows_reserved_skip(path)
                         || ignored(path)
                         || Self::is_gitlink_path(path, &gitlinks)
                         || main_excl.as_ref().is_some_and(|x| x.under(path))
