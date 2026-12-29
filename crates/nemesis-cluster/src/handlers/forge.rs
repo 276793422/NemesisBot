@@ -87,24 +87,37 @@ impl FileForgeProvider {
 /// 出界/跨字符返回 None + 全 ASCII 字母数字才通过），通过后切片必然
 /// 安全且确为 AWS key 形态。
 fn redact_api_keys(content: &str) -> String {
-    let mut result = content.to_string();
-
-    // Redact AWS access keys
-    if let Some(pos) = result.find("AKIA") {
-        let is_valid = result
+    // BUG-20261229-013：全量扫描——旧写法只检查首个 AKIA 候选（首个形态
+    // 不完整即整体放弃；合法也只替换那一个 key 串，第二个不同 key 明文漏过）。
+    // do_sanitize 是远端报告落盘前的脱敏单一闸，第二个敏感形态漏红 = 契约违反。
+    // 单趟线性；游标恒在字符边界（find 命中点 + ASCII 字面推进）。
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = content[cursor..].find("AKIA") {
+        let pos = cursor + rel;
+        let valid = content
             .as_bytes()
             .get(pos + 4..pos + 20)
             .is_some_and(|bytes| bytes.iter().all(|b| b.is_ascii_alphanumeric()));
-        if is_valid {
-            let key: String = result[pos..pos + 20].to_string();
-            result = result.replace(&key, "[REDACTED_AWS_KEY]");
+        out.push_str(&content[cursor..pos]);
+        if valid {
+            out.push_str("[REDACTED_AWS_KEY]");
+            cursor = pos + 20;
+        } else {
+            // 形态不完整：原样保留（"AKIA" 是 ASCII 字面），继续找下一处。
+            out.push_str("AKIA");
+            cursor = pos + 4;
         }
     }
-
-    result
+    out.push_str(&content[cursor..]);
+    out
 }
 
 /// Redact private/internal IP addresses.
+///
+/// BUG-20261229-013 复杂度面：单趟扫描 + 增量拼接替代逐次整串 `format!`
+/// 重建（O(出现次数 × n) → O(n)），脱敏语义不变（前缀全量、候选 <3 点
+/// 跳过前缀长度继续扫）。
 fn redact_private_ips(content: &str) -> String {
     let mut result = content.to_string();
 
@@ -112,38 +125,43 @@ fn redact_private_ips(content: &str) -> String {
     for prefix in &[
         "192.168.", "10.", "172.16.", "172.17.", "172.18.", "172.19.",
     ] {
-        let mut start = 0;
-        while let Some(pos) = result[start..].find(prefix) {
-            let actual_pos = start + pos;
+        let mut out = String::with_capacity(result.len());
+        let mut cursor = 0usize;
+        while cursor < result.len() {
+            let Some(rel) = result[cursor..].find(prefix) else {
+                break;
+            };
+            let pos = cursor + rel;
             // Find the end of the IP address
-            let end = result[actual_pos..]
+            let end = result[pos..]
                 .find(|c: char| !c.is_ascii_digit() && c != '.')
-                .unwrap_or(result.len() - actual_pos);
-            let ip_str = &result[actual_pos..actual_pos + end];
+                .map(|e| pos + e)
+                .unwrap_or(result.len());
+            let ip_str = &result[pos..end];
             // Only redact if it looks like a full IP (has at least 3 dots)
             if ip_str.matches('.').count() >= 3 {
-                result = format!(
-                    "{}[IP]{}",
-                    &result[..actual_pos],
-                    &result[actual_pos + end..]
-                );
-                start = actual_pos + 4; // "[IP]".len()
-                if start >= result.len() {
-                    break;
-                }
+                out.push_str(&result[cursor..pos]);
+                out.push_str("[IP]");
+                cursor = end;
             } else {
-                start = actual_pos + prefix.len();
-                if start >= result.len() {
-                    break;
-                }
+                // 形态不完整：文本原样保留（含前缀），仅推进扫描游标越过
+                // 前缀自身字节（保留重叠候选的复检机会）。
+                out.push_str(&result[cursor..pos + prefix.len()]);
+                cursor = pos + prefix.len();
             }
         }
+        out.push_str(&result[cursor..]);
+        result = out;
     }
 
     result
 }
 
 /// Redact file paths that look like absolute paths.
+///
+/// BUG-20261229-013：改全量扫描——旧写法每前缀只处理**首次出现**（单个
+/// `find` 无循环），同段内容第二个 `C:\Users\...`/`/home/...` 路径明文
+/// 漏红落盘。前缀间仍串行复扫更新后的文本（与旧管线一致）。
 fn redact_file_paths(content: &str) -> String {
     let mut result = content.to_string();
 
@@ -151,12 +169,23 @@ fn redact_file_paths(content: &str) -> String {
     // On Linux: /home/..., /root/..., /etc/...
     // Simple heuristic: replace paths that start with / or drive letter
     for prefix in &["C:\\Users\\", "/home/", "/root/"] {
-        if let Some(pos) = result.find(prefix) {
+        let mut out = String::with_capacity(result.len());
+        let mut cursor = 0usize;
+        while cursor < result.len() {
+            let Some(rel) = result[cursor..].find(prefix) else {
+                break;
+            };
+            let pos = cursor + rel;
             let end = result[pos..]
                 .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',')
-                .unwrap_or(result.len() - pos);
-            result = format!("{}[REDACTED_PATH]{}", &result[..pos], &result[pos + end..]);
+                .map(|e| pos + e)
+                .unwrap_or(result.len());
+            out.push_str(&result[cursor..pos]);
+            out.push_str("[REDACTED_PATH]");
+            cursor = end;
         }
+        out.push_str(&result[cursor..]);
+        result = out;
     }
 
     result

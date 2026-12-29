@@ -467,3 +467,50 @@ fn hostile_source_node_stays_in_remote_dir() {
         "文件名 = 消毒段: {names:?}"
     );
 }
+
+// ============================================================
+// BUG-20261229-013：redact 全量扫描（旧写法首现即停漏红第二形态）
+// ============================================================
+
+/// 两个不同合法 key 必须都被脱敏（旧写法只查首个 AKIA，第二个明文漏过）。
+#[test]
+fn redact_api_keys_second_distinct_key_redacted() {
+    let content = "a=AKIAIOSFODNN7EXAMPLE b=AKIAI44EGERQCAEXAMP2E";
+    let result = redact_api_keys(content);
+    assert_eq!(
+        result.matches("[REDACTED_AWS_KEY]").count(),
+        2,
+        "实际: {result}"
+    );
+}
+
+/// 首个 AKIA 候选形态不完整时，后随合法 key 仍必须被脱敏（旧写法整体放弃）。
+#[test]
+fn redact_api_keys_invalid_first_still_redacts_later_valid() {
+    let result = redact_api_keys("AKIA! AKIAIOSFODNN7EXAMPLE");
+    assert_eq!(result, "AKIA! [REDACTED_AWS_KEY]", "实际: {result}");
+}
+
+/// 同段两个 Windows 路径全量脱敏（旧写法每前缀只处理首次出现）。
+#[test]
+fn redact_file_paths_multiple_occurrences_all_redacted() {
+    let content = r#"a: C:\Users\alice\x.txt b: C:\Users\bob\y.log"#;
+    let result = redact_file_paths(content);
+    assert_eq!(
+        result.matches("[REDACTED_PATH]").count(),
+        2,
+        "实际: {result}"
+    );
+    assert!(
+        !result.contains("alice"),
+        "第二个路径原文必须消失: {result}"
+    );
+}
+
+/// 多 IP 全量脱敏 parity 钉（旧实现已全量；重写为单趟增量拼接后保持）。
+#[test]
+fn redact_private_ips_multiple_all_redacted() {
+    let content = "a 192.168.1.100 b 10.0.0.5 c 172.16.9.9";
+    let result = redact_private_ips(content);
+    assert_eq!(result.matches("[IP]").count(), 3, "实际: {result}");
+}
