@@ -633,11 +633,14 @@ pub fn extract_conversation_patterns(
     patterns.extend(detect_conversation_efficiency_issues(experiences, min_freq));
     patterns.extend(detect_conversation_success_templates(experiences, min_freq));
 
-    // Sort by confidence descending
+    // Sort by confidence descending。平局按 id 升序决胜：各检测器底座是
+    // HashMap 聚合（迭代序进程随机），stable sort 平局保留随机前序——
+    // confidence 恒 1.0 的成功模板族整表顺序逐进程漂移（BUG-20261230-002 同族）。
     patterns.sort_by(|a, b| {
         b.confidence
             .partial_cmp(&a.confidence)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.id.cmp(&b.id))
     });
 
     patterns

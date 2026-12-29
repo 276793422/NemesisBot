@@ -636,14 +636,19 @@ impl ManagerState {
                     },
                 })
                 .collect(),
-            pending: self
-                .pending
-                .iter()
-                .map(|(id, b)| PendingView {
-                    rule_id: id.clone(),
-                    count: b.count(),
-                })
-                .collect(),
+            pending: {
+                // BUG-20261230-002：HashMap 迭代序跨进程漂移，快照按 rule_id 显式排序。
+                let mut pending: Vec<PendingView> = self
+                    .pending
+                    .iter()
+                    .map(|(id, b)| PendingView {
+                        rule_id: id.clone(),
+                        count: b.count(),
+                    })
+                    .collect();
+                pending.sort_by(|a, b| a.rule_id.cmp(&b.rule_id));
+                pending
+            },
             sys_current: self.last_sys.clone(),
         }
     }

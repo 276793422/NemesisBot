@@ -460,9 +460,12 @@ impl Reflector {
                 },
             });
         }
+        // count 平局按 chain 字典序决胜——chain_counts 底座 HashMap 迭代序
+        // 进程随机，stable sort 平局保留随机前序，truncate(5) 后名单成员漂移
+        // （BUG-20261230-002 同族）。
         stats
             .tool_chain_patterns
-            .sort_by_key(|a| std::cmp::Reverse(a.count));
+            .sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.chain.cmp(&b.chain)));
         stats.tool_chain_patterns.truncate(5);
 
         // 失败模式（A3 改名 error_count）：eligible 轨迹内每工具失败步
@@ -486,9 +489,13 @@ impl Reflector {
                 });
             }
         }
-        stats
-            .retry_patterns
-            .sort_by_key(|a| std::cmp::Reverse(a.error_count));
+        // error_count 平局按 tool_name 字典序决胜（同上，HashMap 底座；
+        // BUG-20261230-002 同族）。
+        stats.retry_patterns.sort_by(|a, b| {
+            b.error_count
+                .cmp(&a.error_count)
+                .then_with(|| a.tool_name.cmp(&b.tool_name))
+        });
         stats.retry_patterns.truncate(5);
 
         // Stage 1.7: Integrate learning cycle data
@@ -680,9 +687,11 @@ impl Reflector {
             stats.avg_success_rate = total_rate / total_weighted as f64;
         }
 
-        // Build top patterns (sorted by count)
+        // Build top patterns (sorted by count)。count 平局按工具名字典序决胜
+        // ——tool_data 底座 HashMap 迭代序进程随机，take(10) 后名单成员漂移
+        // （BUG-20261230-002 同族）。
         let mut sorted_tools: Vec<_> = tool_data.iter().collect();
-        sorted_tools.sort_by_key(|t| std::cmp::Reverse(t.1.0));
+        sorted_tools.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
 
         for (tool, (count, total_dur, successes, _)) in sorted_tools.iter().take(10) {
             let sr = if *count > 0 {

@@ -2535,3 +2535,20 @@ fn disk_refresh_period_is_documented_10s() {
         "disk 挂载表刷新周期必须是注释钦定的 10s"
     );
 }
+
+// BUG-20261230-002 回归钉：pending 底座是 HashMap（迭代序跨进程漂移），
+// snapshot 投影必须按 rule_id 排序，EventsView 在攒列表顺序确定。
+#[test]
+fn snapshot_pending_view_sorted_by_rule_id() {
+    let mut st = ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP);
+    for id in ["r9", "r2", "r5", "r1"] {
+        st.push_pending(id, "s", "f", 1000, 0);
+    }
+    let snap = st.snapshot();
+    let ids: Vec<&str> = snap.pending.iter().map(|p| p.rule_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["r1", "r2", "r5", "r9"],
+        "在攒列表必须按 rule_id 升序"
+    );
+}

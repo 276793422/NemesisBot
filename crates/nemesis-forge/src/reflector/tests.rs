@@ -1775,3 +1775,71 @@ fn test_compute_reflection_period() {
     // 旧硬编码形态零残留反向断言
     assert_ne!(period, "today");
 }
+
+// BUG-20261230-002 回归钉：chain_counts/retry/top_patterns 底座是 HashMap
+// （迭代序进程随机），count 平局必须按字典序决胜——truncate/take 截断后
+// 名单成员逐进程确定。
+#[test]
+fn test_trace_stats_count_ties_sorted_lexicographically() {
+    let reflector = Reflector::new();
+    let traces = vec![
+        make_conversation_trace(
+            1,
+            &[
+                ("aaa_tool", false, 10),
+                ("aaa_tool", true, 10),
+                ("zzz", false, 10),
+                ("zzz", true, 10),
+            ],
+        ),
+        make_conversation_trace(
+            1,
+            &[("mmm", true, 10), ("kkk", true, 10), ("mmm", true, 10)],
+        ),
+        make_conversation_trace(
+            1,
+            &[("aaa_tool", true, 10), ("bbb", true, 10), ("ccc", true, 10)],
+        ),
+    ];
+    let stats = reflector.analyze_traces(&traces, None);
+
+    // 链 count 全为 1 平局 → 按 chain 字典序。
+    let chains = &stats.tool_chain_patterns;
+    assert!(chains.len() >= 3, "至少 3 条链，实际 {}", chains.len());
+    for w in chains.windows(2) {
+        assert!(
+            w[0].count > w[1].count || (w[0].count == w[1].count && w[0].chain < w[1].chain),
+            "链表必须按 (count desc, chain asc)，实际 {:?}",
+            chains
+                .iter()
+                .map(|c| (&c.chain, c.count))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // retry：aaa_tool/zzz 各 2 步 1 失败（error_count 平局）→ 按工具名字典序。
+    let retry = &stats.retry_patterns;
+    assert_eq!(retry.len(), 2, "aaa_tool 与 zzz 各 2 步 1 失败");
+    assert_eq!(retry[0].tool_name, "aaa_tool");
+    assert_eq!(retry[1].tool_name, "zzz");
+}
+
+#[test]
+fn test_statistical_analysis_top_patterns_tie_sorted_by_tool_name() {
+    let reflector = Reflector::new();
+    let experiences = vec![
+        make_collected("zzz_tool", "x", true, 50),
+        make_collected("mmm_tool", "x", true, 50),
+        make_collected("aaa_tool", "x", true, 50),
+    ];
+    let stats = reflector.statistical_analysis(&experiences);
+    assert_eq!(stats.top_patterns.len(), 3);
+    for w in stats.top_patterns.windows(2) {
+        assert!(
+            w[0].count > w[1].count
+                || (w[0].count == w[1].count && w[0].tool_name < w[1].tool_name),
+            "top_patterns 必须按 (count desc, tool_name asc)"
+        );
+    }
+    assert_eq!(stats.top_patterns[0].tool_name, "aaa_tool");
+}

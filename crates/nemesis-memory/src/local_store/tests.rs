@@ -700,3 +700,33 @@ async fn concurrent_store_calls_both_persisted() {
         "e2 不得被陈旧 flush 覆盖抹掉（store 已返回成功 id，重启即丢 = 数据丢失）"
     );
 }
+
+// BUG-20261230-002 回归钉：entries 底座 HashMap 迭代序进程随机，created_at
+// 同刻平局必须按 id 升序决胜——limit/offset 分页内容逐进程确定。
+#[tokio::test]
+async fn test_list_created_at_ties_sorted_by_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TfIdfLocalStore::new(dir.path().join("store.jsonl"))
+        .await
+        .unwrap();
+    let ts = chrono::Local::now();
+    let mut ids = Vec::new();
+    for name in ["r9", "r2", "r5", "r1", "r7"] {
+        let mut e = Entry::new(MemoryType::LongTerm, name.to_string());
+        e.id = name.to_string();
+        e.created_at = ts;
+        e.updated_at = ts;
+        store.store(e).await.unwrap();
+        ids.push(name.to_string());
+    }
+    // 全量列表（limit=0 = 取尽）：created_at 平局 → id 升序。
+    let all = store.list(None, 0, 0).await.unwrap();
+    let got: Vec<String> = all.iter().map(|e| e.id.clone()).collect();
+    let mut want = ids.clone();
+    want.sort();
+    assert_eq!(got, want, "created_at 平局必须按 id 升序");
+    // 分页第二页（limit 2, offset 3）= 排序后跳过前 3 条 → ["r7", "r9"]。
+    let page = store.list(None, 2, 3).await.unwrap();
+    let got2: Vec<String> = page.iter().map(|e| e.id.clone()).collect();
+    assert_eq!(got2, vec!["r7".to_string(), "r9".to_string()]);
+}

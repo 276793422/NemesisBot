@@ -262,7 +262,14 @@ impl MemoryStore for TfIdfLocalStore {
             .collect();
 
         // Sort by created_at descending (most recent first), matching Go behavior.
-        matched.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+        // created_at 平局按 id 升序决胜：entries 底座 HashMap 迭代序进程随机，
+        // stable sort 平局保留随机前序，limit/offset 分页后同秒条目集漂移
+        // （BUG-20261230-002 同族）。
+        matched.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
 
         let total = matched.len();
         let offset = offset.min(total);

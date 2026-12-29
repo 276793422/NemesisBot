@@ -967,3 +967,37 @@ fn test_bug_20261117_064_first_seen_tracks_instant_across_offsets() {
         chain.first_seen
     );
 }
+
+// BUG-20261230-002 回归钉：检测器聚合底座是 HashMap（迭代序进程随机），
+// 全成功链 confidence 恒 1.0 平局必须按 id 升序决胜，输出顺序逐进程确定。
+#[test]
+fn test_extract_patterns_confidence_ties_sorted_by_id() {
+    let sessions = ["s0", "s1", "s2", "s3", "s4"];
+    let mut exps = Vec::new();
+    for (i, s) in sessions.iter().enumerate() {
+        let ts = |n: usize| format!("2026-01-01T00:00:{:02}+08:00", i * 10 + n);
+        // 两条不同链（alpha*/zeta* 前缀），各跨 5 会话全成功 → confidence 均 1.0。
+        for (t1, base) in [("alpha_chain", 0usize), ("zeta_chain", 3usize)] {
+            exps.push(exp_ts(t1, true, s, &ts(base)));
+            exps.push(exp_ts("mid", true, s, &ts(base + 1)));
+        }
+    }
+    let patterns = extract_conversation_patterns(&exps, 5);
+    let tied: Vec<&ConversationPattern> = patterns
+        .iter()
+        .filter(|p| (p.confidence - 1.0).abs() < 1e-9)
+        .collect();
+    assert!(
+        tied.len() >= 2,
+        "至少两条 confidence=1.0 的模式，实际 {}",
+        tied.len()
+    );
+    let ids: Vec<&str> = tied.iter().map(|p| p.id.as_str()).collect();
+    for w in ids.windows(2) {
+        assert!(
+            w[0] <= w[1],
+            "confidence 平局必须按 id 升序，实际 {:?}",
+            ids
+        );
+    }
+}
