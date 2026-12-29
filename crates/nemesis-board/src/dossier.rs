@@ -205,9 +205,9 @@ fn export_core(
 
     let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
     let base = format!("{title}_{ts}");
-    // BUG-20261230-004：同秒目录名碰撞会静默复用旧目录混入外来残留，破坏自包含快照——避让后缀
-    let root = next_free_dir(out_root, &base);
-    std::fs::create_dir_all(&root).map_err(|e| format!("创建档案目录失败: {e}"))?;
+    // BUG-20261230-004/008：同秒碰撞或并发导出都绝不复用已存在目录（导出只写
+    // 不清，复用会混入外来残留）——原子认领取根，细节见 BUG_FIX。
+    let root = claim_free_dir(out_root, &base)?;
     let audit_dir = root.join("audit");
     std::fs::create_dir_all(&audit_dir).map_err(|e| format!("创建 audit 目录失败: {e}"))?;
 
@@ -939,16 +939,27 @@ fn walk_has_dir(root: &Path, name: &str) -> bool {
     false
 }
 
-/// 目录避让（BUG-20261230-004）：`{base}` 已存在时追加 `_2`/`_3`… 后缀取
-/// 第一个空闲路径——绝不复用已存在目录（导出只写不清，复用会混入外来残留）。
-fn next_free_dir(out_root: &Path, base: &str) -> PathBuf {
+/// 导出目录原子认领（BUG-20261230-004 + BUG-20261230-008）：`{base}` 已被
+/// 占用时追加 `_2`/`_3`… 后缀，以 **`create_dir` 原子认领**（mkdir 在
+/// Windows/Unix 均原子——空闲则建成、被占则 AlreadyExists 失败）取第一个
+/// 空闲路径并占住。绝不复用已存在目录（导出只写不清，复用会混入外来
+/// 残留）。004 首版的 exists 轮询把「判存在」与「认领」拆成两步，CLI/
+/// WSAPI 双入口并发导出（双 dashboard 连接 / CLI 与 gateway 并行）可双双
+/// 穿过窗口落同一目录混写——原子认领消除该窗口（008）。
+fn claim_free_dir(out_root: &Path, base: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(out_root).map_err(|e| format!("创建档案目录失败: {e}"))?;
     let mut root = out_root.join(base);
     let mut seq = 2u32;
-    while root.exists() {
-        root = out_root.join(format!("{base}_{seq}"));
-        seq += 1;
+    loop {
+        match std::fs::create_dir(&root) {
+            Ok(()) => return Ok(root),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                root = out_root.join(format!("{base}_{seq}"));
+                seq += 1;
+            }
+            Err(err) => return Err(format!("创建档案目录失败: {err}")),
+        }
     }
-    root
 }
 
 /// jsonl 落盘（按 issue 编号**数值**序 = 跨 issue 稳定时间线；同 crate

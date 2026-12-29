@@ -1624,17 +1624,47 @@ fn torn_timeline_line_does_not_silently_drop_archive_events() {
 
 /// BUG-20261230-004 回归锁：同秒目录名碰撞必须避让后缀，绝不复用已存在
 /// 目录（export 只写不清，复用会混入外来残留破坏自包含快照契约）。
+/// BUG-20261230-008 认领语义：返回路径必须已建成目录。
 #[test]
-fn test_next_free_dir_collision_suffix() {
+fn test_claim_free_dir_collision_suffix() {
     let out_root = temp_dir("collide-fn");
     std::fs::create_dir_all(out_root.join("NB-1_20260101_000000")).unwrap();
     std::fs::create_dir_all(out_root.join("NB-1_20260101_000000_2")).unwrap();
     std::fs::create_dir_all(out_root.join("NB-1_20260101_000000_3")).unwrap();
-    let got = next_free_dir(&out_root, "NB-1_20260101_000000");
+    let got = claim_free_dir(&out_root, "NB-1_20260101_000000").expect("claim");
     assert_eq!(got, out_root.join("NB-1_20260101_000000_4"));
+    assert!(got.is_dir(), "认领语义：返回路径必须已建成目录");
     // 空闲根 → base 本身（无后缀）。
-    let free = next_free_dir(&out_root, "NB-1_20991231_235959");
+    let free = claim_free_dir(&out_root, "NB-1_20991231_235959").expect("claim free");
     assert_eq!(free, out_root.join("NB-1_20991231_235959"));
+    let _ = std::fs::remove_dir_all(&out_root);
+}
+
+/// BUG-20261230-008 并发认领锁：N 线程同根同 base 屏障同步同时认领 →
+/// 必须各得互异目录（mkdir 原子性保证；旧 exists+create 两步形态下线程
+/// 集体穿过窗口会落同一目录）。
+#[test]
+fn test_claim_free_dir_concurrent_distinct() {
+    let out_root = temp_dir("claim-race");
+    let base = "NB-1_20260101_000000";
+    const N: usize = 8;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(N));
+    let mut handles = Vec::new();
+    for _ in 0..N {
+        let barrier = barrier.clone();
+        let root = out_root.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            claim_free_dir(&root, base).expect("claim")
+        }));
+    }
+    let mut got = Vec::new();
+    for h in handles {
+        got.push(h.join().expect("join"));
+    }
+    got.sort();
+    got.dedup();
+    assert_eq!(got.len(), N, "并发认领必须互异: roots={got:?}");
     let _ = std::fs::remove_dir_all(&out_root);
 }
 
