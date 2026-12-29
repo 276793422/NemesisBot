@@ -81,8 +81,8 @@ const UNBOUNDED: &[(&str, usize, &str)] = &[
     ),
     (
         "nemesisbot/src/commands/channel.rs",
-        4,
-        "kill_probe_tree 通道探针收尸：.output() 无界（含同窗口探针 spawn 位点）",
+        2,
+        "kill_probe_tree 通道探针收尸：.output() 无界（BUG-20261229-010 探针 spawn 并入 build_channel_probe，位点 4→2）",
     ),
     (
         "nemesisbot/src/commands/sandbox.rs",
