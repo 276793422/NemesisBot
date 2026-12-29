@@ -364,7 +364,10 @@ pub(crate) async fn init_services(
     let bot_config = nemesis_services::BotServiceConfig {
         config_path: config_path.clone(),
         workspace: home.join("workspace"),
-        gateway_host: cfg.gateway.host.clone(),
+        // BUG-20261229-020：gateway_host 在 BotService 内唯一消费点是健康面
+        // 启动日志回显——喂翻译后展示地址（与横幅/上方 info! 同教义），
+        // 不再回显裸配置 host（单机形态实际绑回环却打 0.0.0.0）。
+        gateway_host: health_display_host.clone(),
         gateway_port: nemesis_config::config_port_to_u16(cfg.gateway.port, "gateway.port")?,
         llm_logging_enabled: cfg
             .logging
