@@ -842,3 +842,154 @@ fn next_id_overflow_errs() {
     let err = next_id(&[e], now).expect_err("耗尽必须诚实 Err");
     assert!(err.contains("耗尽"), "{err}");
 }
+
+// ── BUG-20261229（洞察复现计数只命中一次）回归锁 ──────────────────────
+
+#[test]
+fn test_record_recurrence_counts_and_activates() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = InsightStore::with_recurrence(dir.path(), 3);
+    let e = store
+        .add_candidate(
+            "先试再问",
+            "behavior",
+            "",
+            InsightSource::Dialogue,
+            0.6,
+            None,
+        )
+        .unwrap();
+    assert_eq!(e.status, InsightStatus::Candidate);
+    let (r1, a1) = store.record_recurrence(&e.id).unwrap();
+    assert_eq!(r1.occurrences, 2);
+    assert_eq!(r1.status, InsightStatus::Candidate);
+    assert!(!a1, "未达阈值不激活");
+    let (r2, a2) = store.record_recurrence(&e.id).unwrap();
+    assert_eq!(r2.occurrences, 3);
+    assert_eq!(r2.status, InsightStatus::Active, "达阈值激活");
+    assert!(a2);
+    assert!(r2.activated_at.is_some());
+    // 盘面确认（不只看返回值）：点名复现不建新条目
+    let all = store.list(None).unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].status, InsightStatus::Active);
+}
+
+#[test]
+fn test_record_recurrence_rejects_retired() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(dir.path());
+    let e = store
+        .add_candidate("被否决的洞察", "c", "", InsightSource::Dialogue, 0.5, None)
+        .unwrap();
+    store.veto(&e.id).unwrap();
+    let err = store
+        .record_recurrence(&e.id)
+        .expect_err("retired 不记录复现");
+    assert!(err.contains("退役"), "{err}");
+    let all = store.list(None).unwrap();
+    assert_eq!(all[0].status, InsightStatus::Retired);
+    assert_eq!(all[0].occurrences, 1, "拒绝路径不动计数");
+}
+
+#[test]
+fn test_record_recurrence_unknown_id_errs() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(dir.path());
+    let err = store
+        .record_recurrence("ins-99999999-999")
+        .expect_err("不存在 id 诚实 Err");
+    assert!(err.contains("未找到"), "{err}");
+}
+
+#[test]
+fn test_record_recurrence_active_no_double_activate() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(dir.path());
+    let e = store
+        .add_candidate("已生效准则", "c", "", InsightSource::Manual, 1.0, None)
+        .unwrap();
+    let first_activated_at = e.activated_at.clone();
+    let (r, a) = store.record_recurrence(&e.id).unwrap();
+    assert_eq!(r.occurrences, 2);
+    assert_eq!(r.status, InsightStatus::Active);
+    assert!(!a, "已 active 无二次激活边沿");
+    assert_eq!(r.activated_at, first_activated_at, "激活时刻不覆盖");
+}
+
+#[test]
+fn test_render_reconciliation_digest_includes_candidate_with_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = InsightStore::with_recurrence(dir.path(), 3);
+    let c = store
+        .add_candidate(
+            "候选洞察条目",
+            "behavior",
+            "",
+            InsightSource::Dialogue,
+            0.6,
+            None,
+        )
+        .unwrap();
+    let a = store
+        .add_candidate(
+            "生效洞察条目",
+            "workflow",
+            "",
+            InsightSource::Manual,
+            0.9,
+            None,
+        )
+        .unwrap();
+    let digest = store.render_reconciliation_digest_for(None).unwrap();
+    assert!(digest.contains(&c.id), "candidate 带 id 在场：{digest}");
+    assert!(digest.contains(&a.id), "active 带 id 在场：{digest}");
+    assert!(digest.contains("candidate") && digest.contains("active"));
+    assert!(digest.contains("次数 1"), "带复现次数：{digest}");
+    assert!(digest.contains("候选洞察条目") && digest.contains("生效洞察条目"));
+    // retired 不在对账参照里
+    store.veto(&c.id).unwrap();
+    let digest2 = store.render_reconciliation_digest_for(None).unwrap();
+    assert!(!digest2.contains(&c.id), "retired 排除：{digest2}");
+}
+
+#[test]
+fn test_render_reconciliation_digest_empty_and_stable() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(dir.path());
+    assert!(
+        store.render_reconciliation_digest_for(None).is_none(),
+        "空台账 None"
+    );
+    store
+        .add_candidate("稳定渲染条目", "c", "", InsightSource::Manual, 0.8, None)
+        .unwrap();
+    let s1 = store.render_reconciliation_digest_for(None);
+    let s2 = InsightStore::new(dir.path()).render_reconciliation_digest_for(None);
+    assert_eq!(s1, s2, "跨实例重渲字节一致");
+}
+
+#[test]
+fn test_render_reconciliation_digest_scope_filtering() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(dir.path());
+    store
+        .add_candidate("对话范围条目", "c", "", InsightSource::Manual, 0.8, None)
+        .unwrap();
+    store
+        .add_candidate(
+            "项目范围条目",
+            "c",
+            "",
+            InsightSource::Manual,
+            0.8,
+            Some("prj-a"),
+        )
+        .unwrap();
+    let dialogue = store.render_reconciliation_digest_for(None).unwrap();
+    assert!(dialogue.contains("对话范围条目") && !dialogue.contains("项目范围条目"));
+    let prj = store
+        .render_reconciliation_digest_for(Some("prj-a"))
+        .unwrap();
+    assert!(prj.contains("项目范围条目") && !prj.contains("对话范围条目"));
+}

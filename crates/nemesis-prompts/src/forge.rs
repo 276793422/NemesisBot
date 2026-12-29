@@ -115,7 +115,10 @@ pub fn learn_phase2_prompt(transcript: &str) -> String {
 ///
 /// JSON 契约：`{"items": [{"id","verdict","target","note"}]}`，verdict ∈
 /// `keep|duplicate|conflict_drop|supersede`；duplicate/supersede 时
-/// `target` 指向现有条目（洞察 id 或技能名）。
+/// `target` 指向现有条目（洞察 id 或技能名）。duplicate 点名洞察 id =
+/// 语义复现（Rust 侧对该条目复现次数 +1，达标自动激活）——措辞漂移的
+/// 复现必须走点名通道（BUG-20261229：指纹只折形态差异，语义级去重全靠
+/// 本阶段的点名）。
 pub fn learn_phase3_prompt(transcript: &str, ledger_digest: &str, skills_digest: &str) -> String {
     let mut sb = String::new();
     sb.push_str("# 学习对话阶段 3/4：对账\n\n");
@@ -126,7 +129,10 @@ pub fn learn_phase3_prompt(transcript: &str, ledger_digest: &str, skills_digest:
         sb.push_str("（空——还没有任何条目）\n");
     } else {
         sb.push_str(ledger_digest);
-        sb.push('\n');
+        sb.push_str(
+            "\n（行格式：id [状态] 次数 N [类别] 陈述；candidate=候选、active=已生效。\
+             判 duplicate 时 target 必须从这里的 id 里选。）\n",
+        );
     }
     sb.push_str("\n## 现有技能库\n\n");
     if skills_digest.trim().is_empty() {
@@ -138,7 +144,8 @@ pub fn learn_phase3_prompt(transcript: &str, ledger_digest: &str, skills_digest:
     sb.push_str(
         "\n对照现有条目逐项去重，只保留真正新增的知识：\n\
          - \"keep\"：新知识，现有条目没有覆盖；\n\
-         - \"duplicate\"：现有条目已覆盖同样内容；\n\
+         - \"duplicate\"：现有条目已覆盖同样内容——带 target 指向该现有洞察 id\
+         （该条目记为再次复现，次数 +1）或技能名；\n\
          - \"conflict_drop\"：与现有条目矛盾但没有足够证据推翻它；\n\
          - \"supersede\"：与现有条目矛盾且新证据更可信，应取代旧条目。\n\n\
          只回复一个 JSON 对象：\n\

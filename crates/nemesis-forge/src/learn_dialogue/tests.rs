@@ -494,6 +494,257 @@ async fn test_duplicate_verdict_excludes_from_final() {
     );
     // 阶段3 prompt 带台账渲染（active 条目在场）。
     assert!(caller.seen()[2].1.contains("先尝试再询问"));
+    // BUG-20261229：duplicate 点名 = 语义复现计数（occ 1→2，不建新条目）。
+    let after = store.list(None).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].occurrences, 2, "duplicate 点名记复现");
+}
+
+// ── BUG-20261229（洞察复现计数只命中一次）回归锁 ──────────────────────
+
+#[tokio::test]
+async fn test_duplicate_on_candidate_counts_and_activates() {
+    let _serial = TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    // 预置 candidate（dialogue 来源）occ=1；阈值 2 → 一次点名复现即激活。
+    let store = InsightStore::with_recurrence(&dir.path().join("ws"), 2);
+    let c = store
+        .add_candidate(
+            "先试再问的准则",
+            "behavior",
+            "",
+            InsightSource::Dialogue,
+            0.6,
+            None,
+        )
+        .unwrap();
+    assert_eq!(c.status, InsightStatus::Candidate);
+    let caller = ScriptedCaller::new(vec![
+        Ok(r#"{"proposals":[{"id":"p1","title":"t","observation":"o","lesson":"l"}]}"#.into()),
+        Ok(r#"{"items":[{"id":"p1","form":"insight"}]}"#.into()),
+        Ok(format!(
+            r#"{{"items":[{{"id":"p1","verdict":"duplicate","target":"{}"}}]}}"#,
+            c.id
+        )),
+        Ok(P4_FINAL.into()), // 不应被调用
+    ]);
+    let out = run(
+        &caller,
+        &pack_of("候选"),
+        &store,
+        "",
+        &|| false,
+        &dir.path().join("t"),
+        &dir.path().join("learn.lock"),
+        8192,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.phases_completed, 3);
+    assert_eq!(caller.seen().len(), 3, "全重复 → 阶段4 不调用");
+    // 对账回灌含 candidate 条目带 id（模型才点得到名）。
+    assert!(caller.seen()[2].1.contains(&c.id), "回灌含 candidate");
+    assert_eq!(
+        out.activated,
+        vec![c.id.clone()],
+        "点名复现达标激活，outcome 三面透传"
+    );
+    let entry = store.list(None).unwrap().remove(0);
+    assert_eq!(entry.occurrences, 2);
+    assert_eq!(entry.status, InsightStatus::Active);
+}
+
+#[tokio::test]
+async fn test_duplicate_unknown_target_honest_drop() {
+    let _serial = TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(&dir.path().join("ws"));
+    let caller = ScriptedCaller::new(vec![
+        Ok(r#"{"proposals":[{"id":"p1","title":"t","observation":"o","lesson":"l"}]}"#.into()),
+        Ok(r#"{"items":[{"id":"p1","form":"insight"}]}"#.into()),
+        Ok(r#"{"items":[{"id":"p1","verdict":"duplicate","target":"ins-99999999-999"}]}"#.into()),
+        Ok(P4_FINAL.into()), // 不应被调用
+    ]);
+    let out = run(
+        &caller,
+        &pack_of("候选"),
+        &store,
+        "",
+        &|| false,
+        &dir.path().join("t"),
+        &dir.path().join("learn.lock"),
+        8192,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.phases_completed, 3);
+    assert!(
+        out.dropped
+            .iter()
+            .any(|d| d.contains("ins-99999999-999") && d.contains("无效")),
+        "{:?}",
+        out.dropped
+    );
+    assert!(
+        store.list(None).unwrap().is_empty(),
+        "点名无效目标不产生任何台账写入"
+    );
+}
+
+#[tokio::test]
+async fn test_duplicate_vetoed_target_honest_drop() {
+    let _serial = TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(&dir.path().join("ws"));
+    let e = store
+        .add_candidate("被否决的准则", "c", "", InsightSource::Dialogue, 0.5, None)
+        .unwrap();
+    store.veto(&e.id).unwrap();
+    let caller = ScriptedCaller::new(vec![
+        Ok(r#"{"proposals":[{"id":"p1","title":"t","observation":"o","lesson":"l"}]}"#.into()),
+        Ok(r#"{"items":[{"id":"p1","form":"insight"}]}"#.into()),
+        Ok(format!(
+            r#"{{"items":[{{"id":"p1","verdict":"duplicate","target":"{}"}}]}}"#,
+            e.id
+        )),
+        Ok(P4_FINAL.into()), // 不应被调用
+    ]);
+    let out = run(
+        &caller,
+        &pack_of("候选"),
+        &store,
+        "",
+        &|| false,
+        &dir.path().join("t"),
+        &dir.path().join("learn.lock"),
+        8192,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.phases_completed, 3);
+    assert!(
+        out.dropped.iter().any(|d| d.contains("退役")),
+        "vetoed 驻留压制不复活：{:?}",
+        out.dropped
+    );
+    let after = store.list(None).unwrap();
+    assert_eq!(after[0].status, InsightStatus::Retired);
+    assert_eq!(after[0].occurrences, 1, "拒绝路径不动计数");
+}
+
+// ── BUG-20261229 场景守卫：跨场景点名拒绝（计数与退役同守） ───────────
+
+#[tokio::test]
+async fn test_duplicate_cross_scope_target_honest_drop() {
+    let _serial = TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(&dir.path().join("ws"));
+    // 跨场景条目：prj-a 项目洞察。对话 scope=None 的回灌按 scope 过滤，
+    // 模型词表里没有这个 id——幻觉点名必须被场景守卫拒绝，不误计数。
+    let prj = store
+        .add_candidate(
+            "项目范围准则",
+            "c",
+            "",
+            InsightSource::Manual,
+            0.8,
+            Some("prj-a"),
+        )
+        .unwrap();
+    let caller = ScriptedCaller::new(vec![
+        Ok(r#"{"proposals":[{"id":"p1","title":"t","observation":"o","lesson":"l"}]}"#.into()),
+        Ok(r#"{"items":[{"id":"p1","form":"insight"}]}"#.into()),
+        Ok(format!(
+            r#"{{"items":[{{"id":"p1","verdict":"duplicate","target":"{}"}}]}}"#,
+            prj.id
+        )),
+        Ok(P4_FINAL.into()), // 不应被调用
+    ]);
+    let out = run(
+        &caller,
+        &pack_of("候选"),
+        &store,
+        "",
+        &|| false,
+        &dir.path().join("t"),
+        &dir.path().join("learn.lock"),
+        8192,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.phases_completed, 3);
+    assert!(
+        out.dropped.iter().any(|d| d.contains("另一场景")),
+        "跨场景点名诚实拒绝：{:?}",
+        out.dropped
+    );
+    let after = store.list(None).unwrap();
+    let prj_after = after.iter().find(|e| e.id == prj.id).unwrap();
+    assert_eq!(prj_after.occurrences, 1, "跨场景点名不计数");
+    assert_eq!(after.len(), 1, "跨场景点名不建新条目");
+}
+
+#[tokio::test]
+async fn test_supersede_cross_scope_target_not_retired() {
+    let _serial = TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(&dir.path().join("ws"));
+    // 跨场景 active 条目：对话 scope=None 幻觉点名 supersede——守卫必须
+    // 让 Ok(false)（不退役），跨场景条目不被逐出注入面。
+    let prj = store
+        .add_candidate(
+            "项目范围旧准则",
+            "behavior",
+            "e",
+            InsightSource::Manual,
+            0.9,
+            Some("prj-a"),
+        )
+        .unwrap();
+    let caller = ScriptedCaller::new(vec![
+        Ok(r#"{"proposals":[{"id":"p1","title":"t","observation":"o","lesson":"l"}]}"#.into()),
+        Ok(r#"{"items":[{"id":"p1","form":"insight"}]}"#.into()),
+        Ok(format!(
+            r#"{{"items":[{{"id":"p1","verdict":"supersede","target":"{}"}}]}}"#,
+            prj.id
+        )),
+        Ok(r#"{"insights":[{"id":"p1","statement":"对话范围新准则","category":"behavior","evidence":"更可信","confidence":0.95}]}"#.into()),
+    ]);
+    let out = run(
+        &caller,
+        &pack_of("候选"),
+        &store,
+        "",
+        &|| false,
+        &dir.path().join("t"),
+        &dir.path().join("learn.lock"),
+        8192,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.phases_completed, 4);
+    assert!(
+        out.retired.is_empty(),
+        "跨场景目标不退役：{:?}",
+        out.retired
+    );
+    let after = store.list(None).unwrap();
+    let prj_after = after.iter().find(|e| e.id == prj.id).unwrap();
+    assert_eq!(
+        prj_after.status,
+        InsightStatus::Active,
+        "跨场景 active 不被退役"
+    );
 }
 
 // ── supersede：新条目落库 + 旧 active 条目退役 ────────────────────────
