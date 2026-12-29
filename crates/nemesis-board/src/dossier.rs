@@ -204,7 +204,9 @@ fn export_core(
     let by_id: BTreeMap<i64, &Issue> = issues.iter().map(|i| (i.id, i)).collect();
 
     let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    let root = out_root.join(format!("{title}_{ts}"));
+    let base = format!("{title}_{ts}");
+    // BUG-20261230-004：同秒目录名碰撞会静默复用旧目录混入外来残留，破坏自包含快照——避让后缀
+    let root = next_free_dir(out_root, &base);
     std::fs::create_dir_all(&root).map_err(|e| format!("创建档案目录失败: {e}"))?;
     let audit_dir = root.join("audit");
     std::fs::create_dir_all(&audit_dir).map_err(|e| format!("创建 audit 目录失败: {e}"))?;
@@ -935,6 +937,18 @@ fn walk_has_dir(root: &Path, name: &str) -> bool {
         }
     }
     false
+}
+
+/// 目录避让（BUG-20261230-004）：`{base}` 已存在时追加 `_2`/`_3`… 后缀取
+/// 第一个空闲路径——绝不复用已存在目录（导出只写不清，复用会混入外来残留）。
+fn next_free_dir(out_root: &Path, base: &str) -> PathBuf {
+    let mut root = out_root.join(base);
+    let mut seq = 2u32;
+    while root.exists() {
+        root = out_root.join(format!("{base}_{seq}"));
+        seq += 1;
+    }
+    root
 }
 
 /// jsonl 落盘（按 issue 编号**数值**序 = 跨 issue 稳定时间线；同 crate

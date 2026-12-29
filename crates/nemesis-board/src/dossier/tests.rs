@@ -1621,3 +1621,48 @@ fn torn_timeline_line_does_not_silently_drop_archive_events() {
     let _ = std::fs::remove_dir_all(&ws);
     let _ = std::fs::remove_dir_all(&archive);
 }
+
+/// BUG-20261230-004 回归锁：同秒目录名碰撞必须避让后缀，绝不复用已存在
+/// 目录（export 只写不清，复用会混入外来残留破坏自包含快照契约）。
+#[test]
+fn test_next_free_dir_collision_suffix() {
+    let out_root = temp_dir("collide-fn");
+    std::fs::create_dir_all(out_root.join("NB-1_20260101_000000")).unwrap();
+    std::fs::create_dir_all(out_root.join("NB-1_20260101_000000_2")).unwrap();
+    std::fs::create_dir_all(out_root.join("NB-1_20260101_000000_3")).unwrap();
+    let got = next_free_dir(&out_root, "NB-1_20260101_000000");
+    assert_eq!(got, out_root.join("NB-1_20260101_000000_4"));
+    // 空闲根 → base 本身（无后缀）。
+    let free = next_free_dir(&out_root, "NB-1_20991231_235959");
+    assert_eq!(free, out_root.join("NB-1_20991231_235959"));
+    let _ = std::fs::remove_dir_all(&out_root);
+}
+
+/// BUG-20261230-004 端到端锁：已存在目录（含外来 marker）在场时重复导出
+/// 落全新目录、marker 留在原目录不被写进新产物。
+#[test]
+fn test_reexport_never_reuses_existing_dir() {
+    let (store, dir) = temp_store("reexport");
+    let ws = temp_dir("reexport-ws");
+    let issue = store.create_issue(new_issue("重导任务")).expect("create");
+    let out_root = ws.join("logs").join("dossiers");
+    let first = export_issue_tree(&store, &issue.number, &ws, &out_root, &NO_USAGE, None)
+        .expect("first export");
+    // 模拟上一租户残留（同秒碰撞/预占目录的最坏产物）。
+    let marker = first.root.join("STALE_MARKER.txt");
+    std::fs::write(&marker, b"stale").unwrap();
+
+    let second = export_issue_tree(&store, &issue.number, &ws, &out_root, &NO_USAGE, None)
+        .expect("second export");
+    assert_ne!(
+        second.root, first.root,
+        "重复导出不得复用已存在目录（同秒必撞，跨秒不同名天然成立）"
+    );
+    assert!(
+        !second.root.join("STALE_MARKER.txt").exists(),
+        "外来残留不得混入新导出产物"
+    );
+    assert!(marker.exists(), "原目录内容不得被第二次导出触碰");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ws);
+}
