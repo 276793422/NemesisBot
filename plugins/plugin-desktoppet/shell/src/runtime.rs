@@ -252,6 +252,11 @@ type SessionProbe = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
 struct Worker {
     tx: Option<std::sync::mpsc::Sender<Cmd>>,
     thread: Option<JoinHandle<()>>,
+    /// stop 的有界收尾超时了：Stop 已入队但线程还没退（多半卡在一个慢宿主
+    /// 回调里）。带未消费 Stop 的线程必然在回调返回后的第一个命令检查点
+    /// 退出——这期间 tx 还活着但不可信（BUG-20261230-005：此时 start 发
+    /// Kick 会把「线程已在跑」答成假话）
+    stop_pending: bool,
 }
 
 /// 桌宠监督器句柄（可克隆；线程在首次 [`Runtime::start`] 时拉起）
@@ -296,6 +301,9 @@ impl Runtime {
     pub fn start(&self, executor: Arc<dyn ExecutorControl>, auto_start: bool) -> bool {
         let mut worker = self.lock_worker();
         if worker.tx.is_some() {
+            if worker.stop_pending {
+                return self.restart_after_zombie(&mut worker, executor, auto_start);
+            }
             let alive = worker
                 .tx
                 .as_ref()
@@ -306,16 +314,50 @@ impl Runtime {
             // 上一个线程已经退出，收尸后重起
             Self::reap(&mut worker, self.timing.stop_wait);
         }
+        self.spawn_supervisor(&mut worker, executor, auto_start, None)
+    }
+
+    /// 停机收尾超时后的重启（BUG-20261230-005）。旧线程带着未消费的 Stop
+    /// 必然自行退出，此刻多半还卡在一个慢宿主回调里。此前这里发 Kick 就把
+    /// 「线程已在跑」答成 true——Kick 排在 Stop 之后会被吞，旧线程退场时
+    /// 把 stopped 发布出来，np_start 的「成功」成了假话，工具面全部拒答，
+    /// 插件无声死亡。现在补一个接续线程：先 join 旧线程（串行化两代的
+    /// 发布——旧代的 stopped 落定后新一代才起步，快照不会先 running 又被
+    /// 翻面），再跑新的监督循环。接续窗口内快照如实停在旧代留下的状态。
+    fn restart_after_zombie(
+        &self,
+        worker: &mut Worker,
+        executor: Arc<dyn ExecutorControl>,
+        auto_start: bool,
+    ) -> bool {
+        worker.stop_pending = false;
+        let prev = worker.thread.take();
+        worker.tx = None;
+        self.spawn_supervisor(worker, executor, auto_start, prev)
+    }
+
+    /// 起监督线程（`prev` = 需要先 join 的上一代线程，见
+    /// [`Runtime::restart_after_zombie`]；None = 常规路径）。
+    fn spawn_supervisor(
+        &self,
+        worker: &mut Worker,
+        executor: Arc<dyn ExecutorControl>,
+        auto_start: bool,
+        prev: Option<JoinHandle<()>>,
+    ) -> bool {
         // 先定初相再起线程：线程的第一次发布会覆盖它，不会反过来。线程
         // 私有 core 与共享快照同相——若从 stopped 起步，`auto_launches` 闸
         // 在第一次发布前是关的，线程会永远 park 不拉起（待机同相语义见
-        // [`Snapshot::standby`]）。
+        // [`Snapshot::standby`]）。接续路径不预发布：初相由接续线程在
+        // join 完旧线程后随第一次发布落定（保持发布顺序串行化）。
         let initial = if auto_start {
             Snapshot::starting()
         } else {
             Snapshot::standby()
         };
-        self.publish(|snapshot| *snapshot = initial.clone());
+        if prev.is_none() {
+            self.publish(|snapshot| *snapshot = initial.clone());
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let supervisor = Supervisor {
             executor,
@@ -339,8 +381,12 @@ impl Runtime {
         };
         match std::thread::Builder::new()
             .name("desktoppet-supervisor".into())
-            .spawn(move || supervisor.run())
-        {
+            .spawn(move || {
+                if let Some(prev) = prev {
+                    let _ = prev.join();
+                }
+                supervisor.run()
+            }) {
             Ok(handle) => {
                 worker.tx = Some(tx);
                 worker.thread = Some(handle);
@@ -364,6 +410,11 @@ impl Runtime {
         let finished = Self::reap(&mut worker, self.timing.stop_wait);
         if finished {
             worker.tx = None;
+        } else {
+            // 有界收尾超时：线程还在退（慢回调里），Stop 已在队列里——
+            // 记「停机在途」，之后的 start 走接续重启而不是 Kick 假成功
+            //（BUG-20261230-005）
+            worker.stop_pending = true;
         }
         finished
     }
@@ -428,6 +479,7 @@ impl Runtime {
     fn reap(worker: &mut Worker, limit: Duration) -> bool {
         let Some(handle) = worker.thread.take() else {
             worker.tx = None;
+            worker.stop_pending = false;
             return true;
         };
         let deadline = Instant::now() + limit;
@@ -440,6 +492,7 @@ impl Runtime {
         }
         let _ = handle.join();
         worker.tx = None;
+        worker.stop_pending = false;
         true
     }
 }

@@ -220,8 +220,15 @@ pub fn failures_after_loss(consecutive_failures: u32, alive: Duration) -> u32 {
 pub const UI_SOURCE: &str = "ui-direct";
 
 /// 仅面板可用的工具（launch / quit / auto_start）：唤出、关闭与「随网关
-/// 启动自动拉起」都是人的操作，模型只能操作在场的桌宠，不能决定它的生死
+/// 启动自动拉起」都是人的操作，模型只能操作在场的桌宠，不能决定它的生死。
+/// 注意这里的 `auto_start` 是**壳工具**（随网关自动拉起），与 act 动作词表
+/// 里的同名 `auto_start`（桌宠自主模式开关，proto ACT_ACTIONS 正主）是两物
 pub const UI_ONLY_TOOLS: &[&str] = &["launch", "quit", "auto_start"];
+
+/// act 动作词表里仅面板可用的生死类动作。只含 launch / quit——「auto_start」
+/// 在 act 词表里是自主模式开关，不许因与壳工具同名被拦（BUG-20261230-005：
+/// act 的生死闸曾误用 [`UI_ONLY_TOOLS`]，把自主模式开关错杀成 ui-only）
+pub const UI_ONLY_ACT_ACTIONS: &[&str] = &["launch", "quit"];
 
 /// 托管形态下不许写的配置键：桌宠随网关启停，开机自启没有意义（写的是
 /// 当前用户 Run 注册表项）
@@ -235,6 +242,12 @@ pub fn ui_only_allowed(source: &str) -> bool {
 /// 工具是否仅面板可用
 pub fn is_ui_only_tool(name: &str) -> bool {
     UI_ONLY_TOOLS.contains(&name)
+}
+
+/// act 动作是否仅面板可用（生死类；与 [`is_ui_only_tool`] 分清——工具名
+/// 清单里有 auto_start，动作词表里没有）
+pub fn is_ui_only_act_action(name: &str) -> bool {
+    UI_ONLY_ACT_ACTIONS.contains(&name)
 }
 
 /// 配置键是否被壳面拦截

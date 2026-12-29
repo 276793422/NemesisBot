@@ -13,8 +13,10 @@
 //!
 //! 应答分类与 [`crate::protocol::Reply`] 对齐：`ok:true` = Ok；
 //! `err == "timeout"` = Timeout（指令已入队）；其他 `ok:false` = Err；
-//! 宿主 -6 信封里带英文 "timeout" 的错误消息（hub 等待响应超时）映射
-//! Timeout，其余映射 Unreachable——工具面据此决定「挂起」还是「报错
+//! 宿主 -6 信封按前缀分诊：`consumer request timeout`（hub 等待应答超时，
+//! 帧已入队）映射 Timeout；`consumer send failed`（send_bounded 拒绝、帧
+//! 从未入队，文案自带 timeout 字样但挂起语义不成立）与其余（无连接 / 链路
+//! 丢失 / 未注册名）映射 Unreachable——工具面据此决定「挂起」还是「报错
 //! + kick」。
 
 use std::ffi::{CStr, CString};
@@ -121,9 +123,13 @@ fn request(plugin_name: &str, payload: &str, timeout: Duration) -> Result<Reply,
         timeout.as_millis() as u32,
         &mut out,
     );
+    // 无论状态码是什么，宿主交出的应答缓冲都必须归还（谁分配谁释放）——
+    // 曾有早退臂（-1/-2/-4/未知码）跳过归还，宿主侧按缓冲泄漏
+    //（BUG-20261230-005）。take_response 对空指针诚实返回 None。
+    let resp = take_response(&mut out);
     match code {
         0 => {
-            let Some(resp) = take_response(&mut out) else {
+            let Some(resp) = resp else {
                 return Ok(Reply::Unreachable("宿主未回填应答".to_string()));
             };
             match serde_json::from_str::<Value>(&resp) {
@@ -132,7 +138,7 @@ fn request(plugin_name: &str, payload: &str, timeout: Duration) -> Result<Reply,
             }
         }
         -6 => {
-            let Some(resp) = take_response(&mut out) else {
+            let Some(resp) = resp else {
                 return Ok(Reply::Unreachable("宿主未回填错误信封".to_string()));
             };
             let error = serde_json::from_str::<Value>(&resp)
@@ -148,12 +154,15 @@ fn request(plugin_name: &str, payload: &str, timeout: Duration) -> Result<Reply,
     }
 }
 
-/// 宿主 -6 错误消息分类：hub 等待响应超时的错误串含英文 "timeout"
-/// （`consumer request timeout after {..}`），映射 Reply::Timeout——
-/// 指令已入队（桌宠收到 payload 那一刻入队），挂起语义成立；其余
-/// （无连接 / 链路丢失 / 未注册名）映射 Unreachable。
+/// 宿主 -6 错误消息分类。前缀精确分诊：**只有** hub 等待应答超时
+/// （`consumer request timeout after {..}`，帧已入队、桌宠没在限时内应答）
+/// 映射 Reply::Timeout——挂起语义成立。hub 投递失败（`consumer send failed:
+/// send queue backlog timeout after 3s ...`，send_bounded 拒绝、**帧从未
+/// 入队**）的文案自带 "timeout" 字样，曾被子串匹配误判成 Timeout，把「没送
+/// 到」谎报成「已入队在等」（BUG-20261230-005）——现在连同 `send queue
+/// stopped` 一起落 Unreachable（工具面如实报「连不上桌宠」并 kick）。
 fn classify_host_error(error: &str) -> Reply {
-    if error.contains("timeout") {
+    if error.starts_with("consumer request timeout") {
         Reply::Timeout
     } else {
         Reply::Unreachable(error.to_string())

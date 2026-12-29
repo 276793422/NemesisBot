@@ -165,6 +165,9 @@ struct FakeInner {
     quit_no_exit: AtomicBool,
     /// 覆盖 state 应答的原始行（None = 标准帧）
     state_line: Mutex<Option<String>>,
+    /// 桥应答延迟（慢宿主回调形态：监督线程会整个卡在里面，
+    /// BUG-20261230-005 停机收尾超时用例）
+    hub_delay: Mutex<Duration>,
     /// 收到的指令（按序，带毫秒时间戳——收进即记录，挂起 / 拒绝不影响）
     commands: Mutex<Vec<(String, u64)>>,
     t0: Instant,
@@ -210,6 +213,7 @@ impl FakePet {
                 link_down: AtomicBool::new(false),
                 quit_no_exit: AtomicBool::new(false),
                 state_line: Mutex::new(None),
+                hub_delay: Mutex::new(Duration::ZERO),
                 commands: Mutex::new(Vec::new()),
                 t0: Instant::now(),
             }),
@@ -265,6 +269,15 @@ impl FakePet {
             .state_line
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = line.map(str::to_string);
+    }
+
+    /// 桥应答延迟（慢宿主回调形态：请求会卡在桥里再应答）
+    pub fn set_hub_delay(&self, delay: Duration) {
+        *self
+            .inner
+            .hub_delay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = delay;
     }
 
     /// 收到的指令（按序；只取指令行，不带时间戳）
@@ -347,6 +360,16 @@ fn serve_via_bridge(route: &str, line: &str) -> (i32, String) {
         return (-6, json!({ "error": ERR_NO_CONNECTION }).to_string());
     };
     let pet = FakePet { inner };
+    // 慢桥形态：应答前先卡指定时长——监督线程会整个停在这个回调里
+    //（BUG-20261230-005 停机收尾超时用例的注入面）
+    let delay = *pet
+        .inner
+        .hub_delay
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !delay.is_zero() {
+        std::thread::sleep(delay);
+    }
     if pet.exit_status() >= 0 || !pet.inner.open.load(Ordering::SeqCst) {
         return (-6, json!({ "error": ERR_NO_CONNECTION }).to_string());
     }

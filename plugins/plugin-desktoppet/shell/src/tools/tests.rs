@@ -508,6 +508,26 @@ fn act_cannot_smuggle_life_or_death_actions() {
 }
 
 #[test]
+fn act_auto_start_routes_as_the_autonomy_switch() {
+    // BUG-20261230-005：act 的 auto_start 是自主模式开关（proto ACT_ACTIONS
+    // 正主），曾被生死闸误当仅面板壳工具拦下，两个来源都到不了桌宠。
+    // 面板来源同样放行——闸只认生死类，不认来源。
+    let rig = running_rig("tools-act-auto-start");
+    let pet = pet(&rig);
+    for ctx in [agent_ctx(), ui_ctx()] {
+        let base = pet.commands().len();
+        let out = run(&rig, TOOL_ACT, json!({"action": "auto_start"}), &ctx)
+            .expect("自主模式开关应路由到桌宠");
+        assert_eq!(out["ok"], true);
+        assert_eq!(
+            commands_after(&pet, base),
+            vec![json!({"action": "auto_start"})]
+        );
+    }
+    assert_eq!(rig.rt.phase(), Phase::Running);
+}
+
+#[test]
 fn panel_can_quit_the_pet() {
     let rig = running_rig("tools-ui-quit");
     let pet = pet(&rig);

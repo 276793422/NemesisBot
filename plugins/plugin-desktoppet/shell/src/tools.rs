@@ -176,17 +176,17 @@ pub fn dispatch(
     if frozen {
         return Err(FROZEN_MESSAGE.to_string());
     }
+    // 仅面板工具的来源闸，清单单一真相源 = [`policy::UI_ONLY_TOOLS`]（此前
+    // 各臂硬编码 require_ui_source，清单无人消费；BUG-20261230-005 的教训
+    // 是同名工具/动作清单混用——闸由清单驱动后，清单里多谁少谁一眼见分晓）
+    if policy::is_ui_only_tool(name) {
+        require_ui_source(ctx, name)?;
+    }
     match name {
         TOOL_QUERY => query(rt, args),
         TOOL_ACT => act(rt, args),
-        TOOL_LAUNCH => {
-            require_ui_source(ctx, TOOL_LAUNCH)?;
-            launch(rt)
-        }
-        TOOL_QUIT => {
-            require_ui_source(ctx, TOOL_QUIT)?;
-            quit(rt)
-        }
+        TOOL_LAUNCH => launch(rt),
+        TOOL_QUIT => quit(rt),
         other => Err(format!("未知工具：{other}")),
     }
 }
@@ -296,8 +296,11 @@ fn act(rt: &Runtime, args: &Value) -> Result<Value, String> {
     let Some(action) = arg_str(args, "action") else {
         return Err("缺少 action（可用动作见工具参数说明）".to_string());
     };
-    // 生死类动作不在工具词表里（proto 会回「未知动作」）——这里给人话
-    if policy::is_ui_only_tool(action) {
+    // 生死类动作不在 act 词表里（proto 会回「未知动作」）——这里给人话。
+    // 只拦 launch / quit：auto_start 在动作词表里是桌宠自主模式开关，与仅
+    // 面板的壳工具 auto_start 同名不同物，拿工具清单拦动作会把它错杀
+    //（BUG-20261230-005）
+    if policy::is_ui_only_act_action(action) {
         return Err(ui_only_message(action));
     }
     // 托管形态下桌宠随网关启停：开机自启没有意义，也不许写

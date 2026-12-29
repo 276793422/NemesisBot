@@ -75,6 +75,41 @@ extern "C" fn unreachable_envelope_request(
 
 extern "C" fn noop_free(_ptr: *mut c_char) {}
 
+/// 记账型 free（配平断言用）
+static FREED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+extern "C" fn counting_free(_ptr: *mut c_char) {
+    FREED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 未知状态码但照常交出应答缓冲的假宿主（真实宿主只回契约码，交出的
+/// 缓冲仍必须归还——谁分配谁释放对状态码不设条件）
+extern "C" fn unknown_code_hands_buffer_request(
+    _name: *const c_char,
+    _payload: *const c_char,
+    _timeout_ms: u32,
+    out: *mut *mut c_char,
+) -> i32 {
+    let c = CString::new(r#"{"error":"x"}"#).unwrap();
+    unsafe { *out = c.into_raw() };
+    -3
+}
+
+/// hub send_bounded 失败信封（帧从未入队；文案自带 "timeout" 字样）
+extern "C" fn backlog_envelope_request(
+    _name: *const c_char,
+    _payload: *const c_char,
+    _timeout_ms: u32,
+    out: *mut *mut c_char,
+) -> i32 {
+    let c = CString::new(
+        json!({"error": "consumer send failed: send queue backlog timeout after 3s (slow/dead client isolation)"}).to_string(),
+    )
+    .unwrap();
+    unsafe { *out = c.into_raw() };
+    -6
+}
+
 /// 记录型假宿主收到的路由名（[`name_recording_request`] 写入）。
 static SEEN_NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -104,6 +139,11 @@ struct Guard;
 impl Guard {
     fn with(request: RequestFn) -> Self {
         install_raw(Some(request), Some(noop_free));
+        Guard
+    }
+
+    fn with_free(request: RequestFn, free: FreeFn) -> Self {
+        install_raw(Some(request), Some(free));
         Guard
     }
 }
@@ -156,6 +196,36 @@ fn request_minus6_other_envelope_maps_to_unreachable() {
     );
 }
 
+#[test]
+fn request_minus6_backlog_envelope_is_unreachable_not_timeout() {
+    // BUG-20261230-005：send_bounded 失败 = 帧从未入队，其积压文案自带
+    // "timeout" 字样——曾被子串匹配误判成 Timeout，把「没送到」谎报成
+    // 「已入队在等」（挂起语义造假）。必须 Unreachable。
+    let _serial = crate::testutil::global_lock();
+    let _g = Guard::with(backlog_envelope_request);
+    let r = request(ANY_NAME, "{\"action\":\"say\"}", Duration::from_secs(1)).unwrap();
+    assert!(
+        matches!(r, Reply::Unreachable(ref e) if e.contains("consumer send failed")),
+        "投递失败信封应映射 Unreachable，实际 {r:?}"
+    );
+}
+
+#[test]
+fn unknown_status_code_still_frees_the_handed_buffer() {
+    // BUG-20261230-005：早退臂（-1/-2/-4/未知码）曾跳过归还——宿主交出的
+    // 应答缓冲按状态码无条件归还（谁分配谁释放不设条件）。
+    let _serial = crate::testutil::global_lock();
+    FREED.store(0, std::sync::atomic::Ordering::SeqCst);
+    let _g = Guard::with_free(unknown_code_hands_buffer_request, counting_free);
+    let r = request(ANY_NAME, "{\"action\":\"state\"}", Duration::from_secs(1));
+    assert!(r.is_err(), "未知状态码应 Err");
+    assert_eq!(
+        FREED.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "宿主交出的缓冲必须被归还"
+    );
+}
+
 /// 回显「不是 JSON」的应答（状态码 0 + 坏载荷）
 extern "C" fn garbage_reply_request(
     _name: *const c_char,
@@ -194,6 +264,17 @@ fn classify_host_error_by_substring() {
     ));
     assert!(matches!(
         classify_host_error("consumer link lost while awaiting response"),
+        Reply::Unreachable(_)
+    ));
+    // 投递失败族（帧从未入队）永不映射 Timeout——积压文案自带 timeout 字样
+    assert!(matches!(
+        classify_host_error(
+            "consumer send failed: send queue backlog timeout after 3s (slow/dead client isolation)"
+        ),
+        Reply::Unreachable(_)
+    ));
+    assert!(matches!(
+        classify_host_error("consumer send failed: send queue stopped"),
         Reply::Unreachable(_)
     ));
     // 中文「超时」不含英文 timeout 字样——不误判（桌面侧超时帧走 -6 才来这）

@@ -176,6 +176,23 @@ fn ui_only_gate_and_blocked_config_key() {
 }
 
 #[test]
+fn act_life_or_death_gate_spares_the_autonomy_switch() {
+    // BUG-20261230-005：act 的生死闸只拦 launch / quit。工具名清单里的
+    // auto_start（随网关自动拉起）与动作词表里的 auto_start（自主模式
+    // 开关）同名不同物，闸必须分清单
+    assert_eq!(UI_ONLY_ACT_ACTIONS, &["launch", "quit"]);
+    assert!(is_ui_only_act_action("launch"));
+    assert!(is_ui_only_act_action("quit"));
+    assert!(!is_ui_only_act_action("auto_start"));
+    assert!(!is_ui_only_act_action("auto_stop"));
+    assert!(!is_ui_only_act_action("say"));
+    assert!(!is_ui_only_act_action(""));
+    // 两份清单分工互证：工具清单的正主不该被动作闸拦，反之亦然
+    assert!(is_ui_only_tool("auto_start"));
+    assert!(!is_ui_only_act_action("auto_start"));
+}
+
+#[test]
 fn auto_launch_phases_are_exactly_the_operational_ones() {
     for phase in Phase::ALL {
         let expect = matches!(

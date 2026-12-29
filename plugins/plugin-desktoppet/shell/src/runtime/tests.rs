@@ -1035,3 +1035,31 @@ fn snapshot_json_is_flat_and_complete() {
     assert!(live["recent"][0]["text"].is_string());
     assert!(live["recent"][0]["age_secs"].is_u64());
 }
+
+#[test]
+fn stop_timeout_then_start_replaces_the_draining_supervisor() {
+    // BUG-20261230-005：监督线程卡在慢宿主回调里时 stop 的有界收尾超时，
+    // Stop 已入队。此前 start 对这个僵尸发 Kick 就答「已在跑」——Kick 排在
+    // Stop 之后会被吞，僵尸退场把 stopped 发布出来，np_start 的「成功」成了
+    // 假话，工具面全部拒答，插件无声死亡。现在走接续重启：join 旧线程后
+    // 起新循环，最终回到 Running。
+    let rig = Rig::with_timing("runtime-zombie-start", fast_timing());
+    rig.start();
+    reaches(&rig, Phase::Running);
+    let pet = Arc::clone(rig.executor.pets().last().expect("应有假桌宠"));
+    pet.set_hub_delay(Duration::from_secs(3));
+    rig.rt.kick();
+    // 等监督线程进入慢回调（event_tick 一拍 + 余量；回调 3 秒 > stop_wait 2 秒，
+    // 剩余回调时长必然吃满 reap 窗口）
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!rig.rt.stop(), "慢回调内 stop 的有界收尾应超时");
+    assert!(rig.rt.start(rig.executor.clone(), true), "接续重启应成功");
+    assert!(
+        rig.wait_phase(Phase::Running, Duration::from_secs(15)),
+        "接续线程应接住旧桌宠回到 Running，实际 {:?}",
+        rig.rt.phase()
+    );
+    assert_eq!(rig.executor.launches(), 1, "接管旧桌宠，不该新拉起");
+    pet.set_hub_delay(Duration::ZERO);
+    assert!(rig.rt.stop(), "撤掉慢桥后停机应有界退出");
+}

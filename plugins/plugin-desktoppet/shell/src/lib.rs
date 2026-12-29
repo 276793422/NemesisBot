@@ -523,7 +523,10 @@ fn estop_autostop(st: &PluginState) {
         logging::info("急停：桌宠工具已冻结（监督器未启动，桌宠进程未动）");
         return;
     };
-    if rt.snapshot().pid.is_none() {
+    // 在场判定按阶段不按进程号（BUG-20261230-005）：挂起形态（锁屏/睡眠）
+    // 下桌宠接管在册但引擎不应答、pid 读不到——人看到桌宠仍在场，auto_stop
+    // 照发（引擎醒来后自见分晓；超时/拒绝都只记日志）。只在未接管阶段跳过。
+    if rt.snapshot().phase != Phase::Running {
         logging::info("急停：桌宠工具已冻结（桌宠当前不在场，桌宠进程未动）");
         return;
     };
