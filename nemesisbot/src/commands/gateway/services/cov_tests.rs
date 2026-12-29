@@ -188,6 +188,7 @@ async fn init_services_full_phase_with_device_and_board_sync_arms() {
         post.agent_adapter.clone(),
         web.channel_manager.clone(), // BUG-20261119-194：Step 14c 延迟 start_all
         10,                          // initial_tool_count 展示用
+        false,                       // 单机（集群未启动）：健康面回环臂（BUG-20261229-018）
         cluster_handoff,
     )
     .await
@@ -348,6 +349,7 @@ async fn init_services_enabled_cluster_bridge_identity_and_asset_persist() {
         post.agent_adapter.clone(),
         web.channel_manager.clone(), // BUG-20261119-194：Step 14c 延迟 start_all
         10,
+        false, // 单机（集群未启动）：健康面回环臂（BUG-20261229-018）
         handoff_src.build(&post),
     )
     .await
@@ -869,6 +871,7 @@ async fn w6_boot_master_cluster_arms_board_review_hooks() {
         post.agent_adapter.clone(),
         web.channel_manager.clone(), // BUG-20261119-194：Step 14c 延迟 start_all
         10,
+        false, // 单机（集群未启动）：健康面回环臂（BUG-20261229-018）
         handoff_src.build(&post),
     )
     .await
@@ -1073,6 +1076,7 @@ async fn channel_start_all_deferred_until_agent_inbound_subscribed() {
         post.agent_adapter.clone(),
         web.channel_manager.clone(),
         10,
+        false, // 单机（集群未启动）：健康面回环臂（BUG-20261229-018）
         cluster_handoff,
     )
     .await

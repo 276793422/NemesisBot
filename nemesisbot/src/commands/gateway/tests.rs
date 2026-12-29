@@ -5529,6 +5529,27 @@ fn test_web_hosts_explicit_host_wins_both_scenarios() {
     assert_eq!(bind, "127.0.0.1", "空白环绕的 host 应 trim");
 }
 
+#[test]
+fn test_health_face_bind_translation_matches_web_doctrine() {
+    // BUG-20261229-018：健康面（gateway.port 监听，/health /ready /live
+    // 零鉴权只读）此前裸绑 cfg.gateway.host——缺省 0.0.0.0:18790 单机
+    // 形态全网卡暴露，绕开 SEC-001 控制面凭据闸（只覆盖 web/websocket）。
+    // 现与 web 面同一翻译纪律，Step 11 消费本函数（调用点双臂信号）。
+    // 出厂模板缺省形态：0.0.0.0 + 单机 → 回环（本修复靶心）。
+    let (bind, display) = health_bind_and_display_hosts("0.0.0.0", false);
+    assert_eq!(bind, "127.0.0.1");
+    assert_eq!(display, "127.0.0.1");
+    // 集群启动形态：如实绑定（远程 /health 探测是显式 opt-in）。
+    let (bind, display) = health_bind_and_display_hosts("0.0.0.0", true);
+    assert_eq!(bind, "0.0.0.0");
+    assert_eq!(display, "127.0.0.1");
+    // 显式 host 恒直通（两个形态一致）。
+    for cluster_starts in [true, false] {
+        let (bind, _) = health_bind_and_display_hosts("192.168.137.1", cluster_starts);
+        assert_eq!(bind, "192.168.137.1");
+    }
+}
+
 #[cfg(all(feature = "board", feature = "cluster"))]
 #[test]
 fn test_advertise_host_unspecified_bind_gets_lan_ip() {
@@ -6712,6 +6733,7 @@ async fn run_runtime_pipeline(
     let handoff = RuntimeHandoff {
         security_plugin: Some(plugin.clone()),
         health_server: health,
+        health_display_host: "127.0.0.1".to_string(),
         cluster_adapter: pa.cluster_adapter.clone(),
         skills_install_gate: None,
         plugin_install_gate: None,

@@ -74,6 +74,10 @@ pub(crate) struct RuntimeHandoff {
     #[cfg(not(feature = "health"))]
     #[allow(dead_code)]
     pub health_server: (),
+    /// 健康面展示地址（翻译后可进地址，BUG-20261229-018）：Step 21 横幅
+    /// 「Gateway started on」行取数源，不再直印 cfg.gateway.host 原文
+    /// （单机形态实际绑定回环，横幅说 0.0.0.0 = 夸大暴露面）。
+    pub health_display_host: String,
     #[cfg(feature = "cluster")]
     pub cluster_adapter: Option<Arc<crate::cluster::cluster_service::ClusterServiceAdapter>>,
     #[cfg(not(feature = "cluster"))]
@@ -375,7 +379,10 @@ pub(crate) async fn run_runtime(
         real_port,
         &cfg.channels.web.auth_token,
         runtime_handoff.enabled_channels.len(),
-        &cfg.gateway.host,
+        // BUG-20261229-018：健康面展示地址（翻译后可进地址），不再直印
+        // cfg.gateway.host 原文（0.0.0.0 不是合法地址栏地址，且单机形态
+        // 实际绑定回环）。
+        &runtime_handoff.health_display_host,
         cfg.gateway.port,
     );
 

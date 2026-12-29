@@ -106,11 +106,12 @@ pub(crate) use self::ctx::GatewayCtx;
 pub(crate) use self::display::select_advertised_lan_ip;
 #[cfg(all(feature = "board", feature = "cluster"))]
 pub(crate) use self::display::{advertise_host_for, select_lan_ip_for_advertisement};
+pub(crate) use self::display::{
+    health_bind_and_display_hosts, print_agent_startup_info, print_gateway_banner,
+    web_bind_and_display_hosts,
+};
 #[cfg(all(feature = "desktop", not(target_os = "android")))]
 pub(crate) use self::display::{open_browser, open_plugin_window};
-pub(crate) use self::display::{
-    print_agent_startup_info, print_gateway_banner, web_bind_and_display_hosts,
-};
 #[cfg(feature = "workflow")]
 pub(crate) use self::migrate::migrate_legacy_workflow_dir;
 pub(crate) use self::post_agent::init_post_agent;
@@ -479,6 +480,10 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
     // 结构体按值传入。
     #[cfg(feature = "cluster")]
     let bridge_cluster_slot = cluster_wiring.bridge_cluster_slot.clone();
+    // BUG-20261229-018：健康面绑定翻译信号——cluster_wiring 按值移入
+    // init_post_agent 前先取值，双臂消费在 init_services 调用点。
+    #[cfg(feature = "cluster")]
+    let cluster_should_start = cluster_wiring.cluster_should_start;
 
     // Phase （计划）：PB-4 Agent 构建（Step 9b/9d + LSP/事件通道/
     // 后台注册表 + SharedResources + AgentLoop + workflow 桥）提取为
@@ -742,7 +747,8 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
     // init_services（gateway/services.rs）——web_server 按可变值（Step 16
     // set_internal_cmd_tx 需 &mut，Step 17 spawn 移入 web 任务，run() 此后
     // 仅持 web_handle 句柄）+ web_bind_host/web_port/bridge_client_launch/
-    // initial_tool_count 按值（下游零消费）+ agent_adapter/web_display_host
+    // initial_tool_count 按值（下游零消费）+ cluster_starts（健康面绑定
+    // 翻译信号，BUG-20261229-018）+ agent_adapter/web_display_host
     // 克隆（Step 18/19/24 仍消费原对象；agent_loop 非本块消费不入参）
     // + channel_manager 克隆（BUG-20261119-194：Step 14c 延迟 start_all）
     // + cluster 三件经 ClusterHandoff（无门结构体+@cluster
@@ -758,6 +764,13 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
     };
     #[cfg(not(feature = "cluster"))]
     let cluster_handoff = ClusterHandoff {};
+    // 健康面绑定翻译信号（BUG-20261229-018）：集群启动形态=bind_all
+    // 臂，其余（含 @not(cluster) 构建）= 单机回环臂，与 init_web 的
+    // web_cluster_starts 同源同款双臂。
+    #[cfg(feature = "cluster")]
+    let cluster_starts = cluster_should_start;
+    #[cfg(not(feature = "cluster"))]
+    let cluster_starts = false;
     let services_wiring = init_services(
         &ctx,
         web_server,
@@ -770,6 +783,7 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
         // （agent 订阅之后）执行，不再于 init_web 内即时启动。
         web_wiring.channel_manager.clone(),
         initial_tool_count,
+        cluster_starts,
         cluster_handoff,
     )
     .await?;
@@ -777,6 +791,7 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
     // set_ready 在 @health 门内；internal_cmd_rx 被 Step 19 泵 move）。
     #[cfg(feature = "health")]
     let health_server = services_wiring.health_server;
+    let health_display_host = services_wiring.health_display_host;
     let svc_mgr = services_wiring.svc_mgr;
     let web_handle = services_wiring.web_handle;
     let web_session_manager = services_wiring.web_session_manager;
@@ -818,6 +833,8 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
     let runtime_handoff = RuntimeHandoff {
         security_plugin: security_slot,
         health_server: health_slot,
+        // 健康面展示地址（BUG-20261229-018）：banner 行取数源。
+        health_display_host,
         cluster_adapter: cluster_slot,
         skills_install_gate: skills_gate_slot,
         plugin_install_gate: plugin_gate_slot,

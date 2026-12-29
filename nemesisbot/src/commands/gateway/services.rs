@@ -69,6 +69,9 @@ pub(crate) struct ClusterHandoff {
 pub(crate) struct ServicesWiring {
     #[cfg(feature = "health")]
     pub health_server: Arc<nemesis_health::server::HealthServer>,
+    /// 健康面展示地址（翻译后可进地址，BUG-20261229-018）：banner
+    /// 「Gateway started on」行取数源，不再直印 cfg.gateway.host 原文。
+    pub health_display_host: String,
     pub svc_mgr: Arc<nemesis_services::ServiceManager>,
     pub web_handle: tokio::task::JoinHandle<()>,
     /// WS 会话管理器句柄：Step 24 在 turn drain 结束后显式调用 `shutdown().await`，
@@ -79,7 +82,10 @@ pub(crate) struct ServicesWiring {
 }
 
 /// Step 11–17 服务族装配（计划）。
-#[cfg_attr(not(feature = "cluster"), allow(unused_variables))]
+#[cfg_attr(
+    any(not(feature = "cluster"), not(feature = "health")),
+    allow(unused_variables)
+)]
 pub(crate) async fn init_services(
     ctx: &GatewayCtx,
     mut web_server: nemesis_web::server::WebServer,
@@ -95,6 +101,9 @@ pub(crate) async fn init_services(
     // 先推进使丢失不可重拉）。
     channel_manager: Arc<nemesis_channels::manager::ChannelManager>,
     initial_tool_count: usize,
+    // 集群启动形态信号（= ClusterWiring.cluster_should_start，@not(cluster)
+    // 构建恒 false）：健康面绑定翻译的 bind_all 臂（BUG-20261229-018）。
+    cluster_starts: bool,
     cluster_handoff: ClusterHandoff,
 ) -> Result<ServicesWiring> {
     // ctx 影子重绑（同款）：门控取各名字在本函数内的实际消费门。
@@ -117,19 +126,23 @@ pub(crate) async fn init_services(
     #[cfg(all(feature = "board", feature = "cluster"))]
     let cluster_arc_ref = cluster_handoff.cluster_arc_ref;
     // Step 11: Create HealthServer
+    // BUG-20261229-018：健康面绑定走与 web 面同款翻译（单机回环、集群
+    // 启动如实绑定），不再裸绑 cfg.gateway.host 缺省 0.0.0.0 零鉴权暴露。
+    let (health_bind_host, health_display_host) =
+        super::health_bind_and_display_hosts(&cfg.gateway.host, cluster_starts);
     #[cfg(feature = "health")]
     let health_server = {
         let health_port = cfg.gateway.port;
         let health_config = nemesis_health::server::HealthServerConfig {
-            listen_addr: format!("{}:{}", &cfg.gateway.host, health_port),
+            listen_addr: format!("{}:{}", health_bind_host, health_port),
             version: Some(crate::common::VERSION_INFO.version.to_string()),
         };
         Arc::new(nemesis_health::server::HealthServer::new(health_config))
     };
     #[cfg(feature = "health")]
     info!(
-        "[Gateway] Health server created for {}:{}",
-        &cfg.gateway.host, cfg.gateway.port
+        "[Gateway] Health server bind {}:{}",
+        health_bind_host, cfg.gateway.port
     );
 
     // Step 12: Create HeartbeatService
@@ -1311,12 +1324,13 @@ pub(crate) async fn init_services(
     // via start_services() → services.health.start(). No separate spawn needed here.
     info!(
         "[Gateway] Health server will be started by bot service on {}:{}",
-        &cfg.gateway.host, cfg.gateway.port
+        health_display_host, cfg.gateway.port
     );
 
     Ok(ServicesWiring {
         #[cfg(feature = "health")]
         health_server,
+        health_display_host,
         svc_mgr,
         web_handle,
         web_session_manager,

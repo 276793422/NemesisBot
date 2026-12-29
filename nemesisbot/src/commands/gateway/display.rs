@@ -207,6 +207,17 @@ pub(crate) fn web_bind_and_display_hosts(configured: &str, bind_all: bool) -> (S
     }
 }
 
+/// 健康面（`gateway.port` 监听，/health /ready /live 零鉴权只读）的
+/// 绑定/展示地址。BUG-20261229-018：此前裸绑 `cfg.gateway.host`（缺省
+/// 0.0.0.0:18790），单机形态在 SEC-001 控制面凭据闸（只覆盖
+/// web/websocket 两面）之外无谓暴露全网卡。现与 web 面同一翻译纪律：
+/// 单机收进回环，集群启动形态维持如实绑定（远程 /health 探测是集群
+/// 部署的显式 opt-in）。`gateway.host`/`gateway.port` 仍是健康面自己的
+/// 键，不借用 channels.web.host 语义。
+pub(crate) fn health_bind_and_display_hosts(configured: &str, bind_all: bool) -> (String, String) {
+    web_bind_and_display_hosts(configured, bind_all)
+}
+
 /// 对外资产基址 host 选择——只在 socket **真实监听所有网卡**（绑定
 /// unspecified 地址）时才广告 LAN IP（此时跨机可达为真，与 cluster 节点
 /// 注册挑 announce 地址同策略）；绑定回环或具体网卡时如实广告实际绑定
