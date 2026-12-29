@@ -114,7 +114,10 @@ pub fn generate_clamd_config(cfg: &DaemonConfig) -> Result<(), String> {
     }
 
     let content = lines.join("\n") + "\n";
-    fs::write(&cfg.config_file, content).map_err(|e| format!("write clamd.conf: {}", e))?;
+    // BUG-20261229-009 同族收编：裸 fs::write 撕裂=clamd 起不来（扫描链诚实失败），
+    // 走全仓唯一原子写 helper。
+    nemesis_utils::write_file_atomic(&cfg.config_file, content.as_bytes(), 0o644)
+        .map_err(|e| format!("write clamd.conf: {}", e))?;
 
     Ok(())
 }
@@ -159,7 +162,8 @@ pub fn generate_freshclam_config(
     }
 
     let content = lines.join("\n") + "\n";
-    fs::write(config_file, content).map_err(|e| format!("write freshclam.conf: {}", e))?;
+    nemesis_utils::write_file_atomic(config_file, content.as_bytes(), 0o644)
+        .map_err(|e| format!("write freshclam.conf: {}", e))?;
 
     Ok(())
 }

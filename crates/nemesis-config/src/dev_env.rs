@@ -824,35 +824,14 @@ pub fn save_dev_env_config(path: &Path, cfg: &DevEnvConfig) -> Result<(), String
 /// 已持锁状态下写盘（供启动自检等「读-改-写」原子事务复用）。
 pub fn save_dev_env_config_unlocked(path: &Path, cfg: &DevEnvConfig) -> Result<(), String> {
     validate_dev_env_config(cfg)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("创建配置目录失败 ({}): {e}", parent.display()))?;
-    }
     let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, json.as_bytes())
-        .map_err(|e| format!("写入临时文件失败 ({}): {e}", tmp.display()))?;
-    // Windows 上 rename 覆盖已有目标前先确保替换兼容：std::fs::rename 在 Windows
-    // 底层调用 MoveFileExW(MOVEFILE_REPLACE_EXISTING)，若遇短暂占用做一次 remove+rename 兜底。
-    if let Err(first_err) = std::fs::rename(&tmp, path) {
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-            if let Err(second_err) = std::fs::rename(&tmp, path) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(format!(
-                    "原子替换配置文件失败 ({}): {first_err} / {second_err}",
-                    path.display()
-                ));
-            }
-        } else {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!(
-                "原子替换配置文件失败 ({}): {first_err}",
-                path.display()
-            ));
-        }
-    }
-    Ok(())
+    // BUG-20261229-009：委托全仓唯一原子写 helper——此前自制 tmp+rename 的
+    // rename 失败臂 remove_file(path)+二试兜底，目标被 AV/索引器占用时
+    // 双败 = 旧好配置被删且无回滚（load 侧静默回落 default=设置丢失），
+    // 且缺 sync_all；helper 语义为失败原件不动 + sync_all 先于 rename +
+    // pid+序数唯一临时名（ symlink 保链/canonicalize 家族修复同源继承）。
+    nemesis_utils::write_file_atomic(&path.to_string_lossy(), json.as_bytes(), 0o644)
+        .map_err(|e| format!("原子写入配置失败 ({}): {e}", path.display()))
 }
 
 // BUG-20261229-005：存在性探针三态 sticky——metadata Ok/NotFound 落定并

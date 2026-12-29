@@ -530,19 +530,16 @@ async fn run_eval(
     // 删除 → box_root 残留。等 box_root 消失（上限 15s；超时 WARN 放行，
     // 不让清理卡死主流程——SbieSvc 卡 registry hive 时由 close_temp 的重试兜）。
     wait_box_deleted(&eval_box_root, std::time::Duration::from_secs(15));
-    // ini 还原走 tmp+rename 原子写（save_rules 同款）。直接 fs::write
-    // 在写一半断电/崩溃时撕裂**全局** Sandboxie.ini——殃及 NemesisBox 主
-    // 沙盒，不只是 eval。
-    let ini_restore = (|| -> Result<()> {
-        let ini_path = sandbox_root.join("Sandboxie.ini");
-        let tmp_path = sandbox_root.join("Sandboxie.ini.tmp");
-        std::fs::write(&tmp_path, &ini_backup)
-            .with_context(|| format!("write ini tmp {}", tmp_path.display()))?;
-        std::fs::rename(&tmp_path, &ini_path).with_context(|| {
-            let _ = nemesis_utils::fsutil::remove_file_resilient(&tmp_path);
-            format!("atomic-replace {}", ini_path.display())
-        })
-    })()
+    // ini 还原走全仓唯一原子写 helper（BUG-20261229-009 同族收编：此前
+    // 自制固定临时名 tmp+rename 无 sync_all）。直接 fs::write 在写一半
+    // 断电/崩溃时撕裂**全局** Sandboxie.ini——殃及 NemesisBox 主沙盒，
+    // 不只是 eval。
+    let ini_restore = nemesis_utils::write_file_atomic(
+        &sandbox_root.join("Sandboxie.ini").to_string_lossy(),
+        ini_backup.as_bytes(),
+        0o644,
+    )
+    .map_err(anyhow::Error::msg)
     .context("restore Sandboxie.ini after eval");
     if let Err(e) = &ini_restore {
         eprintln!("[eval] WARN: {e:#} (real Sandboxie.ini left dirty — fix manually)");

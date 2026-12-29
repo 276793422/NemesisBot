@@ -317,3 +317,33 @@ fn sticky_path_exists_transient_without_history_is_false() {
         "无历史瞬时失败 = false（保持旧行为，不假放行）"
     );
 }
+
+#[test]
+fn save_failure_keeps_target_and_leaves_no_tmp_residue() {
+    // BUG-20261229-009 回归钉：失败臂不得动目标本体（旧自制实现
+    // remove_file(path)+二试兜底双败=配置消失）、临时文件零残留。
+    let dir = tempfile::tempdir().unwrap();
+    // 目标路径本身是目录 → helper 的 rename(tmp→target) 必败（两平台：
+    // Windows Access Denied / Unix EISDIR/ENOTDIR）。
+    let target = dir.path().join("config.dev_env.json");
+    std::fs::create_dir_all(&target).unwrap();
+
+    let err = save_dev_env_config(&target, &DevEnvConfig::default())
+        .expect_err("save onto a directory path must fail");
+    assert!(
+        err.contains("原子写入配置失败"),
+        "失败必须诚实带路径上下文: {err}"
+    );
+
+    // 目标本体原样保留（目录仍在，未被顶替/删除）。
+    assert!(target.is_dir(), "失败后目标本体必须原样保留");
+
+    // 无 .tmp-* 残留（helper 失败清理臂）。
+    let residue: Vec<std::path::PathBuf> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+        .map(|e| e.path())
+        .collect();
+    assert!(residue.is_empty(), "失败后不得残留临时文件: {residue:?}");
+}
