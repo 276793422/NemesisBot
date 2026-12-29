@@ -864,3 +864,42 @@ describe('URL 与路径识别边界（2026-12-28 撕裂修复）', () => {
     expect(html).not.toContain('href=')
   })
 })
+
+// ---- ReDoS 防线（BUG-20261229-012：回溯型扫描的超长无分隔 run 诚实跳过）----
+// 行为钉（不测墙钟——CI 计时必抖）：run 闸 trip ⇒ 节点不成链且文本原样；
+// 闸不 trip ⇒ 合法路径照常成链。复杂度证据（node 实测，exact 4×/倍增）在
+// docs/BUG_FIX/BUG-20261229-012。
+describe('renderMarkdownHtml ReDoS 防线（BUG-20261229-012）', () => {
+  const paths = (html: string) => [...html.matchAll(/data-path="([^"]*)"/g)].map((m) => m[1])
+
+  it('超长无分隔 run（>512）节点整段诚实跳过：不成链、文本原样保留', () => {
+    const html = renderMarkdownHtml('x'.repeat(2000) + ' docs/总结.md', { breaks: true })
+    expect(html).not.toContain('<a')
+    expect(html).toContain('docs/总结.md')
+  })
+
+  it('超长 CJK run 同样跳过（中文退化重复输出是本项目高概率触发面）', () => {
+    // 裸名 token 用 ASCII（arm3 字符类如此）：无 run 闸时 report.md 本应成链，
+    // 闸 trip 后整节点诚实跳过。
+    const html = renderMarkdownHtml('重'.repeat(2000) + ' report.md', { breaks: true })
+    expect(paths(html)).toEqual([])
+    expect(html).toContain('report.md')
+  })
+
+  it('run ≤ 上限的合法路径照常成链（边界不误伤）', () => {
+    const html = renderMarkdownHtml('a'.repeat(511) + ' docs/总结.md', { breaks: true })
+    expect(paths(html)).toEqual(['docs/总结.md'])
+  })
+
+  it('超长 run 节点内的 URL（行内代码形态，autolink 不接手）同样诚实跳过', () => {
+    const html = renderMarkdownHtml('`https://example.com/' + 'y'.repeat(2000) + '`')
+    expect(html).not.toContain('href=')
+    expect(html).toContain('example.com')
+  })
+
+  it('超长混合词头（标点打断 run 不打断词）回走封顶：保守不成链、文本保留', () => {
+    const html = renderMarkdownHtml('中文，'.repeat(200) + '~/a.md')
+    expect(paths(html)).toEqual([])
+    expect(html).toContain('a.md')
+  })
+})

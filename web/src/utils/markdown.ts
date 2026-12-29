@@ -226,8 +226,13 @@ const PATH_TOKEN_RE = new RegExp(
     `|[\\w@.-]+\\.(?:${LINKABLE_EXTS})\\b`,
   'g',
 )
-/// 无 g 副本（快速预判——/g 正则 .test 有 lastIndex 状态，不能复用）。
-const PATH_TOKEN_TEST_RE = new RegExp(PATH_TOKEN_RE.source)
+/// BUG-20261229-012：路径预筛改**线性必要条件超集**——PATH_TOKEN_RE 自身的
+/// arm2/arm3 是嵌套量词回溯形态，在超长无分隔 run 上整体 O(run²)，不能拿
+/// 整段正则做预筛。线性超集：arm2 命中必有 SEG+分隔符+SEG 邻接三字符窗；
+/// arm3 命中必有 `.扩展名`（白名单扩展名全字母起头）；arm1（盘符）必有
+/// `:` 后随分隔符，由 URLISH_CANDIDATE_TEST_RE 覆盖。超集放行的假阳性交给
+/// computeLinkSpans 自然落空，不会漏。
+const PATH_LINEAR_TEST_RE = new RegExp(`${SEG}[\\\\/]${SEG}|\\.[A-Za-z]`)
 
 /// host:port 起头（`localhost:8080/`、`127.0.0.1:8000/`、`[::1]:8080/`）：
 /// 无 scheme 的开发地址同样不是本地路径（端口 2–5 位，后随分隔符）。
@@ -250,12 +255,50 @@ const URLISH_SPAN_RE = new RegExp(
 /// （`[A-Za-z0-9+.-]+:`）在超长无分隔字母数字串上每个起点都要回溯到串尾，
 /// 整体 O(n²)；这里锚在冒号上（每个冒号 O(1)）——URL 结构段的冒号必随分隔符
 /// （scheme 形态）或 2–5 位端口 + 分隔符（host:port 形态），是必要条件的超集：
-/// 预筛放行的假阳性交给整段扫描自然落空，不会漏。
+/// 预筛放行的假阳性交给整段扫描自然落空，不会漏。预筛自身线性，但放行内容
+/// 的**整段扫描仍是回溯型**——超长 run 的扫描成本由下方 run 长度闸统一封顶
+/// （BUG-20261229-012）。
 const URLISH_CANDIDATE_TEST_RE = /:(?=[\\/])|:(?=\d{2,5}(?=[\\/]))/
 /// token 起头的 URL 结构形态（isLinkablePath 的纵深防线，同源定义）。
 const URLISH_HEAD_TEST_RE = new RegExp(
   `^(?:(?:[A-Za-z][A-Za-z0-9+.-]+:)[\\\\/]|${HOST_PORT_PREFIX})`,
 )
+
+/// BUG-20261229-012：单 run 长度硬上限。回溯型扫描（PATH_TOKEN_RE 的
+/// SEG+ 臂、URLISH_SPAN_RE 的 scheme 臂）在超长无分隔 run 上每个起点都要
+/// 回溯到串尾 → O(run²)，实测 40000 字符 run ≈ 2.6s 主线程冻结（退化 LLM
+/// 重复输出 / 恶意粘贴 / 分享页均可触达）。run 字符集 = 各回溯臂量词字符类
+/// 的并集（\w + CJK 表意两段 + @ . - +）——闸不 trip ⇒ 每个回溯 run ≤ 上限
+/// ⇒ 扫描整体 O(n×512) 线性有界；闸 trip ⇒ 该文本节点整段诚实跳过（不成
+/// 链，文本原样保留）。512 = 2× NTFS 单段 255 上限，真实路径永不误伤。
+const MAX_TOKEN_RUN = 512
+
+/// 线性 run 扫描（charCodeAt 单趟 O(n)）：连续落入回溯字符类的 run 超上限
+/// 即真。computeLinkSpans 入口与 linkifyFilePaths 逐节点预检共用。
+function hasOverlongRun(text: string): boolean {
+  let run = 0
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    const inClass =
+      (c >= 48 && c <= 57) || // 0-9
+      (c >= 65 && c <= 90) || // A-Z
+      (c >= 97 && c <= 122) || // a-z
+      c === 95 || // _
+      c === 46 || // .
+      c === 45 || // -
+      c === 43 || // +
+      c === 64 || // @
+      (c >= 0x3400 && c <= 0x4dbf) || // CJK 扩展 A
+      (c >= 0x4e00 && c <= 0x9fff) // CJK 统一表意
+    if (inClass) {
+      run++
+      if (run > MAX_TOKEN_RUN) return true
+    } else {
+      run = 0
+    }
+  }
+  return false
+}
 
 /// 尾部标点裁剪：贪婪匹配会把句尾 `。` `）` `)` 等吞进 token，成链前剥掉。
 const TRAILING_PUNCT_RE = /[.,;:!?)\]}>'"`、。，；：！？）】》」』]+$/
@@ -297,18 +340,19 @@ const BRACKET_CLOSE_TO_OPEN: Record<string, string> = {
   '』': '『',
 }
 
-function countChar(s: string, ch: string): number {
-  let n = 0
-  for (const c of s) if (c === ch) n++
-  return n
-}
-
 function trimUrlToken(raw: string): string {
   let t = raw.replace(TRAILING_PUNCT_RE, '')
+  // BUG-20261229-012：括号计数一次成形、追加时增量维护——原逐轮回扫全量
+  // countChar 是 O(t²) 形态（超长括号串 URL token 可拖秒级），语义不变。
+  const counts = new Map<string, number>()
+  for (const c of t) counts.set(c, (counts.get(c) ?? 0) + 1)
   while (t.length < raw.length) {
-    const open = BRACKET_CLOSE_TO_OPEN[raw[t.length]]
-    if (open !== undefined && countChar(t, open) > countChar(t, raw[t.length])) t += raw[t.length]
-    else break
+    const close = raw[t.length]
+    const open = BRACKET_CLOSE_TO_OPEN[close]
+    if (open === undefined) break
+    if ((counts.get(open) ?? 0) <= (counts.get(close) ?? 0)) break
+    t += close
+    counts.set(close, (counts.get(close) ?? 0) + 1)
   }
   return t
 }
@@ -334,8 +378,15 @@ function isAbsoluteHeadTail(seg: string, localAt: number): boolean {
   if (localAt === 0) return false
   const prev = seg[localAt - 1]
   if (prev !== '/' && prev !== '\\') return false
+  // BUG-20261229-012：回走距离硬上限——标点/全角字符打断 run 但不打断词，
+  // run 闸管不到超长词头；逐 token 无界回走是二次方形态。超限看不到词头 =
+  // 无法证实「非绝对词头」，保守按丢头尾巴处理（不成链，文本原样保留）。
   let s = localAt - 1
-  while (s > 0 && !/\s/.test(seg[s - 1])) s--
+  let steps = 0
+  while (s > 0 && !/\s/.test(seg[s - 1])) {
+    s--
+    if (++steps > MAX_TOKEN_RUN) return true
+  }
   return /^(?:[\\/]|~[\\/])/.test(seg.slice(s, localAt))
 }
 
@@ -348,6 +399,10 @@ function isAbsoluteHeadTail(seg: string, localAt: number): boolean {
  * 2. 剩余 gap 内路径 token → path span（丢头尾巴不成链）。
  */
 function computeLinkSpans(text: string): LinkSpan[] {
+  // BUG-20261229-012：超长 run 文本整段诚实跳过——两类回溯型扫描（URL 结构
+  // 段整段 + gap 内路径臂）在此封顶为线性有界；spans 为空 ⇒ replaceTokensIn
+  // 原样保留文本节点。
+  if (hasOverlongRun(text)) return []
   const spans: LinkSpan[] = []
   const taken: Array<[number, number]> = []
   for (const m of text.matchAll(URLISH_SPAN_RE)) {
@@ -458,7 +513,7 @@ function replaceTokensIn(node: Text): void {
  * 代码包路径，URL 与路径同待遇可点击）。
  */
 export function linkifyFilePaths(html: string): string {
-  if (!PATH_TOKEN_TEST_RE.test(html) && !URLISH_CANDIDATE_TEST_RE.test(html)) return html
+  if (!PATH_LINEAR_TEST_RE.test(html) && !URLISH_CANDIDATE_TEST_RE.test(html)) return html
   const holder = document.createElement('div')
   holder.innerHTML = html // 已过 DOMPurify，安全
   const walker = document.createTreeWalker(holder, NodeFilter.SHOW_TEXT)
@@ -472,7 +527,10 @@ export function linkifyFilePaths(html: string): string {
     // 视觉上凭空消失。SVG 图（模型常画流程图/架构图）内的路径字样保留原
     // 文本最诚实；SVG 内链接收编归 normalizeAnchors 的命名空间安全臂。
     if (parent.namespaceURI && parent.namespaceURI !== 'http://www.w3.org/1999/xhtml') continue
-    if (PATH_TOKEN_TEST_RE.test(t.data) || URLISH_CANDIDATE_TEST_RE.test(t.data)) targets.push(t)
+    // BUG-20261229-012：超长 run 节点整段诚实跳过（run 闸先于一切回溯型
+    // 预筛/扫描；computeLinkSpans 入口同闸兜底双保险）。
+    if (hasOverlongRun(t.data)) continue
+    if (PATH_LINEAR_TEST_RE.test(t.data) || URLISH_CANDIDATE_TEST_RE.test(t.data)) targets.push(t)
   }
   for (const t of targets) replaceTokensIn(t)
   return holder.innerHTML
