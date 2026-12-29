@@ -467,6 +467,28 @@ async fn create_without_schedule_and_with_cron() {
     assert!(err.contains("互斥"), "unexpected: {err}");
 }
 
+// BUG-20261229-016：显式 delay_secs=0 直达真相源 loud 拒（旧 .filter 静默折叠成「未排程」）。
+#[tokio::test]
+async fn create_zero_delay_is_loud_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let loops = dir.path().join("loops");
+    std::fs::create_dir_all(&loops).unwrap();
+    let t = tool(&loops);
+    let err = t
+        .execute(
+            r#"{"action": "create", "goal": "零延迟", "budget_turns": 1, "delay_secs": 0}"#,
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("大于 0"), "unexpected: {err}");
+    // 未落盘（拒绝先于创建）。
+    assert!(
+        load_loop(&loops, "L1").unwrap().is_none(),
+        "拒绝的 create 不应落盘"
+    );
+}
+
 // ── pause（新增）───────────────────────────────────────────────────
 
 #[tokio::test]

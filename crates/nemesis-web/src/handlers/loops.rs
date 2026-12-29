@@ -231,15 +231,10 @@ impl ModuleHandler for LoopsHandler {
                     // 单一真相源（CLI loops create 同款形态）；都不给 = 等 agent
                     // 自配速（旧行为不变）。
                     {
-                        let delay_secs = data
-                            .get("delay_secs")
-                            .and_then(|v| v.as_u64())
-                            .filter(|d| *d > 0);
-                        let cron_expr = data
-                            .get("cron")
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
+                        // 显式非法值（delay_secs=0 / cron 空串）直达真相源 loud 拒，
+                        // 不静默折叠成「未给」（BUG-20261229-016）。
+                        let delay_secs = data.get("delay_secs").and_then(|v| v.as_u64());
+                        let cron_expr = data.get("cron").and_then(|v| v.as_str()).map(str::trim);
                         if delay_secs.is_some() || cron_expr.is_some() {
                             let (wake, cron_set) =
                                 nemesis_loop::compute_next_wake(ts, delay_secs, cron_expr)

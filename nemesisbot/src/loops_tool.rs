@@ -194,7 +194,9 @@ fn resolve_schedule(
     parsed: &serde_json::Value,
     ts: i64,
 ) -> Result<Option<(Option<i64>, Option<String>)>, String> {
-    let delay = opt_u64(parsed, "delay_secs").filter(|d| *d > 0);
+    // 显式非法值（delay_secs=0）直达真相源 loud 拒，不静默折叠成「未给」，
+    // 与 wakeup 面同口径（BUG-20261229-016）。
+    let delay = opt_u64(parsed, "delay_secs");
     let cron = opt_str(parsed, "cron").map(String::from);
     if delay.is_none() && cron.is_none() {
         return Ok(None);

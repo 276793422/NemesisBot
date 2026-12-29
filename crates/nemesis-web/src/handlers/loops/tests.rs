@@ -558,6 +558,50 @@ async fn create_invalid_cron_is_loud_error() {
     assert!(err.contains("排程无效"), "unexpected: {err}");
 }
 
+// BUG-20261229-016：显式非法排程值 loud 拒，不静默折叠成「未给」。
+#[tokio::test]
+async fn create_zero_delay_is_loud_error() {
+    let home = tempfile::tempdir().unwrap();
+    let _g = isolate(home.path(), SESSION_KEY);
+    let ctx = make_ctx(home.path());
+    let err = LoopsHandler
+        .handle_cmd(
+            "create",
+            Some(serde_json::json!({
+                "goal": "零延迟",
+                "session_id": "bench-loop-a",
+                "delay_secs": 0,
+            })),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("排程无效") && err.contains("大于 0"),
+        "unexpected: {err}"
+    );
+}
+
+#[tokio::test]
+async fn create_empty_cron_is_loud_error() {
+    let home = tempfile::tempdir().unwrap();
+    let _g = isolate(home.path(), SESSION_KEY);
+    let ctx = make_ctx(home.path());
+    let err = LoopsHandler
+        .handle_cmd(
+            "create",
+            Some(serde_json::json!({
+                "goal": "空 cron",
+                "session_id": "bench-loop-a",
+                "cron": "   ",
+            })),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("排程无效"), "unexpected: {err}");
+}
+
 #[tokio::test]
 async fn create_without_schedule_keeps_legacy_behavior() {
     let home = tempfile::tempdir().unwrap();
