@@ -825,4 +825,34 @@ mod voice_extra_tests {
         // 键缺席回落 default
         assert_eq!(speaker_id_or(None, 45), 45);
     }
+
+    /// BUG-20261230-003 回归锁：tts 长度闸按字符计。修复前 `text.len()`
+    /// 按字节判（CJK 3B/字），400 个汉字（1200 字节）在宣传上限 1/3 处被
+    /// 误拒——报错文案与上游 split_for_tts 的 max_chars 语义均为字符。
+    #[tokio::test]
+    async fn tts_length_gate_counts_characters_not_bytes() {
+        let h = VoiceHandler::new();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = make_ctx(&dir);
+        // 400 个汉字 = 400 字符但 1200 字节：过闸（后续因无语音运行时诚实失败，
+        // 但失败信息绝不是 too long）
+        let cjk_under: String = "你好世界，测试播报。".repeat(40);
+        assert_eq!(cjk_under.chars().count(), 400);
+        assert_eq!(cjk_under.len(), 1200);
+        let err = h
+            .handle_cmd("tts", Some(serde_json::json!({ "text": cjk_under })), &ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            !err.contains("too long"),
+            "400 字符必须过闸（修复前 1200 字节误拒）: {err}"
+        );
+        // 1001 个汉字 = 1001 字符 3003 字节：字符超限必拒（字节口径下 334 字即拒）
+        let cjk_over: String = "你".repeat(1001);
+        let err = h
+            .handle_cmd("tts", Some(serde_json::json!({ "text": cjk_over })), &ctx)
+            .await
+            .unwrap_err();
+        assert!(err.contains("too long"), "1001 字符必须拒: {err}");
+    }
 }

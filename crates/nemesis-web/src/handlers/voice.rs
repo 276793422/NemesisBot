@@ -1751,7 +1751,8 @@ impl VoiceHandler {
         if text.trim().is_empty() {
             return Err("text cannot be empty".to_string());
         }
-        if text.len() > 1000 {
+        // BUG-20261230-003：上限按 chars 计（报错文案与上游 split_for_tts 的 max_chars 语义同为字符）
+        if text.chars().count() > 1000 {
             return Err("text too long (max 1000 characters)".to_string());
         }
 
