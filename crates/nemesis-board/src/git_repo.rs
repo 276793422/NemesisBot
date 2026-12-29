@@ -150,22 +150,50 @@ fn validate_rel_path(rel: &str) -> Result<PathBuf, String> {
 /// 内容首 commit（`.gitignore` 生效——投影文件不进库）。返回是否新建仓库。
 pub fn ensure_repo(root: &Path) -> Result<bool, String> {
     let fresh = !root.join(".git").exists();
-    let repo = if fresh {
-        Repository::init(root).map_err(|e| format!("init 项目仓库 {} 失败: {e}", root.display()))?
-    } else {
-        Repository::open(root).map_err(|e| format!("打开项目仓库 {} 失败: {e}", root.display()))?
-    };
     // 档案仓库钉死本地配置：基线/变更集契约是**字节精确**（sha256/size 双
     // 对账），而机器全局 gitconfig 的 `core.autocrlf` 会经 add/checkout 过滤
     // 器改写行尾（本机 autocrlf=true 实测把 LF 顶成 CRLF）——本地显式 false
     // 压住（幂等，每次 ensure 都写；local 层优先级压过 system/global）。
-    let mut cfg = repo.config().map_err(|e| format!("读仓库配置失败: {e}"))?;
-    cfg.set_bool("core.autocrlf", false)
-        .map_err(|e| format!("钉 core.autocrlf=false 失败: {e}"))?;
+    let pin_autocrlf = |repo: &Repository| -> Result<(), String> {
+        let mut cfg = repo.config().map_err(|e| format!("读仓库配置失败: {e}"))?;
+        cfg.set_bool("core.autocrlf", false)
+            .map_err(|e| format!("钉 core.autocrlf=false 失败: {e}"))
+    };
     if fresh {
-        commit_worktree_in(&repo, "init: 项目档案基线（nemesis-board 自动建档）")?;
-        return Ok(true);
+        // BUG-20261229-019：fresh 臂任一步失败必须回滚本调用刚创建的半成品
+        // .git（零 commit），否则下次调用 fresh 闸把半成品当「已有仓库」
+        // 永久跳过首 commit——基线永远缺席且无任何报错信号。闭包让 git2
+        // 句柄先 drop（Windows 句柄不释放删除必失败）。
+        let outcome = (|| -> Result<(), String> {
+            let repo = Repository::init(root)
+                .map_err(|e| format!("init 项目仓库 {} 失败: {e}", root.display()))?;
+            pin_autocrlf(&repo)?;
+            commit_worktree_in(&repo, "init: 项目档案基线（nemesis-board 自动建档）").map(|_| ())
+        })();
+        return match outcome {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                let git_dir = root.join(".git");
+                let rolled = match nemesis_utils::fsutil::remove_dir_all_retry(&git_dir) {
+                    Ok(()) => "已回滚",
+                    Err(we) => {
+                        tracing::warn!(
+                            "[BoardGitRepo] 半成品 .git 回滚删除失败 {}: {we}——请手动删除后重试",
+                            git_dir.display()
+                        );
+                        "未回滚（删除失败）"
+                    }
+                };
+                Err(format!(
+                    "{e}；本次新建的半成品 .git {rolled}，修复目录内容问题（如 \
+                     Windows 保留名文件/文件占用）后重试可重建基线"
+                ))
+            }
+        };
     }
+    let repo =
+        Repository::open(root).map_err(|e| format!("打开项目仓库 {} 失败: {e}", root.display()))?;
+    pin_autocrlf(&repo)?;
     Ok(false)
 }
 

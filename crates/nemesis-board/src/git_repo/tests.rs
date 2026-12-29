@@ -1791,3 +1791,63 @@ fn sync_repo_swaps_stale_origin_to_declared_url() {
     let _ = std::fs::remove_dir_all(&bare_a);
     let _ = std::fs::remove_dir_all(&bare_b);
 }
+
+// ---------------------------------------------------------------------------
+// ensure_repo fresh 臂半成品回滚（BUG-20261229-019）
+// ---------------------------------------------------------------------------
+
+/// BUG-20261229-019 同族：fresh 臂 init 成功后 commit 撞 Windows 保留名 →
+/// Err 且半成品 .git 必须回滚（否则下次调用 fresh 闸把半成品当「已有仓库」
+/// 永久静默跳过首 commit）；移除毒文件后重试完整重建。
+#[cfg(windows)]
+#[test]
+fn ensure_repo_fresh_init_failure_rolls_back_and_recovers() {
+    let root = temp_dir("ensure-rollback");
+    std::fs::write(root.join("ok.txt"), "v1").unwrap();
+    let nul_verbatim = std::fs::canonicalize(&root).unwrap().join("nul");
+    std::fs::write(&nul_verbatim, b"reserved").unwrap();
+
+    let err = ensure_repo(&root).expect_err("保留名在场必须失败");
+    assert!(
+        err.contains("回滚") && err.contains("已回滚"),
+        "回滚注记必须在场: {err}"
+    );
+    assert!(!root.join(".git").exists(), "半成品 .git 必须已删除");
+    assert_eq!(std::fs::read(&nul_verbatim).unwrap(), b"reserved");
+
+    std::fs::remove_file(&nul_verbatim).unwrap();
+    let fresh = ensure_repo(&root).expect("移除毒文件后必须成功");
+    assert!(fresh, "重建路径必须新建仓库");
+    let repo = Repository::open(&root).unwrap();
+    assert!(repo.head().is_ok(), "首 commit 必须在场");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// BUG-20261229-019 unix 臂：不可读文件令 fresh 首 commit 失败 → 半成品
+/// .git 回滚 + 移除毒文件后重建。root 环境权限毒不生效 = 诚实 SKIP。
+#[cfg(unix)]
+#[test]
+fn ensure_repo_fresh_init_failure_rolls_back_and_recovers_unix() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_dir("ensure-rollback-unix");
+    std::fs::write(root.join("ok.txt"), "v1").unwrap();
+    let poison = root.join("locked.bin");
+    std::fs::write(&poison, b"data").unwrap();
+    std::fs::set_permissions(&poison, PermissionsExt::from_mode(0o000)).unwrap();
+    if std::fs::read(&poison).is_ok() {
+        std::fs::set_permissions(&poison, PermissionsExt::from_mode(0o644)).unwrap();
+        eprintln!("SKIP: root 环境权限毒文件不可用");
+        return;
+    }
+
+    let err = ensure_repo(&root).expect_err("不可读文件必须令首 commit 失败");
+    assert!(err.contains("已回滚"), "回滚注记必须在场: {err}");
+    assert!(!root.join(".git").exists(), "半成品 .git 必须已删除");
+
+    std::fs::set_permissions(&poison, PermissionsExt::from_mode(0o644)).unwrap();
+    let fresh = ensure_repo(&root).expect("移除毒文件后必须成功");
+    assert!(fresh, "重建路径必须新建仓库");
+    let repo = Repository::open(&root).unwrap();
+    assert!(repo.head().is_ok(), "首 commit 必须在场");
+    let _ = std::fs::remove_dir_all(&root);
+}

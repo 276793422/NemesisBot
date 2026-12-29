@@ -373,8 +373,10 @@ pub fn ensure_scaffold(
 ///   `.gitignore` 自排除）+ 基线提交。用户选已有目录时现有文件进基线
 ///   = 初始状态锚（goal：用户选已有目录作初始基线保留）。
 ///
-/// 返回 true = 新建了仓库与基线。Err 只在 init/commit IO 失败时——
-/// 调用方 best-effort 消费（基线缺席不阻断建项目，WARN 可观测）。
+/// 返回 true = 新建了仓库与基线。Err 只在 init/暂存/提交 IO 失败时——
+/// 调用方 best-effort 消费（基线缺席不阻断建项目，WARN 可观测）；失败时
+/// 本次新建的半成品 .git 会回滚删除（BUG-20261229-019），状态回到「无仓库」，
+/// 修复目录问题后重新登记可重建基线。
 pub fn ensure_git_baseline(root: &Path, forbidden: &[PathBuf]) -> Result<bool, String> {
     if root.join(".git").exists() {
         return Ok(false);
@@ -408,35 +410,61 @@ pub fn ensure_git_baseline(root: &Path, forbidden: &[PathBuf]) -> Result<bool, S
             }
         }
     }
-    let repo = git2::Repository::init(root)
-        .map_err(|e| format!("git init 失败 {}: {e}", root.display()))?;
-    let mut index = repo
-        .index()
-        .map_err(|e| format!("git index 打开失败: {e}"))?;
-    index
-        .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
-        .map_err(|e| format!("基线暂存失败: {e}"))?;
-    index
-        .write()
-        .map_err(|e| format!("git index 写盘失败: {e}"))?;
-    let tree_id = index
-        .write_tree()
-        .map_err(|e| format!("基线 tree 失败: {e}"))?;
-    let tree = repo
-        .find_tree(tree_id)
-        .map_err(|e| format!("基线 tree 读取失败: {e}"))?;
-    let sig = git2::Signature::now("nemesis-board", "board@localhost")
-        .map_err(|e| format!("基线签名构造失败: {e}"))?;
-    repo.commit(
-        Some("HEAD"),
-        &sig,
-        &sig,
-        "基线：项目登记时初始状态（系统初始化）",
-        &tree,
-        &[],
-    )
-    .map_err(|e| format!("基线提交失败: {e}"))?;
-    Ok(true)
+    // BUG-20261229-019：init 成功后任一步失败必须回滚本调用刚创建的半成品
+    // .git（零 commit），否则下次调用被「.git 已存在」早退挡住——半成品
+    // 永久化、基线永远缺席、交付捕获证据闸必熔断且无自愈路径。整体闭包让
+    // git2 句柄先 drop（Windows 句柄不释放删除必失败）。
+    let outcome = (|| -> Result<(), String> {
+        let repo = git2::Repository::init(root)
+            .map_err(|e| format!("git init 失败 {}: {e}", root.display()))?;
+        let mut index = repo
+            .index()
+            .map_err(|e| format!("git index 打开失败: {e}"))?;
+        index
+            .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
+            .map_err(|e| format!("基线暂存失败: {e}"))?;
+        index
+            .write()
+            .map_err(|e| format!("git index 写盘失败: {e}"))?;
+        let tree_id = index
+            .write_tree()
+            .map_err(|e| format!("基线 tree 失败: {e}"))?;
+        let tree = repo
+            .find_tree(tree_id)
+            .map_err(|e| format!("基线 tree 读取失败: {e}"))?;
+        let sig = git2::Signature::now("nemesis-board", "board@localhost")
+            .map_err(|e| format!("基线签名构造失败: {e}"))?;
+        repo.commit(
+            Some("HEAD"),
+            &sig,
+            &sig,
+            "基线：项目登记时初始状态（系统初始化）",
+            &tree,
+            &[],
+        )
+        .map_err(|e| format!("基线提交失败: {e}"))?;
+        Ok(())
+    })();
+    match outcome {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            let git_dir = root.join(".git");
+            let rolled = match nemesis_utils::fsutil::remove_dir_all_retry(&git_dir) {
+                Ok(()) => "已回滚",
+                Err(we) => {
+                    tracing::warn!(
+                        "[BoardArchive] 半成品 .git 回滚删除失败 {}: {we}——请手动删除后重新登记",
+                        git_dir.display()
+                    );
+                    "未回滚（删除失败）"
+                }
+            };
+            Err(format!(
+                "{e}；本次新建的半成品 .git {rolled}，修复目录内容问题（如 \
+                 Windows 保留名文件/文件占用）后重新登记可重建基线"
+            ))
+        }
+    }
 }
 
 /// 读 project.json（缺失/损坏 = None——投影可重建，不炸）。

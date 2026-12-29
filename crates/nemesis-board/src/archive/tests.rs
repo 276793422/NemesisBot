@@ -646,3 +646,72 @@ fn append_timeline_after_torn_tail_glue_loss_is_bounded() {
     assert_eq!(parsed[1]["kind"], "review");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ---------------------------------------------------------------------------
+// ensure_git_baseline 半成品回滚（BUG-20261229-019）
+// ---------------------------------------------------------------------------
+
+/// BUG-20261229-019：init 成功后 add_all 撞 Windows 保留名设备文件 →
+/// 首次 Err 且本调用刚创建的半成品 .git 必须回滚（否则下次调用被
+/// 「.git 已存在」早退挡住——基线永远缺席、交付证据闸必熔断且无自愈）；
+/// 移除毒文件后重新登记可完整重建基线。
+#[cfg(windows)]
+#[test]
+fn baseline_init_failure_rolls_back_fresh_git_and_recovers() {
+    let root = temp_root("baseline-rollback");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("ok.txt"), "v1").unwrap();
+    // canonicalize 返回 `\\?\` verbatim 形态，经 NT 命名空间旁路 DOS 设备名
+    // 解析真造一个保留名文件（同 checkpoint 事故复现手法）。
+    let nul_verbatim = std::fs::canonicalize(&root).unwrap().join("nul");
+    std::fs::write(&nul_verbatim, b"reserved").unwrap();
+
+    let err = ensure_git_baseline(&root, &[]).expect_err("保留名在场必须失败");
+    assert!(err.contains("基线暂存失败"), "原始错误必须保留: {err}");
+    assert!(err.contains("已回滚"), "回滚注记必须在场: {err}");
+    assert!(
+        !root.join(".git").exists(),
+        "半成品 .git 必须已删除（否则下次调用早退永久跳过基线）"
+    );
+    // 毒文件本体不被触碰（bot 不动用户文件）。
+    assert_eq!(std::fs::read(&nul_verbatim).unwrap(), b"reserved");
+
+    // 移除毒文件（verbatim 删除防保留名残留）→ 重新登记完整重建基线。
+    std::fs::remove_file(&nul_verbatim).unwrap();
+    let created = ensure_git_baseline(&root, &[]).expect("移除毒文件后必须成功");
+    assert!(created, "重建路径必须新建基线");
+    let repo = git2::Repository::open(&root).unwrap();
+    assert!(repo.head().is_ok(), "基线 commit 必须在场");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// BUG-20261229-019 unix 臂：不可读文件（chmod 000）令 add_all 失败 →
+/// 半成品 .git 回滚 + 移除毒文件后重建。root 环境权限毒不生效 = 诚实 SKIP。
+#[cfg(unix)]
+#[test]
+fn baseline_init_failure_rolls_back_fresh_git_and_recovers_unix() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_root("baseline-rollback-unix");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("ok.txt"), "v1").unwrap();
+    let poison = root.join("locked.bin");
+    std::fs::write(&poison, b"data").unwrap();
+    std::fs::set_permissions(&poison, PermissionsExt::from_mode(0o000)).unwrap();
+    if std::fs::read(&poison).is_ok() {
+        // root 运行（权限模型不拦截）——环境不满足，诚实跳过。
+        std::fs::set_permissions(&poison, PermissionsExt::from_mode(0o644)).unwrap();
+        eprintln!("SKIP: root 环境权限毒文件不可用");
+        return;
+    }
+
+    let err = ensure_git_baseline(&root, &[]).expect_err("不可读文件必须令暂存失败");
+    assert!(err.contains("已回滚"), "回滚注记必须在场: {err}");
+    assert!(!root.join(".git").exists(), "半成品 .git 必须已删除");
+
+    std::fs::set_permissions(&poison, PermissionsExt::from_mode(0o644)).unwrap();
+    let created = ensure_git_baseline(&root, &[]).expect("移除毒文件后必须成功");
+    assert!(created, "重建路径必须新建基线");
+    let repo = git2::Repository::open(&root).unwrap();
+    assert!(repo.head().is_ok(), "基线 commit 必须在场");
+    let _ = std::fs::remove_dir_all(&root);
+}
