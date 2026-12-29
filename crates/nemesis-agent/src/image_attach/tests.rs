@@ -1175,3 +1175,92 @@ fn redirect_note_handles_relative_location() {
         "相对 location 脱敏形态不符: {note}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261229-017：非 http(s)/data 的带 scheme URL 假报「文件不存在」
+// ---------------------------------------------------------------------------
+
+#[test]
+fn has_url_scheme_rfc3986_grammar() {
+    // scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) 后跟 "://"。
+    assert!(super::has_url_scheme("ftp://a/x.png"));
+    assert!(super::has_url_scheme("file:///C:/x.png"));
+    assert!(super::has_url_scheme("FTP://host/x"));
+    assert!(super::has_url_scheme("ws+tls.1://host"));
+    assert!(
+        !super::has_url_scheme("C:\\Users\\x.png"),
+        "盘符无 :// 不误伤"
+    );
+    assert!(!super::has_url_scheme("\\\\server\\share\\x.png"));
+    assert!(!super::has_url_scheme("/abs/path.png"));
+    assert!(
+        !super::has_url_scheme("ab中图://x"),
+        "scheme 段非 ASCII = 本地路径定性"
+    );
+    assert!(!super::has_url_scheme("1ab://x"), "scheme 首字符必须 ALPHA");
+    assert!(!super::has_url_scheme("://x"), "缺 scheme 段");
+    assert!(!super::has_url_scheme("plain.png"));
+}
+
+#[tokio::test]
+async fn fetch_other_scheme_url_not_kept_as_local_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let uploads = dir.path().join("uploads");
+    let (kept, notes) = crate::image_attach::fetch_url_media(
+        &[media_ref("ftp://host/pic.png?token=SECRET3")],
+        &uploads,
+        None,
+    )
+    .await;
+    assert!(
+        kept.is_empty(),
+        "带 scheme URL 不得按本地路径保留: {kept:?}"
+    );
+    assert!(
+        notes.iter().any(|n| n.contains("暂不支持该 URL scheme")),
+        "notes: {notes:?}"
+    );
+    assert!(
+        !notes.iter().any(|n| n.contains("SECRET3")),
+        "注记必须脱敏 query 凭据: {notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("ftp://host/pic.png?<redacted>")),
+        "脱敏形态不符: {notes:?}"
+    );
+}
+
+#[test]
+fn attach_other_scheme_url_classified_as_url() {
+    // BUG-20261229-017 attach 层同族位点：ftp:///file:// 直投（防御面）
+    // 按 URL 定性诚实注明，不得假报「文件不存在」（路径定性）。
+    let outcome = attach_turn_images(
+        "",
+        &[
+            media_ref("ftp://host/pic.png"),
+            media_ref("file:///C:/x.png"),
+        ],
+        None,
+        None,
+        "web",
+        None,
+    );
+    assert!(outcome.attached.is_empty());
+    assert!(
+        outcome
+            .notes
+            .iter()
+            .filter(|n| n.contains("暂不支持该 URL scheme"))
+            .count()
+            == 2,
+        "notes: {:?}",
+        outcome.notes
+    );
+    assert!(
+        !outcome.notes.iter().any(|n| n.contains("文件不存在")),
+        "不得假报文件不存在（路径定性）：{:?}",
+        outcome.notes
+    );
+}

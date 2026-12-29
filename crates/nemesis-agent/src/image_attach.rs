@@ -174,6 +174,24 @@ fn is_data_url(url: &str) -> bool {
     url_has_scheme(url, "data:")
 }
 
+/// RFC 3986 §3.1 scheme 语法判定（`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+/// "://"`）：带合法 scheme 的引用是 URL 而非本地路径——ftp://、file:// 等非
+/// http(s)/data 形态必须按 URL 定性诚实注明（BUG-20261229-017，034 家族
+/// 横向补齐：此前静默 kept 当本地路径，下游假报「文件不存在」）。
+/// Windows 盘符 `C:\x` 无 `://` 不误伤；`ab中图://x` scheme 段含非 ASCII
+/// 字符同样 false（维持本地路径定性，与 046 测试钉行为一致）。
+fn has_url_scheme(url: &str) -> bool {
+    let Some(idx) = url.find("://") else {
+        return false;
+    };
+    let mut chars = url[..idx].chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 /// 构建不跟随重定向的下载 client（2026-09-03 二次回归 A1 引入；J2a
 /// 2026-09-04 泛化为参数化构建器供 web_fetch 重定向循环复用同一语义）：
 /// 共享池默认策略跟随至多 10 跳重定向——SSRF 闸只校验**首跳** URL，
@@ -351,6 +369,16 @@ pub async fn fetch_url_media(
             continue;
         }
         if !is_http_url(url) {
+            if has_url_scheme(url) {
+                // BUG-20261229-017（034 定性纪律同族）：ftp://、file:// 等带
+                // scheme 引用是 URL 不是本地路径——诚实注明不支持，不静默
+                // kept 让下游假报「文件不存在」（路径定性）。
+                notes.push(format!(
+                    "[图片未附加: 暂不支持该 URL scheme: {}]",
+                    nemesis_utils::sanitize::sanitize_url_for_log(url)
+                ));
+                continue;
+            }
             // 本地路径引用（落盘产物 / 用户点名路径）原样保留。
             kept.push(m.clone());
             continue;
@@ -695,9 +723,11 @@ pub fn attach_turn_images(
         if is_http_url(url) {
             // 防御分支：生产路径（loop.rs）已先经 fetch_url_media 预取，
             // 这里收到 URL 属调用方误用（本同步入口不拉网络），诚实注明。
+            // 注记 URL 过脱敏（BUG-20261229-017，014 同罪对齐：注记进模型
+            // 上下文+会话日志，query/userinfo 凭据不进注记）。
             outcome.notes.push(format!(
                 "[图片未附加: URL 引用未经 fetch_url_media 预取 ({})]",
-                url
+                nemesis_utils::sanitize::sanitize_url_for_log(url)
             ));
             continue;
         }
@@ -709,6 +739,15 @@ pub fn attach_turn_images(
                 "[图片未附加: 暂不支持内联 data 图片引用（请改用文件路径、上传或 URL）]"
                     .to_string(),
             );
+            continue;
+        }
+        if has_url_scheme(url) {
+            // BUG-20261229-017（034 家族同族位点）：ftp://、file:// 等带
+            // scheme 引用按 URL 定性诚实注明，不得落「文件不存在」路径定性。
+            outcome.notes.push(format!(
+                "[图片未附加: 暂不支持该 URL scheme: {}]",
+                nemesis_utils::sanitize::sanitize_url_for_log(url)
+            ));
             continue;
         }
         // 本地路径引用（落盘产物）：与文本候选同一验真 + 闸门链。
