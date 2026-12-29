@@ -14,3 +14,6 @@ pub(crate) mod recall_gate;
 
 #[cfg(all(test, feature = "memory"))]
 pub(crate) mod recall_gate_tests;
+
+#[cfg(all(test, feature = "memory", feature = "security"))]
+pub(crate) mod memory_content_gate_tests;

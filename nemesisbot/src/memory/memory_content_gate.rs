@@ -3,8 +3,8 @@
 //!
 //! 桥接 `nemesis_memory::quarantine::MemoryContentGate`：记忆写入前双信号
 //! 扫描——注入检测（安全 8 层 Layer ① 同源 `Detector`）+ eval 规则
-//! （`<workspace>/config/eval_rules.json`，mtime 缓存 load_rules）。任一命中
-//! → `Some(QuarantineRecord)`（入库但隔离，不参与召回，留取证现场）。
+//! （`<workspace>/config/eval_rules.json`，文本键控缓存 BUG-20261229-011）。
+//! 任一命中 → `Some(QuarantineRecord)`（入库但隔离，不参与召回，留取证现场）。
 //!
 //! 语义边界：规则文件缺失/损坏 = **规则信号缺席**（WARN 一次 + 注入检测
 //! 照常），与 #14 MCP 装前扫描同语义——裁决兜底在扫描结果的消费端，不在
@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nemesis_config::eval_rules::{RulesFile, load_rules, scan_record};
+use nemesis_config::eval_rules::{RulesFile, load_rules, parse_rules, scan_record};
 use nemesis_memory::quarantine::{MemoryContentGate, QuarantineRecord};
 use nemesis_security::injection::{Detector, InjectionConfig};
 
@@ -24,12 +24,19 @@ use nemesis_security::injection::{Detector, InjectionConfig};
 pub(crate) struct GatewayMemoryContentGate {
     detector: Detector,
     rules_path: PathBuf,
-    cache: parking_lot::RwLock<RulesCache>,
+    /// `None` = 从未观察（区别于「已确认缺席」——缺席态也走 load_rules
+    /// 种子臂，BUG-20261229-011 回归钉实测：裸 None 键会把首扫假命中）。
+    cache: parking_lot::RwLock<Option<RulesCache>>,
 }
 
+/// BUG-20261229-011：缓存键 = 已消费盘上原始文本（BUG-20261229-006 同款
+/// 收编；mtime 等值闸同刻改写漏检 + 瞬态读失败把缓存覆写成 None 且钉死
+/// 当前 mtime，修复后同刻回写也无法恢复——双缺陷一并消除）。
 struct RulesCache {
-    mtime: Option<std::time::SystemTime>,
-    /// `None` = 规则文件缺失/损坏（信号缺席，注入检测照常）。
+    /// 已消费盘上原始文本；`None` = 文件缺席确认（load_rules 自动种子）。
+    /// 逐字节相等 = 命中，与任何时钟粒度无关（BUG-20261104-359 家族）。
+    raw: Option<String>,
+    /// `None` = 规则信号缺席（损坏/种子失败；注入检测照常）。
     rules: Option<RulesFile>,
 }
 
@@ -38,46 +45,60 @@ impl GatewayMemoryContentGate {
         Self {
             detector: Detector::new(InjectionConfig::default()),
             rules_path: nemesis_path::resolve_eval_rules_path_in_workspace(workspace),
-            cache: parking_lot::RwLock::new(RulesCache {
-                mtime: None,
-                rules: None,
-            }),
+            cache: parking_lot::RwLock::new(None),
         }
     }
 
-    /// 规则信号（mtime 缓存：文件未变不重读；变化/首访重载）。
+    /// 规则信号（文本键控缓存：文件未变不重解析；变化/首访重载。
+    /// BUG-20261229-011）。
     fn rule_hits(&self, content: &str) -> Vec<String> {
-        let mtime = std::fs::metadata(&self.rules_path)
-            .and_then(|m| m.modified())
-            .ok();
+        let read = nemesis_utils::fsutil::read_config_string(&self.rules_path);
+        let raw = match read {
+            Ok(t) => Some(t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            // BUG-20261229-002：读不到 ≠ 不存在——保留已缓存分量，不覆写；
+            // 从未观察（无缓存）= 规则信号缺席，注入检测照常。
+            Err(_) => {
+                let cache = self.cache.read();
+                return cache
+                    .as_ref()
+                    .map(|c| Self::scan_rule_ids(c.rules.as_ref(), content))
+                    .unwrap_or_default();
+            }
+        };
         {
             let cache = self.cache.read();
-            if cache.mtime == mtime {
-                return match &cache.rules {
-                    Some(rules) => {
-                        scan_record(&serde_json::json!({ "text": content }), Some(rules))
-                            .into_iter()
-                            .map(|hit| hit.rule_id)
-                            .collect()
-                    }
-                    None => Vec::new(),
-                };
+            if let Some(c) = cache.as_ref()
+                && c.raw == raw
+            {
+                return Self::scan_rule_ids(c.rules.as_ref(), content);
             }
         }
-        let loaded = match load_rules(&self.rules_path) {
-            Ok(rules) => Some(rules),
-            Err(e) => {
+        // 键变化：重载。Some(raw) = 盘上文本直接解析（记账 = 消费，单次读，
+        // 不再二次读盘）；None = 缺席，load_rules 自动种子默认集。
+        let loaded = match &raw {
+            Some(text) => parse_rules(text).map(Some).unwrap_or_else(|e| {
                 tracing::warn!(
-                    "[memory-content-gate] eval 规则加载失败，规则信号缺席（注入检测照常）：{e}"
+                    "[memory-content-gate] eval 规则损坏，规则信号缺席（注入检测照常）：{e}"
                 );
                 None
-            }
+            }),
+            None => load_rules(&self.rules_path).map(Some).unwrap_or_else(|e| {
+                tracing::warn!(
+                    "[memory-content-gate] eval 规则种子失败，规则信号缺席（注入检测照常）：{e}"
+                );
+                None
+            }),
         };
-        *self.cache.write() = RulesCache {
-            mtime,
+        *self.cache.write() = Some(RulesCache {
+            raw,
             rules: loaded.clone(),
-        };
-        match &loaded {
+        });
+        Self::scan_rule_ids(loaded.as_ref(), content)
+    }
+
+    fn scan_rule_ids(rules: Option<&RulesFile>, content: &str) -> Vec<String> {
+        match rules {
             Some(rules) => scan_record(&serde_json::json!({ "text": content }), Some(rules))
                 .into_iter()
                 .map(|hit| hit.rule_id)
