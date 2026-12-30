@@ -2620,17 +2620,31 @@ pub(crate) fn spawn_project_dossier(deps: BoardReviewDeps, project_id: i64) {
         if !flags.dossier.auto_on_complete {
             return;
         }
-        match export_project_dossier(&deps, project_id) {
-            Err(e) => {
-                warn!("[BoardReview] 项目 {project_id} 档案自动导出失败（不阻塞收口）: {e}");
-                dossier_fail_note(&deps, project_id, &e);
-            }
-            Ok(outcome) => {
+        // BUG-20261230-010：export_project_dossier 是全树内容拷贝（records/
+        // sessions/spill 等递归复制，量级随项目档案无界增长，Windows AV 放大），
+        // async 任务内裸调会占死 tokio worker（BUG-20261122-022 同款失效模式；
+        // BUG-20261230-009 同纪律）——spawn_blocking 移出；JoinError 与导出失败
+        // 同臂留痕（不假装成功、不阻塞收口）。
+        let deps_for_export = deps.clone();
+        match tokio::task::spawn_blocking(move || {
+            export_project_dossier(&deps_for_export, project_id)
+        })
+        .await
+        {
+            Ok(Ok(outcome)) => {
                 info!(
                     "[BoardReview] 项目 {project_id} 任务档案已自动导出到 {}",
                     outcome.root.display()
                 );
                 dossier_visibility_note(&deps, project_id, &outcome);
+            }
+            Ok(Err(e)) => {
+                warn!("[BoardReview] 项目 {project_id} 档案自动导出失败（不阻塞收口）: {e}");
+                dossier_fail_note(&deps, project_id, &e);
+            }
+            Err(e) => {
+                warn!("[BoardReview] 项目 {project_id} 档案自动导出任务失败（不阻塞收口）: {e}");
+                dossier_fail_note(&deps, project_id, &format!("档案导出任务失败: {e}"));
             }
         }
     });

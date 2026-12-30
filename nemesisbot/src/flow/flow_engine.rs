@@ -2399,7 +2399,6 @@ impl FlowEngine {
     /// report：dossier 导出 + 可选 connector 回帖（token 替换）。
     async fn run_report(&self, inst: &FlowInstance, cur: &StepRun) -> Result<Value, String> {
         let issue = find_board_issue(&self.store, inst)?;
-        let usage_of = self.usage_closure();
         // 看板项目会话化（批次 4 归家）：项目会话 home 解析在 bot 层
         // （§五A），默认落点 = home/dossiers/；home 缺席（存量项目）→
         // 旧默认 logs/dossiers。
@@ -2411,14 +2410,28 @@ impl FlowEngine {
             .clone()
             .map(|h| h.join("dossiers"))
             .unwrap_or_else(|| self.workspace.join("logs").join("dossiers"));
-        let outcome = nemesis_board::dossier::export_issue_tree(
-            &self.store,
-            &issue.number,
-            &self.workspace,
-            &out_root,
-            &usage_of,
-            proj_home.as_deref(),
-        )?;
+        // BUG-20261230-010：export 是全树内容拷贝（records/sessions/spill 等
+        // 递归复制，量级随项目档案无界增长，Windows AV 放大），async step 裸调
+        // 会秒级占死 tokio worker（BUG-20261122-022 同款失效模式；BUG-20261230-009
+        // 同纪律）——spawn_blocking 移出；JoinError 诚实 Err（报告不回滚不假装）。
+        let store_for_export = self.store.clone();
+        let workspace_for_export = self.workspace.clone();
+        let number_for_export = issue.number.clone();
+        let usage_of = Self::usage_closure(self.home.clone());
+        let proj_home_buf = proj_home.clone();
+        let out_root_buf = out_root.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            nemesis_board::dossier::export_issue_tree(
+                &store_for_export,
+                &number_for_export,
+                &workspace_for_export,
+                &out_root_buf,
+                &usage_of,
+                proj_home_buf.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| format!("档案导出任务失败: {e}"))??;
         let report_path = outcome.root.display().to_string();
         // 可选回帖：args.connector 声明才做。路由双形态（自持样板
         // 批）：`plugin:<slug>:<op>` 引用 = guest 直投（自持插件回帖自有系统
@@ -2506,10 +2519,14 @@ impl FlowEngine {
     }
 
     /// dossier usage 闭包（commands/dossier.rs usage_closer 同款：DataStore
-    /// 打开一次，失败 = usage 缺行不阻塞）。
-    fn usage_closure(&self) -> impl Fn(&str) -> Option<nemesis_board::dossier::DossierUsage> {
+    /// 打开一次，失败 = usage 缺行不阻塞）。home 取 owned PathBuf——返回的
+    /// impl Fn 必须是 'static + Send（BUG-20261230-010：闭包随 export 一起进
+    /// spawn_blocking 线程，借用 &self 会逃逸方法体）。
+    fn usage_closure(
+        home: std::path::PathBuf,
+    ) -> impl Fn(&str) -> Option<nemesis_board::dossier::DossierUsage> + Send + 'static {
         let data_store = nemesis_data::DataStore::open(
-            &nemesis_path::workspace_data_dir(&self.home).join("nemesisbot_data.db"),
+            &nemesis_path::workspace_data_dir(&home).join("nemesisbot_data.db"),
         )
         .ok();
         move |task_id: &str| {

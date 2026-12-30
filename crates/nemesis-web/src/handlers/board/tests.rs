@@ -15646,3 +15646,51 @@ fn manual_channel_commands_registered() {
     assert!(cmds.contains(&"issue.edit_and_dispatch"));
     assert!(cmds.contains(&"challenge.reject"));
 }
+
+/// BUG-20261230-010 回归锁：dossier.export 必须经 spawn_blocking 移出 tokio
+/// worker（export 是全树内容拷贝，量级无界）。本锁钉 (a) tokio::test
+/// （current_thread runtime）下 spawn_blocking 路径正常完成、JoinError 传播
+/// 臂不误伤；(b) number 臂契约形态（root 存在 + issues 含 NB-1）；(c) 缺
+/// number 与 project_id 双参 = 诚实 Err。
+#[tokio::test]
+async fn test_dossier_export_spawn_blocking_contract() {
+    let dir = unique_dir("dossier-export");
+    let ctx = make_ctx_with_board(&dir);
+
+    dispatch(
+        &ctx,
+        "issue.create",
+        serde_json::json!({ "title": "档案导出锁", "priority": priority::MEDIUM }),
+    )
+    .await
+    .expect("issue.create 应成功");
+
+    // number 臂：root 落盘 + issues 契约（当前工作区无执行档案 = best-effort
+    // 臂诚实注记，导出本身必须成功）。
+    let out = dispatch(
+        &ctx,
+        "dossier.export",
+        serde_json::json!({ "number": "NB-1" }),
+    )
+    .await
+    .expect("dossier.export 应成功")
+    .expect("应有 outcome");
+    let root = out["root"].as_str().expect("root 应为字符串路径");
+    assert!(
+        std::path::Path::new(root).exists(),
+        "导出目录必须存在: {root}"
+    );
+    let issues = out["issues"].as_array().expect("issues 应为数组");
+    assert!(
+        issues.iter().any(|v| v == "NB-1"),
+        "issues 必须含 NB-1: {issues:?}"
+    );
+
+    // 缺双参 = 诚实 Err（文案不变）。
+    let err = dispatch(&ctx, "dossier.export", serde_json::json!({}))
+        .await
+        .expect_err("缺 number 与 project_id 必须拒绝");
+    assert!(err.contains("number"), "错误文案应含 number: {err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -2047,39 +2047,56 @@ impl ModuleHandler for BoardHandler {
                     .clone()
                     .map(|h| h.join("dossiers"))
                     .unwrap_or_else(|| workspace_path.join("logs").join("dossiers"));
-                // 用量闭包：DataStore 在（gateway 常态）→ per-task 聚合；
-                // 不在 → 全部 None（usage.csv 缺行诚实，README 总量按有账计）。
-                let ds = ctx.state.data_store.clone();
-                let usage_of = |task_id: &str| {
-                    let ds = ds.as_ref()?;
-                    ds.aggregate_session_usage_by_task(task_id).ok().map(|agg| {
-                        nemesis_board::dossier::DossierUsage {
-                            input_tokens: agg.input_tokens,
-                            output_tokens: agg.output_tokens,
+                // 用量闭包移入下方 spawn_blocking 闭包内构造（BUG-20261230-010）。
+                // BUG-20261230-010：export 是全树内容拷贝（records/sessions/
+                // spill 等递归复制，量级随项目档案无界增长，Windows AV 放大），
+                // async handler 裸调会秒级占死 tokio worker（BUG-20261122-022
+                // 同款失效模式；022 横扫词表只列「fsutil 韧性删除+libgit2 合并」，
+                // 全树 copy 不在列——BUG-20261230-009 同纪律补齐）。spawn_blocking
+                // 移出；JoinError 诚实 Err（不假装导出成功）。
+                let ds_for_task = ctx.state.data_store.clone();
+                let store_for_task = store.clone();
+                let workspace_buf = workspace_path.to_path_buf();
+                let proj_home_buf = proj_home.clone();
+                let out_root_buf = out_root.clone();
+                let number_arg = get_str(&data, "number").ok();
+                let pid_arg = data.get("project_id").and_then(|v| v.as_i64());
+                let outcome = tokio::task::spawn_blocking(
+                    move || -> Result<nemesis_board::dossier::DossierOutcome, String> {
+                        let usage_of = |task_id: &str| {
+                            let ds = ds_for_task.as_ref()?;
+                            ds.aggregate_session_usage_by_task(task_id).ok().map(|agg| {
+                                nemesis_board::dossier::DossierUsage {
+                                    input_tokens: agg.input_tokens,
+                                    output_tokens: agg.output_tokens,
+                                }
+                            })
+                        };
+                        if let Some(number) = number_arg {
+                            nemesis_board::dossier::export_issue_tree(
+                                &store_for_task,
+                                &number,
+                                &workspace_buf,
+                                &out_root_buf,
+                                &usage_of,
+                                proj_home_buf.as_deref(),
+                            )
+                        } else if let Some(pid) = pid_arg {
+                            nemesis_board::dossier::export_project(
+                                &store_for_task,
+                                pid,
+                                &workspace_buf,
+                                &out_root_buf,
+                                &usage_of,
+                                proj_home_buf.as_deref(),
+                            )
+                        } else {
+                            Err("dossier.export 需要 number（NB-N）或 project_id 之一".to_string())
                         }
-                    })
-                };
-                let outcome = if let Ok(number) = get_str(&data, "number") {
-                    nemesis_board::dossier::export_issue_tree(
-                        &store,
-                        &number,
-                        workspace_path,
-                        &out_root,
-                        &usage_of,
-                        proj_home.as_deref(),
-                    )?
-                } else if let Some(pid) = data.get("project_id").and_then(|v| v.as_i64()) {
-                    nemesis_board::dossier::export_project(
-                        &store,
-                        pid,
-                        workspace_path,
-                        &out_root,
-                        &usage_of,
-                        proj_home.as_deref(),
-                    )?
-                } else {
-                    return Err("dossier.export 需要 number（NB-N）或 project_id 之一".into());
-                };
+                    },
+                )
+                .await
+                .map_err(|e| format!("档案导出任务失败: {e}"))??;
                 Ok(Some(serde_json::json!({
                     "root": outcome.root.display().to_string(),
                     "issues": outcome.issue_numbers,
