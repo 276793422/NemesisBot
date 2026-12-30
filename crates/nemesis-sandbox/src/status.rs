@@ -1,6 +1,7 @@
 //! Service state detection via `sc.exe query` (.0 scaffolding — direct SCM
 //! API via the `windows` crate is a cleanup option).
 
+use nemesis_utils::child_decode::decode_child_output;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,8 +24,10 @@ pub fn service_state(name: &str) -> ServiceState {
     };
     classify_sc_query(
         out.status.code(),
-        &String::from_utf8_lossy(&out.stdout),
-        &String::from_utf8_lossy(&out.stderr),
+        // BUG-20261231-006：sc.exe 管道输出走 OEM 码页，正确 GBK 解码吸收
+        // 双字节对内字节，防 RUNNING 关键词被对内字节伪造。
+        &decode_child_output(&out.stdout),
+        &decode_child_output(&out.stderr),
     )
 }
 
@@ -63,7 +66,9 @@ pub fn service_binary_path(name: &str) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    // BUG-20261231-006：BINARY_PATH_NAME 值是安装路径——CJK 用户名机器上
+    // 路径含非 ASCII，lossy 会打成 U+FFFD 使 engine_owned 所有权比对恒假。
+    let text = decode_child_output(&out.stdout);
     for line in text.lines() {
         if let Some(idx) = line.find("BINARY_PATH_NAME") {
             // e.g. ` BINARY_PATH_NAME: "C:\...\SbieSvc.exe"`

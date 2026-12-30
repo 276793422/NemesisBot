@@ -15,6 +15,7 @@
 
 use crate::auditor::{AuditFilter, OperationRequest, SecurityAuditor};
 use crate::types::*;
+use nemesis_utils::child_decode::decode_child_output;
 use std::collections::HashMap;
 use tracing::{debug, info, warn};
 
@@ -1126,7 +1127,7 @@ impl<'a> SecureProcessWrapper<'a> {
         if output.status.success() {
             Ok(())
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = decode_child_output(&output.stderr);
             // On Unix, kill may report "no such process" if it already exited.
             if stderr.contains("no such process") || stderr.contains("not found") {
                 Ok(())
@@ -1164,7 +1165,7 @@ impl<'a> SecureProcessWrapper<'a> {
         if output.status.success() {
             Ok(())
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = decode_child_output(&output.stderr);
             Err(format!(
                 "failed to terminate process {}: {}",
                 pid,
@@ -1201,6 +1202,9 @@ impl<'a> SecureProcessWrapper<'a> {
                 .await
                 .map_err(|e| format!("failed to check process: {}", e))?;
 
+            // BUG-20261231-006 定性排除：仅按 PID 十进制数字 contains 判定，
+            // 数字 0x30-0x39 不在 GBK 双字节次字节域（0x40-0x7E/0x80-0xFE），
+            // 两种解码判定恒等。
             let stdout = String::from_utf8_lossy(&output.stdout);
             let is_running = if cfg!(target_os = "windows") {
                 stdout.contains(&pid.to_string())
@@ -1257,7 +1261,7 @@ impl<'a> SecureProcessWrapper<'a> {
         if output.status.success() {
             Ok(())
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = decode_child_output(&output.stderr);
             Err(format!(
                 "failed to send signal {} to process {}: {}",
                 signal,
@@ -1701,7 +1705,7 @@ impl<'a> SecureHardwareWrapper<'a> {
             .map_err(|e| format!("failed to execute i2cget: {}", e))?;
 
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = decode_child_output(&output.stderr);
             return Err(format!(
                 "i2c read failed (bus={}, addr=0x{:02x}, reg=0x{:02x}): {}",
                 bus_num,
@@ -1711,7 +1715,9 @@ impl<'a> SecureHardwareWrapper<'a> {
             ));
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        // BUG-20261231-006：解码走 child_decode 单一真相源（parse 失败时
+        // stdout 进诊断错误文案）。
+        let stdout = decode_child_output(&output.stdout).trim().to_string();
 
         // Parse hex output from i2cget (e.g., "0x1a" or "0x001a")
         // For multi-byte reads, we may need i2cdump instead. For simplicity,
@@ -1769,7 +1775,7 @@ impl<'a> SecureHardwareWrapper<'a> {
             .map_err(|e| format!("failed to execute i2cset: {}", e))?;
 
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = decode_child_output(&output.stderr);
             return Err(format!(
                 "i2c write failed (bus={}, addr=0x{:02x}, reg=0x{:02x}): {}",
                 bus_num,

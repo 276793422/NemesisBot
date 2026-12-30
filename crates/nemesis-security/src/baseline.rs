@@ -316,7 +316,9 @@ fn run_cmd_timeout(program: &str, args: &[&str], timeout: Duration) -> Result<Ou
 }
 
 fn output_text(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    // BUG-20261231-006：cmd /c ver（OEM 码页「版本」label）与 icacls 主体名
+    // （CJK 用户名）都依赖 OEM 码页回落——单一入口接线 child_decode。
+    nemesis_utils::child_decode::decode_child_output(&out.stdout)
 }
 
 // ---------------------------------------------------------------------------

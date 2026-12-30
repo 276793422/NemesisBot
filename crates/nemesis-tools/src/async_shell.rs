@@ -204,7 +204,11 @@ impl AsyncExecTool {
             let result = cmd.output().await;
             match result {
                 Ok(output) => {
-                    let stdout = String::from_utf8_lossy(&output.stdout).to_lowercase();
+                    // BUG-20261231-006：tasklist 输出走 OEM 码页——非 ASCII
+                    // 进程名（中文 exe）在 lossy 下打成 U+FFFD 致 contains
+                    // 恒假（活性探检查误报未运行）。
+                    let stdout = nemesis_utils::child_decode::decode_child_output(&output.stdout)
+                        .to_lowercase();
                     stdout.contains(&format!("{}.exe", process_name.to_lowercase()))
                 }
                 Err(_) => false,
