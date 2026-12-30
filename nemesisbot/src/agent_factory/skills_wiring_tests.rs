@@ -79,6 +79,29 @@ fn skills_section_absent_keeps_family_enabled() {
 }
 
 #[test]
+fn registry_master_switch_false_honest_absent_loader_kept() {
+    // BUG-20261230-012：config.skills.json 顶层 enabled=false = registry
+    // 不装配（find_skills/install_skill 缺席）；loader 不受此键——管 loader
+    // 的是主 config.json 的 skills.enabled（BUG-20261230-011）。
+    let home = fresh_home("registry_off");
+    let cfg_dir = home.join("workspace").join("config");
+    std::fs::create_dir_all(&cfg_dir).expect("create config dir");
+    std::fs::write(cfg_dir.join("config.skills.json"), r#"{"enabled": false}"#)
+        .expect("write skills config");
+    let cfg = nemesis_config::Config::default();
+    let (loader, registry) = maybe_skills_family(&home, &cfg);
+    assert!(
+        loader.is_some(),
+        "registry master switch must not gate the loader"
+    );
+    assert!(
+        registry.is_none(),
+        "registry enabled=false => registry honestly absent"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
 fn registry_honest_absent_without_config_file() {
     let home = fresh_home("no_cfg");
     let cfg = nemesis_config::Config::default();

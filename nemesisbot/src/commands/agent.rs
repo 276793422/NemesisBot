@@ -158,6 +158,19 @@ pub async fn run(
                         .and_then(|c| {
                             serde_json::from_str::<nemesis_skills::types::RegistryConfig>(&c).ok()
                         })
+                        // BUG-20261230-012：config.skills.json 顶层 enabled 总闸
+                        //（gateway/agent_factory 同语义；false = registry 不装配）。
+                        .and_then(|rc| {
+                            if rc.enabled {
+                                Some(rc)
+                            } else {
+                                eprintln!(
+                                    "[agent] Skills registry disabled (config.skills.json: \
+                                     enabled = false) — find_skills/install_skill not registered"
+                                );
+                                None
+                            }
+                        })
                         .map(|rc| {
                             std::sync::Arc::new(
                                 nemesis_skills::registry::RegistryManager::from_config(rc),

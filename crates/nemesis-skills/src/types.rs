@@ -229,6 +229,17 @@ fn default_origin_version() -> i32 {
 /// Configuration for all skill registries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegistryConfig {
+    /// 远程注册源子系统总开关（BUG-20261230-012 接线）。此前只写不读：
+    /// Dashboard 技能页「Skills 系统」拨杆经 WSAPI skills.config.update 写入
+    /// config.skills.json 顶层 enabled，运行时 RegistryConfig 解析静默丢弃
+    /// （无此字段）。默认 true 与出厂模板（config.skills.default.json）及
+    /// Dashboard RMW 面（SkillsFullConfig.enabled 同 default_true）双默认
+    /// 收敛（BUG-20261114-034 双解析面同答纪律）；false = registry 不装配
+    /// （find_skills/install_skill 工具诚实缺席；装配期开关，重启生效）。
+    /// loader 面（本地已装技能加载）不受此键——那是主 config.json 的
+    /// skills.enabled（BUG-20261230-011）。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     /// Search cache configuration.
     #[serde(default)]
     pub search_cache: SearchCacheConfig,
@@ -480,6 +491,9 @@ fn default_max_concurrent() -> usize {
 impl Default for RegistryConfig {
     fn default() -> Self {
         Self {
+            // BUG-20261230-012：与 serde 缺键臂（default_true）同答——
+            // 双默认对齐纪律（BUG-20261114-034 家族）。
+            enabled: true,
             search_cache: SearchCacheConfig::default(),
             clawhub: ClawHubConfig::default(),
             modelscope: ModelScopeConfig::default(),

@@ -2204,9 +2204,23 @@ pub(crate) fn maybe_skills_family(
             match nemesis_utils::fsutil::read_config_string(&skills_config_path) {
                 Ok(content) => {
                     match serde_json::from_str::<nemesis_skills::types::RegistryConfig>(&content) {
-                        Ok(reg_config) => Some(std::sync::Arc::new(
-                            nemesis_skills::registry::RegistryManager::from_config(reg_config),
-                        )),
+                        Ok(reg_config) => {
+                            // BUG-20261230-012：config.skills.json 顶层 enabled 总闸
+                            //（gateway 同语义；false = registry 不装配，loader 不受此键）。
+                            if !reg_config.enabled {
+                                tracing::info!(
+                                    "[AgentFactory] Skills registry disabled (config.skills.json: \
+                                     enabled = false) — find_skills/install_skill not registered"
+                                );
+                                None
+                            } else {
+                                Some(std::sync::Arc::new(
+                                    nemesis_skills::registry::RegistryManager::from_config(
+                                        reg_config,
+                                    ),
+                                ))
+                            }
+                        }
                         Err(e) => {
                             tracing::warn!(
                                 "[AgentFactory] Failed to parse skills config: {e} — skills \

@@ -1509,14 +1509,27 @@ impl GatewayCtx {
                                 &content,
                             ) {
                                 Ok(reg_config) => {
-                                    let rm = nemesis_skills::registry::RegistryManager::from_config(
-                                        reg_config,
-                                    );
-                                    info!(
-                                        "[Gateway] Skills registry loaded from {}",
-                                        skills_config_path.display()
-                                    );
-                                    Some(std::sync::Arc::new(rm))
+                                    // BUG-20261230-012：config.skills.json 顶层
+                                    // enabled 总闸（此前只写不读——Dashboard 技能页
+                                    // 拨杆写本键、运行时解析静默丢弃）。false =
+                                    // registry 不装配（find_skills/install_skill 缺席）；
+                                    // loader 不受此键（主 config skills.enabled 管）。
+                                    if !reg_config.enabled {
+                                        info!(
+                                            "[Gateway] Skills registry disabled (config.skills.json: enabled = false) — find_skills/install_skill not registered"
+                                        );
+                                        None
+                                    } else {
+                                        let rm =
+                                            nemesis_skills::registry::RegistryManager::from_config(
+                                                reg_config,
+                                            );
+                                        info!(
+                                            "[Gateway] Skills registry loaded from {}",
+                                            skills_config_path.display()
+                                        );
+                                        Some(std::sync::Arc::new(rm))
+                                    }
                                 }
                                 Err(e) => {
                                     warn!(

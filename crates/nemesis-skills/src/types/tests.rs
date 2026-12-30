@@ -377,6 +377,7 @@ fn test_validate_skill_identifier_valid_hyphens() {
 #[test]
 fn test_registry_config_roundtrip() {
     let config = RegistryConfig {
+        enabled: true,
         search_cache: SearchCacheConfig {
             enabled: true,
             max_size: 100,
@@ -405,6 +406,7 @@ fn test_registry_config_roundtrip() {
     };
     let json = serde_json::to_string_pretty(&config).unwrap();
     let parsed: RegistryConfig = serde_json::from_str(&json).unwrap();
+    assert!(parsed.enabled); // BUG-20261230-012 顶层开关 round-trip
     assert!(parsed.search_cache.enabled);
     assert_eq!(parsed.search_cache.max_size, 100);
     assert!(parsed.clawhub.enabled);
@@ -697,6 +699,27 @@ fn test_github_source_config_default_fields() {
     assert!(config.enabled); // default true
     assert_eq!(config.branch, "main"); // default main
     assert_eq!(config.index_type, "skills_json"); // default
+}
+
+#[test]
+fn test_registry_config_master_switch_dual_default_aligned() {
+    // BUG-20261230-012：顶层 enabled 缺键臂与 Default 臂同答 true
+    //（BUG-20261114-034 双解析面同答纪律——Dashboard RMW 面
+    // SkillsFullConfig.enabled 同为 default_true；出厂模板显式 true）。
+    assert!(RegistryConfig::default().enabled);
+    let cfg: RegistryConfig = serde_json::from_str("{}").unwrap();
+    assert!(cfg.enabled);
+    let cfg: RegistryConfig = serde_json::from_str(r#"{"enabled": false}"#).unwrap();
+    assert!(!cfg.enabled);
+    // 与子源开关正交：顶层 false 不改变子配置解析（子源照常可解析，
+    // 只是整体不装配）。
+    let cfg: RegistryConfig = serde_json::from_str(
+        r#"{"enabled": false, "github_sources": [{"name": "s", "repo": "o/r", "enabled": true}]}"#,
+    )
+    .unwrap();
+    assert!(!cfg.enabled);
+    assert_eq!(cfg.github_sources.len(), 1);
+    assert!(cfg.github_sources[0].enabled);
 }
 
 #[test]
