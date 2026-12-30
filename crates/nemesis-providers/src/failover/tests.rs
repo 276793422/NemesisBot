@@ -1288,3 +1288,46 @@ fn http_body_404_model_not_found_maps_terminal_unknown() {
     }
     assert!(!e.is_retriable());
 }
+
+#[tokio::test]
+async fn transport_error_connect_phase_timeout_gets_marker() {
+    // BUG-20261231-004：连接阶段超时（is_timeout + is_connect）必须落
+    // "connect error" 盖章通道并携带稳定标记 "connect timeout"——修复前
+    // 伪装 Timeout（Display 无不可达标记），B66 网络等待环形态表永远匹配
+    // 不上，黑洞场景落 transient 快速环终局裸报错。
+    // 环境依赖：TEST-NET-3（203.0.113.1）需被上游黑洞（常规默认）；
+    // 若环境对它即时拒绝（ICMP unreachable 瞬回，is_timeout 不成立走普通
+    // connect error 路径），诚实跳过不造假红。
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(500))
+        .build()
+        .expect("client");
+    let err = client
+        .get("http://203.0.113.1:9/")
+        .send()
+        .await
+        .expect_err("TEST-NET-3 黑洞应请求失败");
+    assert!(err.is_connect(), "探针错误必须是连接阶段失败: {err}");
+    if !err.is_timeout() {
+        eprintln!(
+            "SKIP: 环境对 203.0.113.1 即时拒绝而非黑洞（is_timeout=false），\
+             连接阶段超时臂无法在本环境构造"
+        );
+        return;
+    }
+    let mapped = transport_error("http-compat", "testnet", &err);
+    match &mapped {
+        FailoverError::Unknown { message, .. } => {
+            assert!(
+                message.starts_with("connect error (model testnet): connect timeout:"),
+                "连接阶段超时必须带 connect timeout 稳定标记: {message}"
+            );
+            assert!(
+                mapped.is_retriable(),
+                "connect error 前缀必须可重试（fallback 轮转）"
+            );
+            assert_eq!(mapped.reason(), FailoverReason::Unknown);
+        }
+        other => panic!("连接阶段超时不得伪装 Timeout: {other:?}"),
+    }
+}

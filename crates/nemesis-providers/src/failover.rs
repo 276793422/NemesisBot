@@ -404,14 +404,41 @@ pub fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<
 /// `send()`/流读错误一律 `.map_err(|_| Timeout)`——DNS 失败、连接拒绝、
 /// SYN 黑洞（Windows TCP 重传 ~21s）全部伪装成「超时」，误导排查方向
 /// （真超时=上游慢；连接失败=地址/网络错，处置与文案完全不同）。现在：
-/// - `reqwest::Error::is_timeout()`（客户端级真超时，含 connect_timeout）
-///   → `Timeout`（语义不变，瞬态可重试）；
+/// - `reqwest::Error::is_timeout()` 且 `is_connect()`（连接阶段超时：
+///   黑洞/防火墙丢 SYN，Windows TCP 重传 ~21s 静默）→ `Unknown` + "connect
+///   error" 前缀 + 稳定标记 **"connect timeout"**（BUG-20261231-004：reqwest
+///   超时错误不带 os error 文案，伪装 Timeout 会让 B66 网络等待环形态表
+///   永远匹配不上——断网场景落 transient 快速环烧满重试终局裸报错；
+///   分诊后仍可重试，且断网自愈时 B66 环对症）；
+/// - `reqwest::Error::is_timeout()` 其余（读阶段真超时）→ `Timeout`
+///   （语义不变，瞬态可重试）；
 /// - 其余传输错误 → `Unknown`，message 以 **"connect error: "** 前缀 +
 ///   完整 source 链（DNS/连接/OS 根因原文）。该前缀是 agent loop transient
 ///   词表成员（"connect error"），也是 `llm_error_class` 的早判分支
 ///   （先于 auth/format，防 URL 孤立数字误分类）——可重试归宿有双保险。
 pub fn transport_error(provider: &str, model: &str, e: &reqwest::Error) -> FailoverError {
     if e.is_timeout() {
+        // BUG-20261231-004：连接阶段超时与读超时分诊（见函数文档）。
+        // is_connect() 命中 = SYN 未获响应（黑洞/防火墙），错误链不带
+        // os error 文案——落 "connect error" 盖章通道并加 "connect
+        // timeout" 稳定标记（recovery 形态表锚定它进 B66 网络等待环）。
+        if e.is_connect() {
+            let mut parts = vec![nemesis_utils::http_redact::reqwest_error_for_log(e)];
+            // 全限定调用：文件顶部 `use thiserror::Error` 已占 `Error` 名。
+            let mut src = std::error::Error::source(e);
+            while let Some(s) = src {
+                parts.push(s.to_string());
+                src = std::error::Error::source(s);
+            }
+            return FailoverError::Unknown {
+                provider: provider.to_string(),
+                message: format!(
+                    "connect error (model {}): connect timeout: {}",
+                    model,
+                    parts.join(": ")
+                ),
+            };
+        }
         return FailoverError::Timeout {
             provider: provider.to_string(),
             model: model.to_string(),

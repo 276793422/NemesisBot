@@ -116,6 +116,10 @@ pub(crate) fn is_unreachable_error_shape(err: &str) -> bool {
         "os error 10051", // WSAENETUNREACH 网络不可达
         "os error 10065", // WSAEHOSTUNREACH 主机不可达
         "os error 10060", // WSAETIMEDOUT 连接超时（快路径兜底）
+        // reqwest 连接阶段超时盖章标记（BUG-20261231-004）：reqwest 超时
+        // 错误不带 os error 文案，transport_error 的 is_connect 臂打此
+        // 稳定标记——黑洞/防火墙丢 SYN 的实机形态靠它进本表。
+        "connect timeout",
         // 类 Unix errno 文案：
         "network is unreachable", // ENETUNREACH（Linux 常见文案）
         "network unreachable",    // ENETUNREACH（其他平台变体）

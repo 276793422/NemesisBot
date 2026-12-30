@@ -224,6 +224,79 @@ async fn connection_refused_stays_in_transient_loop() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn connect_timeout_form_enters_network_wait_loop() {
+    // BUG-20261231-004：黑洞连接超时实机形态——transport_error 的
+    // is_connect 臂盖章 "connect timeout"（reqwest 超时错误不带 os error
+    // 文案）。修复前该形态进不了形态表，落 transient 快速环 3×21s 终局
+    // 裸报错。用完整 FailoverError Display 形态（含 "unknown error from
+    // provider" 前缀）钉住真实链路字符串。
+    let provider = UnreachableThenSuccess {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        fail_times: usize::MAX,
+        err_text: "unknown error from provider http-compat/testnet: connect error (model testnet): connect timeout: operation timed out".to_string(),
+    };
+    let agent_loop = AgentLoop::new(Box::new(provider), test_config());
+    let instance = AgentInstance::new(test_config());
+    let context = RequestContext::new("web", "chat1", "user1", "session1");
+
+    let events = agent_loop.run(&instance, "Hello", &context).await;
+
+    let errs: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Error(m) => Some(m.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        errs.iter().any(|m| m.contains("网络不可达，已探测 10 次")),
+        "connect timeout 形态必须进网络等待环: {errs:?}"
+    );
+    assert!(
+        errs.iter().any(|m| m.contains("connect timeout")),
+        "终局错误保留原始原因: {errs:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn plain_read_timeout_stays_in_transient_loop() {
+    // 边界守护：读阶段超时（Timeout 变体 Display，无 "connect timeout"
+    // 标记）不进网络等待环——响应读挂起不是断网，维持 transient 快速环
+    // 语义（BUG-20261231-004 分诊的另一侧）。
+    let provider = UnreachableThenSuccess {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        fail_times: usize::MAX,
+        err_text: "timeout calling provider http-compat/testnet".to_string(),
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let agent_loop = AgentLoop::new_bus(
+        Box::new(provider),
+        test_config(),
+        tx,
+        ConcurrentMode::Reject,
+        8,
+        0,
+    );
+    let instance = AgentInstance::new(test_config());
+    let context = RequestContext::new("web", "chat1", "user1", "session1");
+
+    let events = agent_loop.run(&instance, "Hello", &context).await;
+
+    assert!(
+        events.iter().any(|e| matches!(e, AgentEvent::Error(_))),
+        "读超时形态走 transient 快速耗尽终局: {events:?}"
+    );
+    let mut progresses = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        progresses.push(msg.content);
+    }
+    assert!(
+        progresses.iter().all(|m| !m.contains("网络等待")),
+        "读超时不得进网络等待环: {progresses:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn stream_interrupted_with_unreachable_stays_in_transient_loop() {
     // 流中断（头行前缀锚）+ 断网根因复合形态：留 transient 环
     // （partial 拼接续写语义不被等待环抢走——一次只改一个变量）。
