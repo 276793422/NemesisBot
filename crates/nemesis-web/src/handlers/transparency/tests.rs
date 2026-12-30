@@ -268,3 +268,37 @@ async fn concurrent_sets_merge_without_lost_update() {
         );
     }
 }
+
+// BUG-20261230-026 回归锁：updated_at 必须盖**本地**日历日。旧形态
+// Utc::now() 在 UTC+8 部署本地 0-8 点（UTC 日期落后于本地）把披露页
+// 「最近更新」（SecurityOverviewView 原样显示该串）标成昨日日期。
+// 断言锚 = Local 今天；before/after 双捕获吸收测试自身的跨日界时刻漂移。
+// 已知边界：UTC==Local 的时段（本地 08:00-24:00）该锁对「回退到 Utc」
+// 的变异不红——变异实证须在 0-8 点窗口跑（R6973 当轮在本地跨日界窗口
+// 完成红→绿实证）。
+#[tokio::test]
+async fn set_stamps_updated_at_with_local_calendar_date_bug20261230_026() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+    let h = TransparencyHandler;
+    let before = chrono::Local::now().date_naive().to_string();
+    h.handle_cmd(
+        "set",
+        Some(serde_json::json!({"enabled": true, "service_name": "svc"})),
+        &ctx,
+    )
+    .await
+    .expect("set 成功臂")
+    .expect("set 有回执");
+    let after = chrono::Local::now().date_naive().to_string();
+    let cfg = h
+        .handle_cmd("get", None, &ctx)
+        .await
+        .expect("get 成功臂")
+        .unwrap();
+    let stamped = cfg["updated_at"].as_str().expect("updated_at 是字符串");
+    assert!(
+        stamped == before || stamped == after,
+        "updated_at 必须是本地日历日（期望 {before}|{after}，实得 {stamped}）"
+    );
+}

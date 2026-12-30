@@ -79,7 +79,9 @@ impl ModuleHandler for TransparencyHandler {
                         *field = v.to_string();
                     }
                 }
-                cfg.updated_at = chrono::Utc::now().format("%Y-%m-%d").to_string();
+                // BUG-20261230-026：本地日历日——Utc 串让 UTC+8 部署本地
+                // 0-8 点的更新在披露页「最近更新」标成昨日。
+                cfg.updated_at = chrono::Local::now().format("%Y-%m-%d").to_string();
                 save_config(&workspace, &cfg)?;
                 drop(_g);
                 tracing::info!(
