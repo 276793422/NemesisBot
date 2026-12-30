@@ -2188,10 +2188,16 @@ fn contract_block_full_form_lists_all_kinds_and_selfcheck() {
 /// 命令形态约束：pidfile 用**工作区相对路径**（exec 锚点解析闸按设计拒绝
 /// 盘符绝对路径 token）；免双引号/管道；Set-Content 必须带 -Value
 /// （缺省等 pipeline 输入，零报错零落盘）——见 package_tests.rs 同款注释。
+///
+/// 前提重试（BUG-20261230-024）：Windows 臂在 CI 满载 shard 上 powershell
+/// 首启偶发拖过 15s 锚点超时窗——gc.pid 还没落盘整棵树已被超时树杀
+/// （12-23、12-30 两次 shard 7 单红，用例耗时恒 ≈15+3s，其余全绿）。这是
+/// 「测试前提没成立」的环境红，该回合的树杀路径根本没被检验。拿不到 PID
+/// 时整场景重来（二次起 powershell 映像已热），最多 3 次；三次都拿不到才
+/// 诚实 panic（附 ws 目录诊断，区分「启动慢」与「%TEMP% 被清扫」）。前提
+/// 成立的回合里树杀断言原样执行，不假绿。
 #[test]
 fn exec_anchor_timeout_kills_grandchild_tree() {
-    let ws = temp_workspace("exec-tree-kill");
-    let pidfile = ws.join("gc.pid");
     let command = if cfg!(windows) {
         "powershell -NoProfile -Command Set-Content -LiteralPath 'gc.pid' -Value $PID ; Start-Sleep -Seconds 300".to_string()
     } else {
@@ -2201,49 +2207,78 @@ fn exec_anchor_timeout_kills_grandchild_tree() {
     // 预算，gc.pid 未及落盘（2/2 face 复现；本机复现通过）；Linux 臂 sleep
     // 即启保持 3s。（BUG-20261222-014）
     let timeout_secs = if cfg!(windows) { 15 } else { 3 };
-    let (results, skipped) = run_anchors_dual_ext(
-        &exec_anchor(&command),
-        &ws,
-        None,
-        "",
-        &ExecAnchorPolicy::Enabled { timeout_secs },
-    );
-    if results.is_empty() {
-        // 工具探针瞬时误判 = EnvSkip 通道（诚实跳过，不假红）。
-        for note in &skipped {
-            eprintln!("[EnvSkip] exec 锚点树杀测试跳过: {note}");
+    let mut premise_err = String::new();
+    for attempt in 1..=3 {
+        let ws = temp_workspace("exec-tree-kill");
+        let pidfile = ws.join("gc.pid");
+        let (results, skipped) = run_anchors_dual_ext(
+            &exec_anchor(&command),
+            &ws,
+            None,
+            "",
+            &ExecAnchorPolicy::Enabled { timeout_secs },
+        );
+        if results.is_empty() {
+            // 工具探针瞬时误判 = EnvSkip 通道（诚实跳过，不假红）。
+            for note in &skipped {
+                eprintln!("[EnvSkip] exec 锚点树杀测试跳过: {note}");
+            }
+            return;
         }
+        assert!(!results[0].passed, "{}", results[0].detail);
+        assert!(
+            results[0].detail.contains("超时"),
+            "明细须诚实注明超时: {}",
+            results[0].detail
+        );
+
+        // 等孙进程把 PID 落盘（拿不到 = 环境不具备前提 → 整场景重来）。
+        let mut pid: Option<u32> = None;
+        for _ in 0..30 {
+            if let Ok(s) = std::fs::read_to_string(&pidfile) {
+                pid = s.trim().parse().ok();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let Some(gc_pid) = pid else {
+            premise_err = format!(
+                "孙进程 PID 未落盘（{:?}）——环境不具备该测试前提（第 {attempt}/3 次；{}）",
+                pidfile,
+                workspace_listing(&ws)
+            );
+            eprintln!("[前提重试] {premise_err}");
+            continue;
+        };
+
+        // 树杀后孙进程必须死（轮询给 taskkill/kill 传播时间）。
+        let mut dead = false;
+        for _ in 0..50 {
+            if !process_alive(gc_pid) {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(dead, "超时后孙进程 pid={gc_pid} 仍存活——树杀未落地");
         return;
     }
-    assert!(!results[0].passed, "{}", results[0].detail);
-    assert!(
-        results[0].detail.contains("超时"),
-        "明细须诚实注明超时: {}",
-        results[0].detail
-    );
+    panic!("{premise_err}");
+}
 
-    // 等孙进程把 PID 落盘（拿不到 = 环境不具备前提，诚实 panic 不假绿）。
-    let mut pid: Option<u32> = None;
-    for _ in 0..30 {
-        if let Ok(s) = std::fs::read_to_string(&pidfile) {
-            pid = s.trim().parse().ok();
-            break;
+/// 前提失败诊断：ws 目录是否还在、里面有什么（目录没了 = %TEMP% 被清扫；
+/// 目录在而空 = 孙进程启动慢）。
+fn workspace_listing(ws: &Path) -> String {
+    match std::fs::read_dir(ws) {
+        Ok(rd) => {
+            let names: Vec<String> = rd
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            format!("ws 目录在，内含 [{}]", names.join(", "))
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        Err(e) => format!("ws 目录不可读（疑似被清扫）: {e}"),
     }
-    let gc_pid =
-        pid.unwrap_or_else(|| panic!("孙进程 PID 未落盘（{:?}）——环境不具备该测试前提", pidfile));
-
-    // 树杀后孙进程必须死（轮询给 taskkill/kill 传播时间）。
-    let mut dead = false;
-    for _ in 0..50 {
-        if !process_alive(gc_pid) {
-            dead = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    assert!(dead, "超时后孙进程 pid={gc_pid} 仍存活——树杀未落地");
 }
 
 fn process_alive(pid: u32) -> bool {
