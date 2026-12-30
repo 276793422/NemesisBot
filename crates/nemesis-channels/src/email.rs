@@ -106,6 +106,41 @@ where
     }
 }
 
+/// Reads the SMTP greeting (RFC 5321 §4.2: "220-" continuation + "220 " final),
+/// returning the final line. Per-line IO_TIMEOUT budget (same as the original
+/// inline form). BUG-20261230-014：续行条数帽——行级帽只封单行，本循环逐行
+/// 重置 30s 超时，恶意服务器无限 `220-x` 慢滴曾可永久挂死本函数（
+/// dispatch_loop 串行 await，一条挂死 = 全通道出站停摆）；与 smtp_command
+/// 续行帽（BUG-20261221-060）同族同帽，横扫漏网位点收口。
+async fn smtp_read_greeting<R>(reader: &mut R) -> std::io::Result<String>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let mut buf = io_timeout(
+        "SMTP read greeting",
+        std::time::Duration::from_secs(IO_TIMEOUT_SECS),
+        smtp_read_line(reader),
+    )
+    .await?;
+    let mut continuations = 0usize;
+    while buf.len() >= 4 && buf.as_bytes()[3] == b'-' {
+        continuations += 1;
+        if continuations > MAX_SMTP_RESPONSE_LINES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("SMTP greeting exceeds {MAX_SMTP_RESPONSE_LINES} continuation lines"),
+            ));
+        }
+        buf = io_timeout(
+            "SMTP read greeting continuation",
+            std::time::Duration::from_secs(IO_TIMEOUT_SECS),
+            smtp_read_line(reader),
+        )
+        .await?;
+    }
+    Ok(buf)
+}
+
 /// Email channel configuration.
 /// SEC-002（BUG-20261111-068）：IMAP/SMTP 认证材料（username/password 对）
 /// 全脱敏——与 config 侧 MqttConfig 同原则。
@@ -499,24 +534,12 @@ impl EmailChannel {
         // 白名单 {220,235,250,334,354} 对错位响应照常放行（EHLO 槽读到
         // 问候终行 220、AUTH 槽吞掉 EHLO 的 250 多行……），直到 DATA 响应
         // 闸读到真实 354 假失败，而消息字节与终止符已写出、服务器照常
-        // 入队（邮件已投递 + 客户端报失败；上游重试即重复发信）。续行
-        // 消费循环与下方 smtp_command 的多行响应循环同形态。
-        let mut buf = io_timeout(
-            "SMTP read greeting",
-            std::time::Duration::from_secs(IO_TIMEOUT_SECS),
-            smtp_read_line(&mut reader),
-        )
-        .await
-        .map_err(|e| NemesisError::Channel(format!("SMTP read greeting failed: {e}")))?;
-        while buf.len() >= 4 && buf.as_bytes()[3] == b'-' {
-            buf = io_timeout(
-                "SMTP read greeting continuation",
-                std::time::Duration::from_secs(IO_TIMEOUT_SECS),
-                smtp_read_line(&mut reader),
-            )
+        // 入队（邮件已投递 + 客户端报失败；上游重试即重复发信）。
+        // BUG-20261230-014：续行条数帽收口于 smtp_read_greeting（同族
+        // smtp_command 续行帽 BUG-20261221-060，此前横扫漏网位点）。
+        let buf = smtp_read_greeting(&mut reader)
             .await
             .map_err(|e| NemesisError::Channel(format!("SMTP read greeting failed: {e}")))?;
-        }
 
         if !buf.starts_with("220") {
             return Err(NemesisError::Channel(format!(

@@ -1472,6 +1472,48 @@ async fn test_smtp_ehlo_continuation_flood_hits_cap() {
     server.abort();
 }
 
+// ---- BUG-20261230-014：SMTP 问候续行循环无帽（060 同族横扫漏网位点） ----
+
+/// 合法多行问候（RFC 5321 §4.2：`220-` 续行 + `220 ` 终行）整段消费，
+/// 返回终行——帽不误伤合法形态。
+#[tokio::test]
+async fn test_smtp_greeting_multiline_consumed_to_final() {
+    let (client, mut server) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let _ = server.write_all(b"220-a\r\n220-b\r\n220 ready\r\n").await;
+    });
+    let buf = smtp_read_greeting(&mut BufReader::new(client))
+        .await
+        .expect("合法多行问候必须消费到终行");
+    // smtp_read_line 不剥 CRLF（剥行尾是 ImapConnection::read_line 的行为；
+    // smtp_send 的 starts_with 判定原样兼容）。
+    assert_eq!(buf, "220 ready\r\n");
+}
+
+/// 问候续行洪泛（>128 条 `220-x`，无终行）必须报条数帽——无帽实现逐行
+/// 重置 30s 超时慢滴可永久挂死本函数（dispatch_loop 串行 await = 全通道
+/// 出站停摆；无帽实现本测试挂死，超时兜底红）。
+#[tokio::test]
+async fn test_smtp_greeting_continuation_flood_hits_cap() {
+    let (client, mut server) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let mut flood = String::new();
+        for _ in 0..(MAX_SMTP_RESPONSE_LINES + 1) {
+            flood.push_str("220-x\r\n");
+        }
+        let _ = server.write_all(flood.as_bytes()).await;
+    });
+    let err = smtp_read_greeting(&mut BufReader::new(client))
+        .await
+        .expect_err("问候续行洪泛必须报错");
+    assert!(
+        err.to_string().contains("continuation lines"),
+        "报错须点名条数帽，got: {err}"
+    );
+}
+
 // ---- BUG-20261113-127：sender_map 回复线索表容量帽 ----
 
 /// 家族纪律对齐（seen_uids 同款）：超帽必须修剪有界——插入点在 allow-list
