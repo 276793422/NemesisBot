@@ -577,12 +577,12 @@ impl CheckpointStore {
         let _ = nemesis_utils::fsutil::remove_dir_all_retry(&tmp);
         let mut init_opts = git2::RepositoryInitOptions::new();
         init_opts.bare(true).mkpath(true);
-        let new_repo = git2::Repository::init_opts(&tmp, &init_opts)
+        let mut new_repo = git2::Repository::init_opts(&tmp, &init_opts)
             .map_err(|e| format!("临时影子库创建失败: {e}"))?;
         new_repo
             .set_workdir(&root, false)
             .map_err(|e| format!("临时影子库 workdir 附加失败: {e}"))?;
-        Self::ensure_workdir(&new_repo, &root)?;
+        Self::ensure_workdir(&mut new_repo, &root)?;
         Self::ensure_alternates(&tmp, &root)
             .map_err(|e| format!("临时库 alternates 写失败: {e}"))?;
 
