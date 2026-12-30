@@ -2493,16 +2493,44 @@ pub async fn process_messages_with_router(
             }
         }
 
-        bus.publish_inbound(inbound);
-
-        tracing::debug!(
-            session_id = %msg.session_id,
-            sender_id = %msg.sender_id,
-            chat_id = %msg.chat_id,
-            "[WebServer] Message published to bus"
-        );
+        // BUG-20261230-018（016 同族横扫收尾）：接受度消费——总线拒绝
+        // （零入站订阅者）不得谎报「published」；语义见 publish_ingress_inbound。
+        publish_ingress_inbound(&bus, inbound, &msg.session_id, &msg.sender_id, &msg.chat_id);
     }
     tracing::debug!("[WebServer] Message processor stopped");
+}
+
+/// 入站发布接受度消费（BUG-20261230-018，016 同族横扫收尾）：主聊天入站
+/// 泵的 publish 不得语句位 fire-and-forget——总线拒绝（零入站订阅者，
+/// agent loop 重启/停机窗口）时用户行已入环并回声（客户端以为已发出），
+/// 无条件成功日志谎报投递（「发了怎么没人回」排障被指向假线索）。
+/// false 落 warn 注记「入环未处理」，true 维持 debug 现状；返回 bool
+/// 供回归锁断言。投递失败的补处理面（重试/告知用户）是设计决策，
+/// 不在本修复（见 BUG_FIX 已知边界）。
+fn publish_ingress_inbound(
+    bus: &nemesis_bus::MessageBus,
+    inbound: nemesis_types::channel::InboundMessage,
+    session_id: &str,
+    sender_id: &str,
+    chat_id: &str,
+) -> bool {
+    let delivered = bus.publish_inbound(inbound);
+    if delivered {
+        tracing::debug!(
+            session_id = %session_id,
+            sender_id = %sender_id,
+            chat_id = %chat_id,
+            "[WebServer] Message published to bus"
+        );
+    } else {
+        tracing::warn!(
+            session_id = %session_id,
+            sender_id = %sender_id,
+            chat_id = %chat_id,
+            "[WebServer] Message NOT delivered to bus (no inbound receivers — agent loop restart/shutdown window); user row persisted in chat history but will not be processed"
+        );
+    }
+    delivered
 }
 
 // ---------------------------------------------------------------------------
@@ -3602,6 +3630,10 @@ mod driveby_http_tests;
 // R4 覆盖率（2026-08-27）：workflow/chat/ 路径前缀静态壳 + bind-failed 错误路径。
 #[cfg(test)]
 mod r4_tests;
+
+// BUG-20261230-018（016 同族横扫收尾）：主聊天入站发布接受度消费。
+#[cfg(test)]
+mod ingress_delivery_tests;
 
 // AGT 覆盖率批次（2026-09-24）：签名/LSP 槽位、resolve_static_dir 与
 // DirectoryStaticFiles 越界、start() 成功路径、relay 路由外壳（/d 双变体 +
