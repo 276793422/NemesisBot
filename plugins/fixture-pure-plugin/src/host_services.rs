@@ -133,4 +133,27 @@ pub struct HostServices {
             out_value: *mut *mut c_char,
         ) -> i32,
     >,
+
+    // ---- 消费方请求投递（v5 尾插）----
+    /// 经宿主统一通道反连枢纽向消费方对端进程投递一行请求并等待回复（v5 尾插，
+    /// 2026-12-25 桌宠统一通道反连批 B1）。宿主把请求以信封
+    /// `{"reqId":N,"line":payload}` 写进该消费方反连连接的下行队列，对端进程的
+    /// 响应帧（`{"reqId":N,"reply"|"error"}`）兑现为返回值。
+    /// `plugin_name`：路由键——宿主按插件注册名校验路由到对应消费方枢纽
+    /// （未注册名 = -6，不跨消费方误路由）。`payload`：原样一行载荷（协议
+    /// 语义归插件与对端，宿主零解释）。`timeout_ms`：单超时（同时约束入队
+    /// 背压与响应等待）。
+    /// out_response：成功时宿主填回复行指针（调用方所有——经 `free_string`
+    /// 释放）；失败且细节可得时也填（`{"error":...}` 信封，同样归调用方）。
+    /// 返回：0=成功；-1=参数无效；-2=响应编码失败；-4=宿主未接线；-6=请求失败
+    /// （无连接/超时/链路丢失，细节在 out_response）。
+    /// **同步阻塞调用**——插件侧不得在异步 executor 线程直呼（spawn_blocking 纪律）。
+    pub request_consumer: Option<
+        extern "C" fn(
+            plugin_name: *const c_char,
+            payload: *const c_char,
+            timeout_ms: u32,
+            out_response: *mut *mut c_char,
+        ) -> i32,
+    >,
 }
