@@ -9122,6 +9122,53 @@ fn events_injector_consumes_bus_acceptance_bug20261214_024() {
 }
 
 // -------------------------------------------------------------------------
+// 审批续行注入器接受度消费（BUG-20261230-016 回归锁；024 同款镜像形态）
+// -------------------------------------------------------------------------
+// 旧形态（语句位 `bus.publish_inbound(...); true`）下臂② 必返回 true
+// = WebApprovalManager stale 裁决回灌把总线拒绝记成 delivered（审计日志
+// 谎报「已送达」——「批准后会话为何没续」排障被指向假线索）。
+// 突变验证：approval_continuation_injector 尾臂改回 `publish(...); true`
+// 本测 ② 必红。
+#[cfg(feature = "security")]
+#[test]
+fn approval_continuation_injector_consumes_bus_acceptance_bug20261230_016() {
+    let guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    unsafe { std::env::set_var("NEMESISBOT_HOME", tmp.path()) };
+
+    let bus = std::sync::Arc::new(nemesis_bus::MessageBus::new());
+    let router = std::sync::Arc::new(nemesis_web::ConvRouter::new());
+    let inject = crate::commands::gateway::post_agent::approval_continuation_injector(
+        std::sync::Arc::clone(&bus),
+        router,
+    );
+    let sk = "agent:main:session:r6965-approval-injector";
+
+    // ① chat_log 缺席 → false（占用闸先于发布，无双发布面；audit-only 语义）。
+    assert!(!inject(sk, "m"), "会话缺席必须 false（audit-only 语义）");
+
+    // ② jsonl 在盘 + 零订阅者 → false（接受度消费——旧形态恒 true =
+    //    delivered 谎报）。审批续行占用谓词有意保留 chat_log_exists
+    //    单形态（目标会话必曾发言，meta-only 不是可达形态——见构造器 doc）。
+    nemesis_agent::chat_log::append_chat_log(sk, "user", "m");
+    assert!(
+        !inject(sk, "m"),
+        "总线拒绝必须 false（诚实 audit-only，delivered 谎报根修）"
+    );
+
+    // ③ jsonl 在盘 + 订阅者在 → true + 订阅者真实收到。
+    let mut rx = bus.subscribe_inbound();
+    assert!(inject(sk, "m"), "在盘会话 + 订阅者必须可投递");
+    assert!(rx.try_recv().is_ok(), "报 true 时订阅者必须真实收到消息");
+
+    nemesis_agent::chat_log::delete_chat_log(sk);
+    unsafe { std::env::remove_var("NEMESISBOT_HOME") };
+    drop(guard);
+}
+
+// -------------------------------------------------------------------------
 // charter 未登记 WARN（#2 安全分级 ③；BUG-20261219-016 回归锁）
 // -------------------------------------------------------------------------
 

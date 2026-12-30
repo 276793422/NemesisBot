@@ -478,30 +478,15 @@ pub(crate) async fn run_runtime(
             // ProjectLoopManager 归属转发（同一入口两种归宿都命中）。会话
             // 在位检查（chat_log 已删 = 不造假投递）在闭包内做，manager 侧
             // 只管「发什么」。
-            web_mgr.set_continuation_injector({
-                let bus = bus.clone();
-                let conv_router = ctx.conv_router.clone();
-                std::sync::Arc::new(move |session_key: &str, content: &str| -> bool {
-                    if !nemesis_agent::chat_log::chat_log_exists(session_key) {
-                        return false;
-                    }
-                    // 出站回显键（单一解析 resolve_inject_chat_id）：
-                    // ConvRouter 活页绑定优先（回复实时推到正开着该
-                    // 会话的标签页），无绑定回落 web:<会话id>（死会话
-                    // 软失败 + 历史照落）——通道原生形态硬前提不变
-                    // （docs/BUG 同名文档）。信息类注入走 notice 构造器
-                    // （NoticeKind::ApprovalContinuation 烤死 class——
-                    // busy stash 合并注入，不排队回执物化幻影 user 行）。
-                    bus.publish_inbound(super::post_agent::system_notice_inbound(
-                        nemesis_types::channel::NoticeKind::ApprovalContinuation,
-                        "web",
-                        &super::post_agent::resolve_inject_chat_id(session_key, &conv_router),
-                        session_key,
-                        content.to_string(),
-                    ));
-                    true
-                })
-            });
+            web_mgr.set_continuation_injector(
+                // BUG-20261230-016：注入器抽取为构造函数（测试注入口），
+                // publish 接受度直通——总线拒绝必须落 false（诚实
+                // audit-only），不再语句位发布 + 无条件 true 谎报 delivered。
+                super::post_agent::approval_continuation_injector(
+                    bus.clone(),
+                    std::sync::Arc::clone(&ctx.conv_router),
+                ),
+            );
             // (b)（devtool-upgrade 阶段 7）：IM 通道审批卡 + 组合分流——
             // web/无上下文 → web_mgr（Dashboard 卡片，现状不变）；IM 通道
             // → ChannelApprovalManager（审批卡回发起对话 + /approve|/deny

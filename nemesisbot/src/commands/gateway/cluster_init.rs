@@ -2360,8 +2360,15 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                         // content 与 metadata.error 都用合并文本——B 端 error
                         // 回调的 response 为空，续行 tool 结果须携带真实错误。
                         .with_metadata("error", fail_text);
-                    bus_for_cb.publish_inbound(inbound);
-                    info!("[Gateway] Published cluster_continuation for task_id={}", task_id);
+                    // BUG-20261230-016 横向：发布接受度消费——拒绝不得谎报
+                    // 「Published」（诚实留痕纪律；结果仍在 task_result_store
+                    // + G5 恢复轮询兜底，注入丢失可诊断）。
+                    let delivered = bus_for_cb.publish_inbound(inbound);
+                    if delivered {
+                        info!("[Gateway] Published cluster_continuation for task_id={}", task_id);
+                    } else {
+                        warn!("[Gateway] cluster_continuation for task_id={} NOT delivered to bus (no receivers or bus closed); result retained in task_result_store with recovery polling fallback", task_id);
+                    }
                 }
 
                 // Route 3: Update TaskManager task status (for dashboard-initiated peer_chat).

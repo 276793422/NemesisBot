@@ -531,14 +531,56 @@ async fn run_script_live_orchestrates_type_click_extract() {
         }
     };
 
-    // data: URL 页面（单引号避转义地狱）：type 进输入框 → click 触发
-    // onclick 回显 → extract 读回显；details（open 态）+ 密码预填框 +
-    // 足量子树 = DOM 三动作编排断言面。
-    let page = "data:text/html,<input id='u' value='hello'>\
+    // BUG-20261228-106 修闸横扫漏网（本测试）：scheme 闸收紧后 data: URL
+    // 不再可导航（只放 http/https/about:blank），夹具的 data:text/html 页
+    // 恒被闸拒 → navigate 首步即 false → 七步断言必红（CI 无 sandbox 形态
+    // SKIP 所以两天未暴露）。改本地回环 HTTP 服务提供同一页面（端口 0 内
+    // 核分配，Connection: close + 限次 accept 防泄漏），编排七步与断言不变。
+    let html = "<input id='u' value='hello'>\
          <input id='pw' type='password' value='prefill-secret'>\
          <details id='d' open><summary>s</summary><p>body-text</p></details>\
          <button id='b' \
          onclick=\"document.getElementById('o').textContent='clicked '+document.getElementById('u').value\">go</button><div id='o'></div>";
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+    std::thread::spawn(move || {
+        let body = format!("<!doctype html><html><body>{html}</body></html>");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        // 页面加载 + favicon 探测等：上限 8 次后退出（测试生命周期内足够）。
+        // 每连接：先读请求头（未读字节在册就 close 会触发 RST——RST 连带
+        // 毁掉浏览器尚未读完的响应，ERR_CONNECTION_ABORTED），写响应，
+        // shutdown(Write) 发 FIN，再排读到 EOF 才 drop（干净关无 RST）。
+        for _ in 0..8 {
+            let (mut sock, _) = match listener.accept() {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let mut buf = [0u8; 4096];
+            let mut got = 0usize;
+            for _ in 0..8 {
+                match std::io::Read::read(&mut sock, &mut buf[got..]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        got += n;
+                        if buf[..got].windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if std::io::Write::write_all(&mut sock, response.as_bytes()).is_err() {
+                break;
+            }
+            let _ = sock.shutdown(std::net::Shutdown::Write);
+            let _ = std::io::copy(&mut sock, &mut std::io::sink());
+        }
+    });
+    let page = format!("http://127.0.0.1:{port}/");
     let args = json!({
         "steps": [
             {"action": "navigate", "url": page},

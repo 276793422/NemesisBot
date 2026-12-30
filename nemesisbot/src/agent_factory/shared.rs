@@ -1136,7 +1136,9 @@ pub(super) fn inject_spawn_fn(
                     // sender 保持 `subagent_continuation:{task_id}` 前缀形态
                     // （闸顶续行臂按前缀提取 task_id 路由）。status/error/
                     // source 章随行（续行 tool 结果组装消费）。
-                    bus.publish_inbound(
+                    // BUG-20261230-016 横向：发布接受度消费——拒绝不得谎报
+                    // 「published」（诚实留痕纪律；快照仍在续行 store）。
+                    let delivered = bus.publish_inbound(
                         nemesis_types::channel::InboundMessage::continuation(
                             format!(
                                 "{}{}",
@@ -1154,11 +1156,19 @@ pub(super) fn inject_spawn_fn(
                         .with_metadata_opt("error", error)
                         .with_metadata("source", "background_subagent"),
                     );
-                    tracing::info!(
-                        task_id = %bg_task_id,
-                        status,
-                        "[SpawnTool] background sub-agent finished, completion published to bus"
-                    );
+                    if delivered {
+                        tracing::info!(
+                            task_id = %bg_task_id,
+                            status,
+                            "[SpawnTool] background sub-agent finished, completion published to bus"
+                        );
+                    } else {
+                        tracing::warn!(
+                            task_id = %bg_task_id,
+                            status,
+                            "[SpawnTool] background sub-agent finished, completion NOT delivered to bus (no receivers or bus closed); snapshot remains in continuation store"
+                        );
+                    }
                 });
                 Ok(format!("__BG_SPAWN__:{}", task_id))
             })

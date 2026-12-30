@@ -2951,6 +2951,45 @@ pub(crate) fn events_injector(
     })
 }
 
+/// 审批续行注入器构造（BUG-20261230-016：接受度消费 + 测试注入口；装配点
+/// gateway/runtime.rs stale 审批续行块）。返回值语义与 [`events_injector`]
+/// 同族：
+/// - false = 会话不在盘（chat_log 已删，先于发布）**或**总线拒绝（零订阅
+///   者/关闭——agent 重启窗口/停机）——消费方 WebApprovalManager stale
+///   裁决回灌按 false 落 warn「audit-only」（旧形态语句位发布 + 无条件
+///   `true` = 注入被总线静默丢弃仍记 info「delivered」——024 同款谎报，
+///   「批准后会话为何没续」排障被日志指向假线索）；
+/// - true = 消息已交 ≥1 个入站订阅者（delivered 账实相符）。
+///
+/// 占用谓词保留 `chat_log_exists` 单形态（与 [`events_injector`] 的
+/// session_occupied 双形态**有意分叉**）：审批续行的目标会话必曾发言
+/// （卡在轮次中签发），meta-only 会话不是可达形态——023 的「新建未发言
+/// 也要可达」诉求在此不存在，收窄谓词防向空壳会话造假投递。
+#[cfg(feature = "security")]
+pub(crate) fn approval_continuation_injector(
+    bus: std::sync::Arc<nemesis_bus::MessageBus>,
+    conv_router: nemesis_web::SharedConvRouter,
+) -> std::sync::Arc<dyn Fn(&str, &str) -> bool + Send + Sync> {
+    std::sync::Arc::new(move |session_key: &str, content: &str| -> bool {
+        if !nemesis_agent::chat_log::chat_log_exists(session_key) {
+            return false;
+        }
+        // 出站回显键（单一解析 resolve_inject_chat_id）：ConvRouter
+        // 活页绑定优先（回复实时推到正开着该会话的标签页），
+        // 无绑定回落 web:<会话id>（死会话软失败 + 历史照落）——
+        // 通道原生形态硬前提不变（docs/BUG 同名文档）。信息类注入走
+        // notice 构造器（NoticeKind::ApprovalContinuation 烤死 class——
+        // busy stash 合并注入，不排队回执物化幻影 user 行）。
+        bus.publish_inbound(system_notice_inbound(
+            nemesis_types::channel::NoticeKind::ApprovalContinuation,
+            "web",
+            &resolve_inject_chat_id(session_key, &conv_router),
+            session_key,
+            content.to_string(),
+        ))
+    })
+}
+
 /// 驱动器注入裁决三态（BUG-20261214-021）：注入是否真正到达消费面。
 /// 旧形态注入闭包返回 bool 且 publish fire-and-forget——总线拒绝（零订阅
 /// 者）被当成投递成功，wake 落账后丢失。

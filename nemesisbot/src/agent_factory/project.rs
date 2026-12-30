@@ -513,12 +513,23 @@ pub(super) fn inject_project_spawn_fn(
                     // 短路进主 loop（项目快照在项目 loop 的 continuation
                     // store，主 loop 加载必 miss）。
                     msg.session_key = bg_parent_session_key;
-                    bus.publish_inbound(msg);
-                    tracing::info!(
-                        task_id = %bg_task_id,
-                        status,
-                        "[SpawnTool] project loop background sub-agent finished, completion published to bus"
-                    );
+                    // BUG-20261230-016 横向：发布接受度消费——拒绝（零订阅
+                    // 者/总线关闭）不得谎报「published」（诚实留痕纪律；
+                    // 快照仍在项目 loop continuation store，重启可恢复）。
+                    let delivered = bus.publish_inbound(msg);
+                    if delivered {
+                        tracing::info!(
+                            task_id = %bg_task_id,
+                            status,
+                            "[SpawnTool] project loop background sub-agent finished, completion published to bus"
+                        );
+                    } else {
+                        tracing::warn!(
+                            task_id = %bg_task_id,
+                            status,
+                            "[SpawnTool] project loop background sub-agent finished, completion NOT delivered to bus (no receivers or bus closed); snapshot remains in project loop continuation store"
+                        );
+                    }
                 });
                 Ok(format!("__BG_SPAWN__:{}", task_id))
             })
