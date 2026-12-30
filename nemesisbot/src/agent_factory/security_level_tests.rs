@@ -283,7 +283,7 @@ async fn off_level_tool_config_boundary_and_ssrf_host() {
     let off_home = unique_home("off_boundary");
     write_config(&off_home, Some("off"));
     let cfg = nemesis_config::load_config(&off_home.join("config.json")).expect("config parses");
-    let (tc, _, _) = build_shared_tool_config(&shared_for(&off_home), &cfg, "mini-model", None);
+    let (tc, _, _, _) = build_shared_tool_config(&shared_for(&off_home), &cfg, "mini-model", None);
     let boundary = tc.workspace_boundary.expect("boundary present");
     assert!(!boundary.restrict, "off 缺席 → 围栏缺省放开（档位联动）");
     assert!(
@@ -305,7 +305,8 @@ async fn off_level_tool_config_boundary_and_ssrf_host() {
     )
     .unwrap();
     let cfg2 = nemesis_config::load_config(&off_home2.join("config.json")).expect("config parses");
-    let (tc2, _, _) = build_shared_tool_config(&shared_for(&off_home2), &cfg2, "mini-model", None);
+    let (tc2, _, _, _) =
+        build_shared_tool_config(&shared_for(&off_home2), &cfg2, "mini-model", None);
     assert!(
         tc2.workspace_boundary.expect("boundary present").restrict,
         "off + 显式 restrict=true = true（显式键永远优先——围栏无主闸例外）"
@@ -321,7 +322,7 @@ async fn off_level_tool_config_boundary_and_ssrf_host() {
         ..Default::default()
     });
     let cfg3 = nemesis_config::load_config(&off_home3.join("config.json")).expect("config parses");
-    let (tc3, _, _) = build_shared_tool_config(&shared3, &cfg3, "mini-model", None);
+    let (tc3, _, _, _) = build_shared_tool_config(&shared3, &cfg3, "mini-model", None);
     assert!(
         tc3.security.is_none(),
         "off + shared 插件在场 → SSRF 宿主槽仍 None（宿主随管线关）"
@@ -337,7 +338,7 @@ async fn off_level_tool_config_boundary_and_ssrf_host() {
         ..Default::default()
     });
     let cfg4 = nemesis_config::load_config(&home4.join("config.json")).expect("config parses");
-    let (tc4, _, _) = build_shared_tool_config(&shared4, &cfg4, "mini-model", None);
+    let (tc4, _, _, _) = build_shared_tool_config(&shared4, &cfg4, "mini-model", None);
     assert!(
         tc4.security.is_some(),
         "basic 缺席 + shared 插件 → SSRF 宿主照挂（零漂移）"

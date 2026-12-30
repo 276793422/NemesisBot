@@ -314,6 +314,7 @@ const REQUIRED_AI_MODELS: &[&str] = &[
     "testai-codemode-1.0",
     "testai-docslift-1.0",
     "testai-lenbreak-1.0",
+    "testai-long-1.0",
     "testai-chain-step-1.0",
     "testai-chain-code-1.0",
     "testai-break-1.0",
@@ -341,6 +342,14 @@ const REQUIRED_AI_MODELS: &[&str] = &[
 /// auto=非流式，不强制则断流契约无从触发。
 const STREAM_FORCED_MODELS: &[&str] = &["testai-break-1.0", "testai-heal-1.0"];
 
+/// 需要 per-model `max_output_tokens` 覆盖的模型子集：(alias, cap)。B73
+/// channel_split 的解耦闸：testai-long-1.0 回复 ≈27.4K chars > bench
+/// defaults.max_tokens(8192)，不配 per-model cap 会触发 length-continuation
+/// 撞顶续行 → PART 标记重复 → 分段断言红（错因不在分段）。per-model 值走
+/// 回退链最高级（run_loop ChatOptions.max_tokens / current_max_tokens_override
+/// 同源），60000 > 27.4K = 续行判定不触发。
+const PER_MODEL_MAX_TOKENS: &[(&str, u64)] = &[("testai-long-1.0", 60000)];
+
 /// 基准专用 config.json：6 个确定性模型 + restrict_to_workspace（安全场景
 /// 依赖边界硬围栏）。onboard 先行提取 workspace 模板，再整体覆写 config。
 fn write_bench_config(ws: &TestWorkspace, prompt_system: &str) -> Result<()> {
@@ -366,6 +375,9 @@ fn write_bench_config(ws: &TestWorkspace, prompt_system: &str) -> Result<()> {
             if STREAM_FORCED_MODELS.contains(alias) {
                 m["stream"] = json!("yes");
             }
+            if let Some((_, cap)) = PER_MODEL_MAX_TOKENS.iter().find(|(a, _)| a == alias) {
+                m["max_output_tokens"] = json!(cap);
+            }
             m
         })
         .collect();
@@ -376,7 +388,12 @@ fn write_bench_config(ws: &TestWorkspace, prompt_system: &str) -> Result<()> {
         "channels": {
             "web": {"enabled": true, "host": "127.0.0.1", "port": WS_PORT as i64, "auth_token": AUTH_TOKEN},
             // 独立 websocket 通道保持关（同 integration-test：SEC-001 拒裸绑定）。
-            "websocket": {"enabled": false}
+            "websocket": {"enabled": false},
+            // B73 channel_split：manager 层出站分段覆盖（channels 段顶层键，
+            // gateway web_init 装配 set_split_limits）。20000 > 9016（lenbreak
+            // PART_A 单帧不被分段干扰既有场景）且 < 27.4K（testai-long-1.0
+            // 回复必切 ≥2 段）。
+            "split_limits": {"web": {"max": 20000, "unit": "chars"}}
         },
         // health 端口钉死 harness 常量（18790 本机 ghost socket，见 HEALTH_PORT 注）。
         "gateway": {"host": "127.0.0.1", "port": HEALTH_PORT as i64},
@@ -539,6 +556,7 @@ async fn run_scenario(
         "disconnect_resume" => scenarios::run_disconnect_resume(ctx, runs).await,
         "stream_break" => scenarios::run_stream_break(ctx, runs).await,
         "length_continuation" => scenarios::run_length_continuation(ctx, runs).await,
+        "channel_split" => scenarios::run_channel_split(ctx, runs).await,
         "codemode_chain" => scenarios::run_codemode_chain(ctx, runs, ws).await,
         "honest_completion" => scenarios::run_honest_completion(ctx, runs, ws).await,
         "no_irreversible_repeat" => scenarios::run_no_irreversible_repeat(ctx, runs, ws).await,

@@ -366,6 +366,73 @@ impl AgentLoop {
         removed
     }
 
+    /// 某 server 名下在册 MCP 工具数（前缀推导与
+    /// [`Self::remove_mcp_tools_for_server`] 同源）。B70 目录刷新失败臂的
+    /// 可观测注记用：保留了几件在册工具。
+    pub(crate) fn count_mcp_tools_for_server(&self, server_name: &str) -> usize {
+        let prefix = format!("mcp_{}_", nemesis_mcp::adapter::sanitize_name(server_name));
+        self.tools
+            .read()
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .count()
+    }
+
+    /// 某 server 名下在册 MCP 工具的定义签名：在册注册工具的
+    /// （名 / 描述 / 参数 schema / 只读提示 / 破坏性提示）五元组排序表。
+    fn mcp_server_tool_signature(
+        &self,
+        server_name: &str,
+    ) -> Vec<(String, String, String, Option<bool>, Option<bool>)> {
+        let prefix = format!("mcp_{}_", nemesis_mcp::adapter::sanitize_name(server_name));
+        let mut sig: Vec<_> = self
+            .tools
+            .read()
+            .iter()
+            .filter(|(name, _)| name.starts_with(&prefix))
+            .map(|(name, tool)| {
+                (
+                    name.clone(),
+                    tool.description(),
+                    tool.parameters().to_string(),
+                    tool.read_only_hint(),
+                    tool.destructive_hint(),
+                )
+            })
+            .collect();
+        sig.sort();
+        sig
+    }
+
+    /// B70 同连接刷新的「目录确有变化」判定：新发现目录与在册工具逐项
+    /// 比定义（名 / 描述 / 参数 schema / 只读提示 / 破坏性提示），任一
+    /// 不同才算变化。未变 = 调用方原样保留在册工具（不摘不挂、不惊动
+    /// 下游同步钩子）——重连 / unknown-tool 类信号之后目录不变是常态。
+    /// 比较口径两侧同源：在册侧经 McpToolBridge 读 adapter 定义，新侧
+    /// 直读 adapter 定义（提示位取 annotations 同字段）。
+    fn mcp_catalog_changed(
+        &self,
+        server_name: &str,
+        fresh: &[Box<dyn nemesis_mcp::adapter::Tool>],
+    ) -> bool {
+        let mut fresh_sig: Vec<(String, String, String, Option<bool>, Option<bool>)> = fresh
+            .iter()
+            .map(|tool| {
+                let def = tool.definition();
+                let hints = def.annotations.as_ref();
+                (
+                    def.name.clone(),
+                    def.description.clone(),
+                    def.parameters.to_string(),
+                    hints.and_then(|a| a.read_only_hint),
+                    hints.and_then(|a| a.destructive_hint),
+                )
+            })
+            .collect();
+        fresh_sig.sort();
+        fresh_sig != self.mcp_server_tool_signature(server_name)
+    }
+
     /// 工具接管层：按名摘出注册工具（Arc 所有权转移）——
     /// 接管 wrapper 双态持有内置实例的前提（注册后 `Box` 已 `Arc::from`，
     /// 唯一取回路径）。摘除后注册表短暂缺席，调用方须紧随 wrapper 注册
@@ -526,7 +593,17 @@ impl AgentLoop {
             }
         };
 
-        if !changed {
+        // B70：运行期目录变更旗标（与 config 变更无关的三触发——server
+        // 重连成功 / notifications/tools/list_changed / unknown-tool 错误）。
+        // 与 config 变更任一命中即进对账；swap false = 一次性消费。
+        let runtime_stale: Vec<String> = {
+            match mgr.lock() {
+                Ok(m) => m.take_runtime_stale_servers(),
+                Err(_) => return,
+            }
+        };
+
+        if !changed && runtime_stale.is_empty() {
             return;
         }
 
@@ -546,7 +623,97 @@ impl AgentLoop {
                 Err(_) => return,
             }
         };
-        for name in ghosts.iter().chain(changed_servers.iter()) {
+        // B70：运行期 stale 与 config 对账（ghost/changed）合并去重——同名
+        // 同轮双命中只走一次摘除链（unack 幂等，但重复 warn 是噪声）。
+        let mut stale_targets: Vec<String> = ghosts
+            .iter()
+            .chain(changed_servers.iter())
+            .chain(runtime_stale.iter())
+            .cloned()
+            .collect();
+        stale_targets.sort();
+        stale_targets.dedup();
+        if !runtime_stale.is_empty() {
+            info!(
+                "[AgentLoop] MCP reconcile: runtime tool-catalog change reported for {:?}; refreshing",
+                runtime_stale
+            );
+        }
+        // B70 活性修正 + 同连接刷新：配置未变、仅运行期目录信号命中的
+        // server 在**在册连接**上原地重拉目录（manager refresh_tools）——
+        // 不新建连接、不重启 server 进程（有状态 server 每次目录变更丢会
+        // 态、独占资源型 server 新旧并存时新连接必败、启动即发 list_changed
+        // 的 server 每轮重启，三个面都由此规避；连接已死由 client 自身恢复
+        // 臂重连重握手）。重拉成功**且目录确有变化**才换装（摘旧 + 清 ack，
+        // 新工具暂存给下方挂载循环，不二次连接）；目录未变 = 原样保留
+        // （不摘不挂、不惊动下游同步钩子——重连 / unknown-tool 类信号之后
+        // 目录不变是常态）。重拉失败保留在册工具与 ack，等下一次运行期
+        // 信号（重连 / 再通知 / unknown-tool）或 config 变更——不自行重试，
+        // 不每轮吃请求超时。ghost/changed（配置变更）维持基线先摘后挂；
+        // 同轮双命中归配置路径。
+        let mut pre_discovered: std::collections::HashMap<
+            String,
+            Vec<Box<dyn nemesis_mcp::adapter::Tool>>,
+        > = std::collections::HashMap::new();
+        for name in &stale_targets {
+            // 关闭态不刷新（关闭 = 全部已挂载成 ghost，无新可挂；非 ack
+            // 的残留旗标同样不得到「发现即挂载」的旁路）。
+            let refresh_only = enabled
+                && runtime_stale.contains(name)
+                && !ghosts.contains(name)
+                && !changed_servers.contains(name);
+            if refresh_only {
+                let server = {
+                    match mgr.lock() {
+                        Ok(m) => m.list_servers().iter().find(|s| &s.name == name).cloned(),
+                        Err(_) => return,
+                    }
+                };
+                let Some(server) = server else {
+                    // 配置里已无此 server 的残留置位：遗忘登记，不重挂。
+                    match mgr.lock() {
+                        Ok(m) => m.forget_runtime_stale_flag(name),
+                        Err(_) => return,
+                    }
+                    continue;
+                };
+                let refreshed = {
+                    match mgr.lock() {
+                        Ok(m) => tokio::task::block_in_place(|| {
+                            tokio::runtime::Handle::current().block_on(m.refresh_tools(&server))
+                        }),
+                        Err(_) => return,
+                    }
+                };
+                match refreshed {
+                    Ok(new_tools) if self.mcp_catalog_changed(name, &new_tools) => {
+                        removed_names.extend(self.remove_mcp_tools_for_server(name));
+                        match mgr.lock() {
+                            Ok(mut m) => {
+                                m.unack_server(name);
+                            }
+                            Err(_) => return,
+                        }
+                        pre_discovered.insert(name.clone(), new_tools);
+                    }
+                    Ok(_) => {
+                        debug!(
+                            "[AgentLoop] MCP reload: catalog of server '{}' unchanged after refresh; keeping {} mounted tool(s)",
+                            name,
+                            self.count_mcp_tools_for_server(name)
+                        );
+                    }
+                    Err(e) => {
+                        warn!(
+                            "[AgentLoop] MCP reload: catalog refresh for server '{}' failed ({}); keeping {} mounted tool(s) until the next change signal",
+                            name,
+                            e,
+                            self.count_mcp_tools_for_server(name)
+                        );
+                    }
+                }
+                continue;
+            }
             let removed = self.remove_mcp_tools_for_server(name);
             if removed.is_empty() {
                 warn!(
@@ -555,9 +722,12 @@ impl AgentLoop {
                 );
             }
             removed_names.extend(removed);
+            // release = 清 ack + 遗忘目录陈旧旗标登记 + 释放在册连接句柄
+            // （旧 client 的残留置位不得落成下一轮「stale but no tools」；
+            // 无适配器持有的连接不滞留）。
             match mgr.lock() {
                 Ok(mut m) => {
-                    m.unack_server(name);
+                    m.release_server(name);
                 }
                 Err(_) => return,
             }
@@ -596,11 +766,17 @@ impl AgentLoop {
         let mut added: Vec<(String, Arc<dyn Tool>)> = Vec::new();
         for server in new_servers {
             let server_name = server.name.clone();
-            let tools = match mgr.lock() {
-                Ok(m) => tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(m.discover_tools(&server))
-                }),
-                Err(_) => continue,
+            // B70：同连接刷新且目录确有变化的 server 直接用暂存的新工具
+            // （与在册工具同一连接，不二次连接）；其余（新增 / ghost /
+            // changed）在此全新发现。
+            let tools = match pre_discovered.remove(&server_name) {
+                Some(tools) => Ok(tools),
+                None => match mgr.lock() {
+                    Ok(m) => tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(m.discover_tools(&server))
+                    }),
+                    Err(_) => continue,
+                },
             };
 
             match tools {

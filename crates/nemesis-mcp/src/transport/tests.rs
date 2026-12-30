@@ -512,3 +512,38 @@ async fn s1_shared_mock_transport_take_requests_drains_empty() {
     assert!(t.take_requests().await.is_empty());
     assert_eq!(t.request_count().await, 0);
 }
+
+// ===========================================================================
+// B68 复查修复：server→client 请求回执（stdio / HTTP 单一真相源
+// `server_request_reply`）——`ping` 回空 result（规范 MUST），其余能力类
+// 请求回 -32601。
+// ===========================================================================
+
+#[test]
+fn b68_server_request_reply_ping_empty_result() {
+    for id in [serde_json::json!(3), serde_json::json!("srv-ping")] {
+        let reply = server_request_reply(&id, "ping");
+        assert_eq!(reply["jsonrpc"], "2.0");
+        assert_eq!(reply["id"], id, "id 原样回填（数字/字符串两态）");
+        assert_eq!(reply["result"], serde_json::json!({}));
+        assert!(
+            reply.get("error").is_none(),
+            "ping 回执不得带 error，实际 {reply}"
+        );
+    }
+}
+
+#[test]
+fn b68_server_request_reply_capability_request_minus_32601() {
+    let reply = server_request_reply(&serde_json::json!(7), "sampling/createMessage");
+    assert_eq!(reply["jsonrpc"], "2.0");
+    assert_eq!(reply["id"], 7);
+    assert!(reply.get("result").is_none());
+    assert_eq!(reply["error"]["code"], -32601);
+    assert_eq!(reply["error"]["message"], "Method not found");
+    let data = reply["error"]["data"].as_str().unwrap_or("");
+    assert!(
+        data.contains("sampling/createMessage") && data.contains("capability not declared"),
+        "data 必须带方法名与能力未宣告语义，实际 {data}"
+    );
+}

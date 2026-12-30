@@ -779,6 +779,24 @@ fn tier_lists_background_tools() {
     assert!(tier_allowed_tools(ModelTier::Big).is_empty());
 }
 
+// B77 剩余上下文只读观测面：Normal+ 供给（Mini 不给——纯观测工具小模型
+// 轮次价值低；big 全量天然含）。
+#[test]
+fn session_context_status_tier_availability() {
+    let normal = tier_allowed_tools(ModelTier::Normal);
+    assert!(
+        normal.contains(&"session_context_status"),
+        "session_context_status in Normal"
+    );
+    let mini = tier_allowed_tools(ModelTier::Mini);
+    assert!(
+        !mini.contains(&"session_context_status"),
+        "Mini excluded by design (pure observation, low turn value for small models)"
+    );
+    // Big/Auto see everything (empty slice = no filtering).
+    assert!(tier_allowed_tools(ModelTier::Big).is_empty());
+}
+
 // [SEALED 2026-11-08] exec_async 已封存（registry 注册点同步封存）——
 // 白名单面必须与注册面一致消失，防止「白名单还在、注册缺席」的静默断供
 // 或「注册复活、白名单缺席」的半态恢复。

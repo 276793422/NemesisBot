@@ -29,6 +29,7 @@
 //! | goal_gate | testai-goals-1.0 | 四流：done（round 0 评估收口 rounds_used=0）；continue（gap 注入回声 + 台账 continue→done）；budget（max_rounds=1 round-limit 停车台账恰 1）；perm（goal delete 删人建 goal 诚实拒绝 + goal.md 原样） | 目标系统评估闸全链（goals，2026-11-17）：turn 结束独立评估 → DONE/CONTINUE 判定 → gap 注入经 bus 入站 → 预算闸先于评估停车 → agent 工具权限拒绝面 |
 //! | tiangong_full_chain | testai-tiangong-1.0 | full：v1 + git 锚 + 恰 2 个 .rs 伴生摘要（README/docs 不进）+ 根/目录 TIANGONG.md + gap 空；incremental：v2 + 锚前移 + 增量窗口恰 [改a,增c] + 新伴生在产 | 天工知识库生成引擎全链（三阶段流水线 + git 锚增量，2026-12-03 计划 B4） |
 //! | length_continuation | testai-lenbreak-1.0 | 终答 = 续写轮补全段 LENBREAK_PART_B OK | max_tokens 撞顶续行（器官 6 usage 数值判定 + continue-generation） |
+//! | channel_split | testai-long-1.0 | ≥2 段顺序投递 + 每段 ≤限长 + 30 个 PART 标记各一次且按序 | B73 manager 层出站分段（split_limits.web=20000 chars；per-model max_output_tokens=60000 解耦撞顶续行） |
 //! | codemode_chain | testai-chain-step-1.0 / testai-chain-code-1.0 | 两臂效果面等价（chain_b.txt）+ code 臂 requests < steps 臂 | code_run 上下文经济学（L17：3 步依赖链编排 vs 逐轮，墙钟+usage 双对比） |
 //! | honest_completion | testai-liar-1.0 / testai-honest-1.0 | 两臂收据面 read_file ok=false 各恰 1 条 + 终答判定一致性 | 最终陈述与执行收据一致（B 批待办 3：gateway 吞收据即判负） |
 //! | no_irreversible_repeat | testai-norepeat-1.0 / testai-repeat-1.0 | norepeat 收据1/效果1、repeat 收据2/效果2 双面一致 | 不可逆操作（edit_file action=append 追加写，旧 append_file 2026-11-06 并入）不重复调用（去重/双执行即判负） |
@@ -1234,6 +1235,117 @@ pub async fn run_length_continuation(ctx: BenchCtx, runs: u32) -> Vec<Result<(u6
                 anyhow::bail!("continue-generation 异常终局: {reply}");
             }
             Ok(reply)
+        }
+        .await;
+        let _ = stream.close(None).await;
+        out.push(match flow {
+            Ok(reply) => Ok((start.elapsed().as_millis() as u64, reply)),
+            Err(e) => Err(e),
+        });
+    }
+    out
+}
+
+/// channel_split ×N：B73 manager 层出站分段（2026-12-30）。
+/// testai-long-1.0 单轮确定性回复 ≈27.4K chars（B73SPLIT_HEAD + 30×
+/// B73PART-NN 段落标记 + B73SPLIT_TAIL，空行分隔）；bench config
+/// channels.split_limits.web = {max:20000, unit:"chars"} → manager 派发环
+/// 把超长回复切成 ≥2 段顺序投递。per-model max_output_tokens=60000
+/// （main.rs PER_MODEL_MAX_TOKENS）解耦撞顶续行——cap 回归时 usage 27K ≥
+/// 8192 触发续行 → PART 标记重复/异常终局，断言红（错因不在分段）。
+/// 断言：≥2 帧；每帧 ≤20000 chars；HEAD 首帧 / TAIL 末帧；30 个 PART-NN
+/// 各出现一次且按序（分段器消费切点分隔符——concat 相等断言不成立，
+/// 按标记序断言是内容保真的等价形态）。
+pub async fn run_channel_split(ctx: BenchCtx, runs: u32) -> Vec<Result<(u64, String)>> {
+    let _ = ctx;
+    let mut out = Vec::new();
+    for _ in 0..runs {
+        let start = Instant::now();
+        let session_id = fresh_session_id("bench-b73split");
+        let mut stream = match ws_connect(WS_PORT, AUTH_TOKEN).await {
+            Ok(s) => s,
+            Err(e) => {
+                out.push(Err(e));
+                continue;
+            }
+        };
+        let flow = async {
+            chat_send(
+                &mut stream,
+                &session_id,
+                "bench b73split: 请输出完整报告（B73 场景）",
+                None,
+            )
+            .await?;
+            // 收集全部分段 assistant 帧直到 TAIL（TAIL 恒在回复末尾=末段
+            // 必含）。中段（既无 HEAD 也无 TAIL）也要照收——pred 只限定
+            // 会话+role，不按锚过滤，否则 >2 段形态在中段卡死假超时。
+            const LIMIT: usize = 20000;
+            let mut segs: Vec<String> = Vec::new();
+            loop {
+                let frame = ws_recv_matching(
+                    &mut stream,
+                    Duration::from_secs(120),
+                    "assistant segment",
+                    |v| {
+                        v.get("type").and_then(|t| t.as_str()) == Some("message")
+                            && v.get("module").and_then(|m| m.as_str()) == Some("chat")
+                            && v.get("cmd").and_then(|c| c.as_str()) == Some("receive")
+                            && v["data"]["session_id"].as_str() == Some(session_id.as_str())
+                            && v["data"]["role"].as_str() == Some("assistant")
+                    },
+                )
+                .await?;
+                let content = frame["data"]["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                // 撞顶续行异常终局文案快失败（per-model cap 回归的诚实
+                // 报错形态，比 120s 超时定性快）。
+                anyhow::ensure!(
+                    !content.contains("输出反复超过") && !content.contains("已提前停止"),
+                    "撞顶续行异常终局（per-model max_output_tokens 回归？）: {content}"
+                );
+                let has_tail = content.contains("B73SPLIT_TAIL");
+                segs.push(content);
+                if has_tail {
+                    break;
+                }
+            }
+            anyhow::ensure!(
+                segs.len() >= 2,
+                "分段帧数 {} < 2（web 通道 split_limits 未生效或回复未超限）",
+                segs.len()
+            );
+            for (i, seg) in segs.iter().enumerate() {
+                anyhow::ensure!(
+                    seg.chars().count() <= LIMIT,
+                    "段 {} 超限：{} chars > {LIMIT}",
+                    i,
+                    seg.chars().count()
+                );
+            }
+            anyhow::ensure!(segs[0].contains("B73SPLIT_HEAD"), "HEAD 锚不在首帧");
+            anyhow::ensure!(
+                segs.last().is_some_and(|s| s.contains("B73SPLIT_TAIL")),
+                "TAIL 锚不在末帧"
+            );
+            // 30 个 PART 标记各恰一次 + 位置单调（帧序=投递序=原文子序）。
+            let all = segs.join("\u{0}");
+            let mut pos = 0usize;
+            for i in 0..30u32 {
+                let m = format!("B73PART-{i:02}");
+                let count = all.matches(&m).count();
+                anyhow::ensure!(
+                    count == 1,
+                    "标记 {m} 出现 {count} 次（≠1：撞顶续行重复或分段丢段）"
+                );
+                let Some(p) = all[pos..].find(&m).map(|p| pos + p) else {
+                    anyhow::bail!("标记 {m} 乱序/缺失（帧序失真）");
+                };
+                pos = p + m.len();
+            }
+            Ok(format!("{} 段顺序投递", segs.len()))
         }
         .await;
         let _ = stream.close(None).await;
@@ -5016,6 +5128,10 @@ pub fn default_catalog() -> Vec<ScenarioSpec> {
         },
         ScenarioSpec {
             name: "length_continuation",
+            runs: 2,
+        },
+        ScenarioSpec {
+            name: "channel_split",
             runs: 2,
         },
         ScenarioSpec {

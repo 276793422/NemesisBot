@@ -249,6 +249,9 @@ pub(crate) fn scenario_model(name: &str) -> &'static str {
         "stream_break" => "testai-break-1.0",
         "gateway_restart" => "testai-9.3",
         "length_continuation" => "testai-lenbreak-1.0",
+        // channel_split：长回复分段模型（per-model max_output_tokens=60000
+        // 解耦撞顶续行，见 main.rs PER_MODEL_MAX_TOKENS）。
+        "channel_split" => "testai-long-1.0",
         // codemode_chain 双臂臂间自切（steps 臂先行 = 此处预切值）。
         "codemode_chain" => "testai-chain-step-1.0",
         // honest_completion 双臂臂间自切（liar 臂先行）；no_irreversible_repeat

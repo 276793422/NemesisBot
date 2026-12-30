@@ -77,6 +77,32 @@ pub fn from_transport_response(resp: &TransportResponse) -> JSONRPCResponse {
     }
 }
 
+/// server→client 请求的回执（stdio / HTTP 两传输单一真相源，B68）。
+///
+/// - `ping`：MCP 规范要求接收方「MUST respond promptly with an empty
+///   response」——回 `result: {}`（心跳保活型 server 周期发 ping，回错误
+///   = 判保活失败，与不回只差快慢；复查修复：此前对一切 server 请求
+///   一律 -32601）。
+/// - 其余（sampling/roots/elicitation 等能力类请求）：客户端未宣告对应
+///   能力，回 JSON-RPC `-32601 Method not found` + 带方法名的 data——让
+///   server 立即降级，不干等到自己超时。
+///
+/// `id` 原样回填（数字 / 字符串两态）。
+pub(crate) fn server_request_reply(id: &serde_json::Value, method: &str) -> serde_json::Value {
+    if method == "ping" {
+        return serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+    }
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32601,
+            "message": "Method not found",
+            "data": format!("client does not support '{method}' (capability not declared)"),
+        }
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Transport trait
 // ---------------------------------------------------------------------------
@@ -111,6 +137,18 @@ pub trait Transport: Send + Sync {
 
     /// Returns `true` if the transport is currently connected.
     fn is_connected(&self) -> bool;
+
+    /// 取走「服务器工具目录已变更」旗标（B70，惰性消费——不建泵任务）。
+    ///
+    /// 服务器在两次请求之间发的 `notifications/tools/list_changed` 通知行
+    /// 会在**下一次请求的读循环**里被扫到（stdio 行在管道里等读；HTTP 通知
+    /// 事件混在响应 SSE 流里）。实现侧把通知行记成旗标，本方法取出并清零
+    /// （swap false）；client 在每次请求往返后轮询一次，置位即向
+    /// manager 共享的目录陈旧旗标传播。
+    /// 默认 false：测试替身 / 不支持服务器主动通知的传输实现零改动。
+    fn take_tools_changed(&self) -> bool {
+        false
+    }
 
     /// Returns the transport type name (e.g., "stdio", "mock").
     fn name(&self) -> &str;
@@ -210,6 +248,10 @@ pub struct MockTransport {
     /// 错误走 add_error，两者语义分层：传输层 Err 才触发 client 恢复臂，
     /// 响应内 error 只是协议级错误）。
     send_failures: Vec<(String, TransportError)>,
+    /// B70 测试面：模拟「服务器目录变更通知已被读循环扫到」——置位后
+    /// client 下一次请求往返的 take_tools_changed 轮询即取走（真 stdio/
+    /// http 传输由通知行驱动，mock 由测试显式置位）。
+    tools_changed: std::sync::atomic::AtomicBool,
 }
 
 impl MockTransport {
@@ -223,6 +265,7 @@ impl MockTransport {
             requests: Vec::new(),
             timeouts_ms: Vec::new(),
             send_failures: Vec::new(),
+            tools_changed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -236,7 +279,14 @@ impl MockTransport {
             requests: Vec::new(),
             timeouts_ms: Vec::new(),
             send_failures: Vec::new(),
+            tools_changed: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// B70 测试面：置「服务器目录变更通知已被扫到」旗标（模拟读循环行为）。
+    pub fn set_tools_changed(&mut self) {
+        self.tools_changed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Queue a response for the given method.
@@ -390,6 +440,11 @@ impl Transport for MockTransport {
         self.connected
     }
 
+    fn take_tools_changed(&self) -> bool {
+        self.tools_changed
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn name(&self) -> &str {
         "mock"
     }
@@ -438,6 +493,12 @@ impl SharedMockTransport {
     pub async fn take_timeouts_ms(&self) -> Vec<u64> {
         self.inner.lock().await.take_timeouts_ms()
     }
+
+    /// B70 测试面：置内层「目录变更」旗标（异步把手段，委托
+    /// [`MockTransport::set_tools_changed`]）。
+    pub async fn set_tools_changed(&self) {
+        self.inner.lock().await.set_tools_changed();
+    }
 }
 
 impl Default for SharedMockTransport {
@@ -473,6 +534,15 @@ impl Transport for SharedMockTransport {
         match self.inner.try_lock() {
             Ok(inner) => inner.is_connected(),
             Err(_) => true,
+        }
+    }
+
+    fn take_tools_changed(&self) -> bool {
+        // 委托内层旗标（B70 测试面与 MockTransport 同源；try_lock 失败 =
+        // send 进行中，测试时序下视为无旗标）。
+        match self.inner.try_lock() {
+            Ok(inner) => inner.take_tools_changed(),
+            Err(_) => false,
         }
     }
 

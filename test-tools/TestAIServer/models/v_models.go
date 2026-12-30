@@ -576,6 +576,41 @@ func (m *TestAILenBreak) Process(messages []Message) string {
 	return "LENBREAK_NO_USER_MESSAGE"
 }
 
+// ---------------------------------------------------------------- B73 通道分段长回复模型
+//
+// testai-long-1.0 —— agent-bench channel_split 场景（2026-12-30，manager
+// 层出站分段）的长回复模型。确定性单轮回复：B73SPLIT_HEAD 头锚 + 30 个
+// B73PART-NN 段落标记（每段 ~900 字符填充，空行 \n\n 分隔）+ B73SPLIT_TAIL
+// 尾锚，总长 ≈27.4K 字符。
+//
+//   - bench config 给该模型条目配 per-model max_output_tokens=60000（回退链
+//     最高级，run_loop ChatOptions.max_tokens 同源）→ usage.completion_tokens
+//     = len(content) ≈27K < 60000，不触发 handle_length_continuation 撞顶
+//     续行——本模型测分段不测续行，两机制必须解耦（cap 若回归到 defaults
+//     8192，usage 27K ≥ 8192 触发续行轮 → PART 标记重复出现 → bench 的
+//     「各标记恰一次」断言红，诚实暴露 cap 解析回归）。
+//   - bench config channels.split_limits.web = {max:20000, unit:"chars"}
+//     → manager 派发环 split_for_dispatch 把 27.4K 切成 ≥2 段投递。
+//
+// bench 断言：多帧到达、每帧 ≤20000 chars、30 个 PART 标记各出现一次且
+// 按序（分隔符被分段器消费，concat 相等断言不成立——按标记序断言）。
+type TestAILong struct{}
+
+func NewTestAILong() *TestAILong        { return &TestAILong{} }
+func (m *TestAILong) Name() string      { return "testai-long-1.0" }
+func (m *TestAILong) Delay() time.Duration { return 0 }
+
+func (m *TestAILong) Process(messages []Message) string {
+	var b strings.Builder
+	b.WriteString("B73SPLIT_HEAD\n")
+	for i := 0; i < 30; i++ {
+		fmt.Fprintf(&b, "\n\nB73PART-%02d:", i)
+		b.WriteString(strings.Repeat("x", 900))
+	}
+	b.WriteString("\n\nB73SPLIT_TAIL")
+	return b.String()
+}
+
 // ---------------------------------------------------------------- LLM-ERR-A 流内错误事件模型对
 //
 // testai-serr-code-1.0 / testai-serr-nocode-1.0 —— 流内 SSE error 事件

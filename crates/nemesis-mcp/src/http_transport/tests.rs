@@ -47,6 +47,15 @@ fn sse_response_for_test(event_text: &str) -> Result<TransportResponse, Transpor
         .ok_or_else(|| TransportError::send_failed("SSE event contains no data field"))?;
     match response_payload(&json_str)? {
         SsePayload::Response(r) => Ok(r),
+        // B68 起 server→client 请求抽出为独立变体——替身保持旧提取语义
+        // （替身只服务通知/响应形态旧测试面）。
+        SsePayload::ServerRequest { .. } => Err(TransportError::send_failed(
+            "SSE event contains no data field",
+        )),
+        // B70 目录变更通知同样不在替身提取语义内（替身只回响应）。
+        SsePayload::ListChanged => Err(TransportError::send_failed(
+            "SSE event contains no data field",
+        )),
         SsePayload::Skipped => Err(TransportError::send_failed(
             "SSE event contains no data field",
         )),
@@ -113,13 +122,26 @@ fn test_extract_sse_data_ignores_comments() {
 // id + method 并存 = server→client 请求（JSON-RPC 响应
 // 永不携带 method）。旧形态：serde 忽略未知 method 字段 → 被解析成
 // result=None 的「响应」返回——id 撞车即被吞成本请求的空成功。
+// B68：抽出 id/method 交调用方回 -32601（此前静默跳过）。
 #[test]
-fn bug56_sse_server_to_client_request_is_skipped() {
+fn bug56_sse_server_to_client_request_is_extracted() {
     let req = r#"{"jsonrpc":"2.0","id":9,"method":"sampling/createMessage","params":{}}"#;
-    assert!(
-        matches!(response_payload(req).unwrap(), SsePayload::Skipped),
-        "server-to-client request must be skipped, not returned as response"
-    );
+    match response_payload(req).unwrap() {
+        SsePayload::ServerRequest { id, method } => {
+            assert_eq!(id, serde_json::json!(9), "id 原样抽出（数字态）");
+            assert_eq!(method, "sampling/createMessage");
+        }
+        other => panic!("server-to-client request must extract id+method, got {other:?}"),
+    }
+    // 字符串 id 形态同样透传。
+    let req_str = r#"{"jsonrpc":"2.0","id":"srv-1","method":"roots/list"}"#;
+    match response_payload(req_str).unwrap() {
+        SsePayload::ServerRequest { id, method } => {
+            assert_eq!(id, serde_json::json!("srv-1"));
+            assert_eq!(method, "roots/list");
+        }
+        other => panic!("string-id server request must extract, got {other:?}"),
+    }
     // 对照：无 id 通知照旧 Skipped；带 result 的响应照旧 Response。
     let notif = r#"{"jsonrpc":"2.0","method":"notifications/message","params":{}}"#;
     assert!(matches!(
@@ -131,6 +153,57 @@ fn bug56_sse_server_to_client_request_is_skipped() {
         response_payload(resp).unwrap(),
         SsePayload::Response(_)
     ));
+}
+
+// B70：tools/list_changed 通知 = ListChanged（调用方置旗重拉工具目录），
+// 其余通知照旧 Skipped——分类粒度只此一档，不泛化。
+#[test]
+fn b70_response_payload_classifies_list_changed_notification() {
+    let changed = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
+    assert!(matches!(
+        response_payload(changed).unwrap(),
+        SsePayload::ListChanged
+    ));
+    // 对照：notifications/ 前缀的其余通知仍 Skipped。
+    let progress = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}"#;
+    assert!(matches!(
+        response_payload(progress).unwrap(),
+        SsePayload::Skipped
+    ));
+    let msg = r#"{"jsonrpc":"2.0","method":"notifications/message","params":{}}"#;
+    assert!(matches!(
+        response_payload(msg).unwrap(),
+        SsePayload::Skipped
+    ));
+}
+
+// B70：SSE 流里 list_changed 通知先于真响应到达 → 响应正常返回 +
+// transport 旗标置位（client 在请求出口轮询消费）；旗标一次性。
+#[tokio::test]
+async fn b70_sse_list_changed_notification_sets_transport_flag() {
+    use wiremock::matchers::{method, path};
+
+    let server = MockServer::start().await;
+    let body = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"tools\":[]}}\n\n";
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(body, "text/event-stream")
+                .append_header("Mcp-Session-Id", "sess-b70"),
+        )
+        .mount(&server)
+        .await;
+
+    let mut t = HttpTransport::new(format!("{}/mcp", server.uri())).expect("client build");
+    t.connect().await.unwrap();
+    assert!(!t.take_tools_changed(), "初始无变更");
+    let resp = t.send(&w4c_request("tools/list", 11), 5000).await.unwrap();
+    assert_eq!(resp.id, serde_json::Value::Number(11.into()));
+    assert!(resp.result.is_some());
+    assert!(t.take_tools_changed(), "流内通知必须置旗");
+    assert!(!t.take_tools_changed(), "旗标一次性消费");
+    t.close().await.unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -1401,5 +1474,133 @@ fn sanitize_url_path_at_sign_is_not_userinfo() {
     assert_eq!(
         super::sanitize_url_for_log("https://example.com/u@a/resource"),
         "https://example.com/u@a/resource"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// B68：server→client 请求 best-effort POST 回 -32601
+// ---------------------------------------------------------------------------
+
+/// SSE 流内 server→client 请求 → 我方向 endpoint 再 POST 一条 -32601
+/// 错误响应（wiremock 收双 POST：原请求 + 回执），随后真响应照常提取。
+/// 回执断言三件事：错误码 -32601 / id 回填 server 请求 id（7）/ 带
+/// Mcp-Session-Id 会话头。
+#[tokio::test]
+async fn b68_http_server_request_reply_post_minus_32601() {
+    use wiremock::matchers::{method, path};
+
+    let server = MockServer::start().await;
+    // SSE 流：server→client 请求（id=7）在前，真响应（id=5）在后。
+    let body = "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"sampling/createMessage\",\"params\":{}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"ok\":1}}\n\n";
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(body, "text/event-stream")
+                .append_header("Mcp-Session-Id", "sess-9"),
+        )
+        .mount(&server)
+        .await;
+    // 回执 POST 单独挂一个宽松 mock（wiremock 按挂载顺序取第一个匹配，
+    // 两个 mock 都收得到请求——received_requests 全量记录）。
+
+    let mut t = HttpTransport::new(format!("{}/mcp", server.uri())).expect("client build");
+    t.connect().await.unwrap();
+    let resp = t.send(&w4c_request("tools/list", 5), 5000).await.unwrap();
+    assert_eq!(resp.id, serde_json::Value::Number(5.into()));
+    assert_eq!(resp.result.unwrap()["ok"], 1);
+    t.close().await.unwrap();
+
+    let received = server.received_requests().await.unwrap();
+    let replies: Vec<_> = received
+        .iter()
+        .filter(|r| {
+            serde_json::from_slice::<serde_json::Value>(&r.body)
+                .ok()
+                .and_then(|v| v.get("error").cloned())
+                .is_some()
+        })
+        .collect();
+    assert_eq!(
+        replies.len(),
+        1,
+        "恰好一条回执 POST，实际 {}",
+        replies.len()
+    );
+    let reply = serde_json::from_slice::<serde_json::Value>(&replies[0].body).unwrap();
+    assert_eq!(reply["jsonrpc"], "2.0");
+    assert_eq!(reply["id"], 7, "id 必须回填 server 请求 id");
+    assert_eq!(reply["error"]["code"], -32601);
+    assert!(
+        reply["error"]["data"]
+            .as_str()
+            .is_some_and(|d| d.contains("sampling/createMessage")),
+        "data 必须带方法名"
+    );
+    assert!(
+        replies[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k.as_str() == "mcp-session-id" && v == "sess-9"),
+        "回执必须带 Mcp-Session-Id 会话头"
+    );
+}
+
+/// B68 复查修复：`ping` 回执 = 空 result（MCP 规范：接收方 MUST respond
+/// promptly with an empty response；此前对一切 server 请求一律 -32601——
+/// 心跳保活型 server 把错误判成保活失败）。同一流里的能力类请求
+/// （roots/list）仍回 -32601，两种回执各一条、id 各自回填。
+#[tokio::test]
+async fn b68_http_server_ping_reply_post_empty_result() {
+    use wiremock::matchers::{method, path};
+
+    let server = MockServer::start().await;
+    // SSE 流：ping（id=3）→ roots/list（id=7）→ 真响应（id=5）。
+    let body = "data: {\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"roots/list\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"ok\":1}}\n\n";
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .mount(&server)
+        .await;
+
+    let mut t = HttpTransport::new(format!("{}/mcp", server.uri())).expect("client build");
+    t.connect().await.unwrap();
+    let resp = t.send(&w4c_request("tools/list", 5), 5000).await.unwrap();
+    assert_eq!(resp.id, serde_json::Value::Number(5.into()));
+    assert_eq!(resp.result.unwrap()["ok"], 1);
+    t.close().await.unwrap();
+
+    let received = server.received_requests().await.unwrap();
+    let replies: Vec<serde_json::Value> = received
+        .iter()
+        .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
+        .filter(|v| v.get("result").is_some() || v.get("error").is_some())
+        .collect();
+    assert_eq!(replies.len(), 2, "恰两条回执 POST（ping + roots/list）");
+    let ping = replies
+        .iter()
+        .find(|v| v["id"] == 3)
+        .expect("ping 回执在场");
+    assert!(
+        ping.get("error").is_none(),
+        "ping 回执不得带 error，实际 {ping}"
+    );
+    assert_eq!(
+        ping["result"],
+        serde_json::json!({}),
+        "ping 必须回空 result"
+    );
+    assert_eq!(ping["jsonrpc"], "2.0");
+    let roots = replies
+        .iter()
+        .find(|v| v["id"] == 7)
+        .expect("roots/list 回执在场");
+    assert!(roots.get("result").is_none());
+    assert_eq!(roots["error"]["code"], -32601);
+    assert!(
+        roots["error"]["data"]
+            .as_str()
+            .is_some_and(|d| d.contains("roots/list")),
+        "能力类请求回执 data 必须带方法名"
     );
 }

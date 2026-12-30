@@ -683,12 +683,12 @@ async fn mcp_reload_switch_off_then_on_unmounts_and_remounts() {
 
     let mut al = AgentLoop::new(Box::new(CovMcpProvider), cov_config());
     al.enable_mcp_reload(cfg.clone());
-    let mounted =
-        |names: &[String]| names.len() == 4 && names.iter().all(|n| n.starts_with("mcp_swc_"));
+    // 基准 = 启动挂载的同一份工具集（server 的工具条数是夹具实现细节，
+    // 不硬编码：Go 夹具加内置工具后魔数断言即漂移红）。
+    let initial = cov_snapshot_names(&al);
     assert!(
-        mounted(&cov_snapshot_names(&al)),
-        "启动挂载应在场: {:?}",
-        cov_snapshot_names(&al)
+        !initial.is_empty() && initial.iter().all(|n| n.starts_with("mcp_swc_")),
+        "启动挂载应在场: {initial:?}"
     );
 
     for (round, enabled) in [(1, false), (2, true), (3, false)] {
@@ -701,7 +701,10 @@ async fn mcp_reload_switch_off_then_on_unmounts_and_remounts() {
         al.check_mcp_reload();
         let names = cov_snapshot_names(&al);
         if enabled {
-            assert!(mounted(&names), "第 {round} 轮翻开后应重挂: {names:?}");
+            assert!(
+                names == initial,
+                "第 {round} 轮翻开后应重挂回启动时同一份工具集: {names:?}（期望 {initial:?}）"
+            );
         } else {
             assert!(names.is_empty(), "第 {round} 轮关闭后应全摘: {names:?}");
         }
@@ -713,4 +716,423 @@ async fn mcp_reload_switch_off_then_on_unmounts_and_remounts() {
             "第 {round} 轮对账后应干净: ghosts={ghosts:?} changed={changed:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// B70 同连接刷新（in-place refresh）loop 级对账。运行期目录信号（重连 /
+// list_changed / unknown-tool）与 config 变更无关：配置未变的 server 在
+// 在册连接上原地重拉目录，**目录确有变化才换装**；重拉失败保留在册工具
+// 与 ack（旧处置先摘后重发现：失败 = 模型侧工具凭空消失；重启 server
+// 进程 = 有状态 server 丢会话态）。
+//
+// 夹具：`test-tools/mcp/fake/inplace_server.py`（编译期 include_str!，与
+// nemesis-mcp tests/b70_inplace_refresh.rs 同一份）。python 缺席诚实
+// SKIP。旗标注入两形态：真实链路（unknown-tool 错误 / 自愈重握手置旗）
+// 与测试 seam（manager note_runtime_stale_flag，模拟「信号已置位但目录
+// 未变」）。
+// ---------------------------------------------------------------------------
+
+const B70_FAKE_SERVER: &str = include_str!("../../../../test-tools/mcp/fake/inplace_server.py");
+
+type HookLog = Arc<parking_lot::Mutex<Vec<(Vec<String>, Vec<String>)>>>;
+
+fn b70_python_command() -> Option<String> {
+    for cand in ["python", "python3"] {
+        let ok = std::process::Command::new(cand)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+/// B70 python 假 server 夹具（argv = `<catalog> <starts> <die>`；
+/// `starts` 计每次进程启动，起不来那次也计）。
+struct B70Fixture {
+    py: String,
+    catalog: std::path::PathBuf,
+    starts: std::path::PathBuf,
+    die: std::path::PathBuf,
+}
+
+impl B70Fixture {
+    fn new(dir: &std::path::Path, catalog: &str) -> Option<Self> {
+        let py = b70_python_command()?;
+        let script = dir.join("b70_fake_server.py");
+        std::fs::write(&script, B70_FAKE_SERVER).unwrap();
+        let catalog_path = dir.join("b70_catalog.txt");
+        let starts = dir.join("b70_starts.txt");
+        let die = dir.join("b70_die.flag");
+        std::fs::write(&catalog_path, catalog).unwrap();
+        Some(Self {
+            py,
+            catalog: catalog_path,
+            starts,
+            die,
+        })
+    }
+
+    fn set_catalog(&self, catalog: &str) {
+        std::fs::write(&self.catalog, catalog).unwrap();
+    }
+
+    fn start_count(&self) -> usize {
+        std::fs::read_to_string(&self.starts)
+            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0)
+    }
+}
+
+/// 真 stdio server 配置条目（python 假 server）。
+fn b70_server_entry(fx: &B70Fixture, dir: &std::path::Path, name: &str) -> serde_json::Value {
+    let script = dir.join("b70_fake_server.py");
+    serde_json::json!({
+        "name": name,
+        "command": fx.py,
+        "args": [
+            script.display().to_string(),
+            fx.catalog.display().to_string(),
+            fx.starts.display().to_string(),
+            fx.die.display().to_string()
+        ],
+        "transport_type": "stdio",
+        "env": [],
+        "timeout": 15
+    })
+}
+
+fn b70_hook(al: &AgentLoop) -> HookLog {
+    let fired: HookLog = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&fired);
+    al.set_mcp_sync_hook(Arc::new(move |removed, added| {
+        let mut removed = removed;
+        removed.sort();
+        let mut added_names: Vec<String> = added.into_iter().map(|(name, _)| name).collect();
+        added_names.sort();
+        sink.lock().push((removed, added_names));
+    }));
+    fired
+}
+
+async fn b70_call(al: &AgentLoop, name: &str) -> Result<String, String> {
+    let tool = al
+        .tools
+        .read()
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| panic!("工具 {name} 应在注册表: {:?}", cov_snapshot_names(al)));
+    let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
+    tool.execute("{}", &ctx).await
+}
+
+fn b70_set_flag(al: &AgentLoop, server: &str, on: bool) {
+    let mgr = al.mcp_manager.as_ref().unwrap().lock().unwrap();
+    mgr.note_runtime_stale_flag(server, Arc::new(std::sync::atomic::AtomicBool::new(on)));
+}
+
+/// 某 server 名下在册工具（注册名 + 实例，按名排序）。
+fn b70_registry_tools(al: &AgentLoop, server: &str) -> Vec<(String, Arc<dyn Tool>)> {
+    let prefix = format!("mcp_{}_", nemesis_mcp::adapter::sanitize_name(server));
+    let mut tools: Vec<(String, Arc<dyn Tool>)> = al
+        .tools
+        .read()
+        .iter()
+        .filter(|(name, _)| name.starts_with(&prefix))
+        .map(|(name, tool)| (name.clone(), Arc::clone(tool)))
+        .collect();
+    tools.sort_by(|a, b| a.0.cmp(&b.0));
+    tools
+}
+
+/// 「在册工具原样保留」三面：清单不变、工具实例同一（没被换装）、ack 在册
+/// （对账干净，不落成下一轮 ghost/changed）。
+fn b70_assert_kept(al: &AgentLoop, server: &str, before: &[(String, Arc<dyn Tool>)], phase: &str) {
+    let after = b70_registry_tools(al, server);
+    assert_eq!(after.len(), before.len(), "{phase}: 在册工具数不得改动");
+    for ((name_before, tool_before), (name_after, tool_after)) in before.iter().zip(after.iter()) {
+        assert_eq!(name_before, name_after, "{phase}: 在册工具清单不得改动");
+        assert!(
+            Arc::ptr_eq(tool_before, tool_after),
+            "{phase}: 在册工具 {name_before} 的实例不得被替换"
+        );
+    }
+    let mgr = al.mcp_manager.as_ref().unwrap().lock().unwrap();
+    let (ghosts, changed) = mgr.stale_servers();
+    assert!(
+        ghosts.is_empty() && changed.is_empty(),
+        "{phase}: ack 必须保留，对账应干净: ghosts={ghosts:?} changed={changed:?}"
+    );
+}
+
+/// 刷新失败臂（回落全新发现也失败，无子进程）：在册工具、工具实例、ack
+/// 全保留，钩子不触发；配置里已无此 server 的残留旗标置位 = 遗忘登记，
+/// 不重挂、不惊动清单。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_reload_runtime_refresh_failure_keeps_mounted_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.mcp.json");
+    write_mcp_cfg(
+        &cfg,
+        serde_json::json!([{ "name": "rfa", "command": "definitely-not-a-real-cov-cmd", "args": [] }]),
+    );
+
+    let mut al = AgentLoop::new(Box::new(CovMcpProvider), cov_config());
+    al.enable_mcp_reload(cfg.clone());
+    mount_and_ack(&al, "rfa", &["mcp_rfa_echo", "mcp_rfa_add"]);
+    let before = b70_registry_tools(&al, "rfa");
+    assert_eq!(
+        before.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        ["mcp_rfa_add", "mcp_rfa_echo"]
+    );
+    let fired = b70_hook(&al);
+
+    // 运行期目录信号置位 → 对账 → 无在册连接回落全新发现 → 幽灵 command
+    // 确定性失败 → 在册工具原样保留。
+    b70_set_flag(&al, "rfa", true);
+    al.check_mcp_reload();
+    b70_assert_kept(&al, "rfa", &before, "刷新失败");
+    assert!(fired.lock().is_empty(), "刷新失败不得触发同步钩子");
+    {
+        let mgr = al.mcp_manager.as_ref().unwrap().lock().unwrap();
+        assert!(
+            mgr.take_runtime_stale_servers().is_empty(),
+            "旗标一次性消费"
+        );
+    }
+
+    // 无新信号：再对账清单不动。
+    al.check_mcp_reload();
+    b70_assert_kept(&al, "rfa", &before, "无新信号再对账");
+    assert!(fired.lock().is_empty());
+
+    // 配置里已无此 server 的残留置位：遗忘登记，不重挂、不惊动清单。
+    let orphan = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let mgr = al.mcp_manager.as_ref().unwrap().lock().unwrap();
+        mgr.note_runtime_stale_flag("rfa-ghost", Arc::clone(&orphan));
+    }
+    al.check_mcp_reload();
+    b70_assert_kept(&al, "rfa", &before, "配置外旗标");
+    assert!(fired.lock().is_empty());
+    // 登记已遗忘：同一 client 旗标之后再置位不进对账。
+    orphan.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mgr = al.mcp_manager.as_ref().unwrap().lock().unwrap();
+    assert!(
+        mgr.take_runtime_stale_servers().is_empty(),
+        "配置外名字的旗标登记应已遗忘"
+    );
+}
+
+/// ghost 摘除（配置删除 server）连带遗忘旗标登记 + 释放在册连接句柄：
+/// 旧 client 的残留置位不得落成下一轮「stale but no tools found」，
+/// 无适配器持有的连接不滞留。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_reload_ghost_purge_forgets_runtime_stale_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.mcp.json");
+    write_mcp_cfg(
+        &cfg,
+        serde_json::json!([{ "name": "ga", "command": "definitely-not-a-real-cov-cmd", "args": [] }]),
+    );
+
+    let mut al = AgentLoop::new(Box::new(CovMcpProvider), cov_config());
+    al.enable_mcp_reload(cfg.clone());
+    mount_and_ack(&al, "ga", &["mcp_ga_echo"]);
+    let fired = b70_hook(&al);
+    // 在册连接句柄（mock transport；真 stdio 连接面的同连接刷新见下方
+    // python 用例与 nemesis-mcp tests/b70_inplace_refresh.rs）。
+    let client: Box<dyn nemesis_mcp::client::Client> =
+        Box::new(nemesis_mcp::client::McpClient::new(Box::new(
+            nemesis_mcp::transport::SharedMockTransport::new(),
+        )));
+    let shared: nemesis_mcp::adapter::SharedClient = Arc::new(tokio::sync::Mutex::new(client));
+    let old_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let mgr = al.mcp_manager.as_ref().unwrap().lock().unwrap();
+        mgr.note_mounted_client("ga", Some(Arc::clone(&shared)));
+        // 拆除窗口内的在飞置位（unknown-tool / list_changed）。
+        mgr.note_runtime_stale_flag("ga", Arc::clone(&old_flag));
+    }
+
+    // ghost 对账（配置删 server）：运行期 stale 与 ghost 同轮双命中走配置
+    // 路径（摘除 + release）。
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    write_mcp_cfg(&cfg, serde_json::json!([]));
+    al.check_mcp_reload();
+    assert!(cov_snapshot_names(&al).is_empty(), "ghost 应摘除全部工具");
+    {
+        let events = fired.lock();
+        assert_eq!(events.len(), 1, "ghost 摘除触发一次钩子");
+        assert_eq!(events[0].0, vec!["mcp_ga_echo".to_string()], "removed 投影");
+        assert!(events[0].1.is_empty(), "ghost 摘除无 added");
+    }
+    {
+        let mgr = al.mcp_manager.as_ref().unwrap().lock().unwrap();
+        assert!(mgr.mounted_client("ga").is_none(), "句柄登记应随摘除释放");
+        let (ghosts, changed) = mgr.stale_servers();
+        assert!(
+            ghosts.is_empty() && changed.is_empty(),
+            "摘除后对账应干净: ghosts={ghosts:?} changed={changed:?}"
+        );
+    }
+    // 旧 client 的残留置位：登记已遗忘，不再进对账。
+    old_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mgr = al.mcp_manager.as_ref().unwrap().lock().unwrap();
+    assert!(
+        mgr.take_runtime_stale_servers().is_empty(),
+        "ghost 摘除应遗忘旗标登记"
+    );
+}
+
+/// 目录未变 = no-op：信号置位但重拉目录与在册一致 → 不摘不挂、不惊动
+/// 同步钩子、工具实例同一、server 进程零重启。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_reload_runtime_refresh_unchanged_catalog_is_noop() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(fx) = B70Fixture::new(dir.path(), "echo\nadd\n") else {
+        eprintln!("SKIP: python/python3 不在 PATH —— B70 同连接刷新回归需要假 MCP server 进程");
+        return;
+    };
+    let cfg = dir.path().join("config.mcp.json");
+    write_mcp_cfg(
+        &cfg,
+        serde_json::json!([b70_server_entry(&fx, dir.path(), "nc")]),
+    );
+
+    let mut al = AgentLoop::new(Box::new(CovMcpProvider), cov_config());
+    al.enable_mcp_reload(cfg.clone());
+    let before = b70_registry_tools(&al, "nc");
+    assert_eq!(
+        before.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        ["mcp_nc_add", "mcp_nc_echo"]
+    );
+    assert_eq!(fx.start_count(), 1);
+    let fired = b70_hook(&al);
+
+    // 信号已置位、目录未改（重连 / 握手类信号后的常态）。
+    b70_set_flag(&al, "nc", true);
+    al.check_mcp_reload();
+
+    b70_assert_kept(&al, "nc", &before, "目录未变");
+    assert!(fired.lock().is_empty(), "目录未变不得触发同步钩子");
+    assert_eq!(fx.start_count(), 1, "目录未变不得重启 server 进程");
+    {
+        let mgr = al.mcp_manager.as_ref().unwrap().lock().unwrap();
+        assert!(mgr.take_runtime_stale_servers().is_empty());
+    }
+    // 在册工具照常可调（同一连接未被动过）。
+    let out = b70_call(&al, "mcp_nc_echo").await;
+    assert!(
+        out.as_deref().unwrap_or("").contains("pong:echo"),
+        "目录未变后在册工具应照常可调: {out:?}"
+    );
+    assert_eq!(fx.start_count(), 1, "调用不得重启 server 进程");
+}
+
+/// 失败 → 恢复换装全链（真 stdio 连接）：unknown-tool 置旗 → 刷新时
+/// server 退出且起不来 → 刷新失败、在册工具全保留、不自行重试 → server
+/// 恢复后下一次调用经自愈重握手置旗 → 再对账同连接换装（摘旧挂新，钩子
+/// 携带两侧名单，换装不再重启进程）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_reload_runtime_refresh_failure_then_recovery_swaps_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(fx) = B70Fixture::new(dir.path(), "echo\ngone\n") else {
+        eprintln!("SKIP: python/python3 不在 PATH —— B70 同连接刷新回归需要假 MCP server 进程");
+        return;
+    };
+    let cfg = dir.path().join("config.mcp.json");
+    write_mcp_cfg(
+        &cfg,
+        serde_json::json!([b70_server_entry(&fx, dir.path(), "fr")]),
+    );
+    let mounted = vec!["mcp_fr_echo".to_string(), "mcp_fr_gone".to_string()];
+    let swapped = vec!["mcp_fr_echo".to_string(), "mcp_fr_ping".to_string()];
+
+    let mut al = AgentLoop::new(Box::new(CovMcpProvider), cov_config());
+    al.enable_mcp_reload(cfg.clone());
+    let before = b70_registry_tools(&al, "fr");
+    assert_eq!(
+        before.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+        mounted
+    );
+    assert_eq!(fx.start_count(), 1);
+    let fired = b70_hook(&al);
+
+    // 目录换版后调已下线工具：unknown-tool 错误置旗（触发③）。
+    fx.set_catalog("# v2\necho\nping\n");
+    let out = b70_call(&al, "mcp_fr_gone").await;
+    assert!(out.is_err(), "已下线工具调用应失败: {out:?}");
+    assert_eq!(fx.start_count(), 1, "unknown-tool 自愈重拉不重启进程");
+
+    // 对账时 server 退出且起不来 → 刷新失败（传输死亡恢复臂 respawn 一次
+    // 即败）：在册工具、实例、ack 全保留，钩子不触发。
+    std::fs::write(&fx.die, "on").unwrap();
+    al.check_mcp_reload();
+    b70_assert_kept(&al, "fr", &before, "刷新失败");
+    assert!(fired.lock().is_empty(), "刷新失败不得触发同步钩子");
+    let failed_at = fx.start_count();
+    assert!(
+        failed_at > 1,
+        "刷新失败 = 恢复臂 respawn 尝试应被启动计数记到，实际 {failed_at}"
+    );
+
+    // 不自动重试：无新信号的再对账不再碰 server（起不来的重试也会计
+    // 一次启动，计数不变 = 没重试）。
+    al.check_mcp_reload();
+    b70_assert_kept(&al, "fr", &before, "无新信号再对账");
+    assert!(fired.lock().is_empty());
+    assert_eq!(fx.start_count(), failed_at, "刷新失败后不得自行重试");
+
+    // server 恢复：在册工具照常可调——自愈闸重握手（恰好一次 respawn）并
+    // 置旗；重握手本身不换装（换装归对账）。
+    std::fs::remove_file(&fx.die).unwrap();
+    let out = b70_call(&al, "mcp_fr_echo").await;
+    assert!(
+        out.as_deref().unwrap_or("").contains("pong:echo"),
+        "恢复后保留的在册工具应照常可调: {out:?}"
+    );
+    assert_eq!(
+        fx.start_count(),
+        failed_at + 1,
+        "自愈重握手恰好 respawn 一次"
+    );
+    assert_eq!(
+        cov_snapshot_names(&al),
+        mounted,
+        "重握手本身不换装（换装归对账）"
+    );
+
+    // 自愈重握手置旗 → 再对账同连接换装：摘旧挂新，换装不再重启进程。
+    al.check_mcp_reload();
+    assert_eq!(cov_snapshot_names(&al), swapped, "恢复后应换上新目录");
+    assert_eq!(
+        fx.start_count(),
+        failed_at + 1,
+        "同连接换装不得重启 server 进程"
+    );
+    {
+        let events = fired.lock();
+        assert_eq!(events.len(), 1, "目录确有变化的换装触发一次钩子");
+        assert_eq!(events[0].0, mounted, "removed = 旧目录全量");
+        assert_eq!(events[0].1, swapped, "added = 新目录全量");
+    }
+    {
+        let mgr = al.mcp_manager.as_ref().unwrap().lock().unwrap();
+        let (ghosts, changed) = mgr.stale_servers();
+        assert!(
+            ghosts.is_empty() && changed.is_empty(),
+            "换装后对账干净: ghosts={ghosts:?} changed={changed:?}"
+        );
+        assert!(mgr.take_runtime_stale_servers().is_empty());
+    }
+    let out = b70_call(&al, "mcp_fr_ping").await;
+    assert!(
+        out.as_deref().unwrap_or("").contains("pong:ping"),
+        "新目录工具应可调: {out:?}"
+    );
+    assert_eq!(fx.start_count(), failed_at + 1, "调用新工具不得重启进程");
 }

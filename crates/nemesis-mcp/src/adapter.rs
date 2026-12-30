@@ -294,22 +294,59 @@ pub async fn create_tools_from_client_named(
     create_tools_from_client_named_with_sink(client, server_name, timeout_secs, None).await
 }
 
+/// 一个 server 的全部工具适配器共享的 client 句柄（同 server 工具调用经
+/// 这把锁串行）。B70 同连接刷新（manager `refresh_tools`）沿用**同一**
+/// 句柄重拉目录重建适配器——在册旧适配器与新适配器同源，不新建连接、
+/// 不重启 server 进程。
+pub type SharedClient = std::sync::Arc<tokio::sync::Mutex<Box<dyn Client>>>;
+
 /// [`create_tools_from_client_named`] 的带槽变体（Phase 5 F1）：
 /// `image_sink` 注入每个适配器——MCP server 返回 image content 时经槽
-/// 落盘（`[Image saved: <path>]` 注记），None = 旧注记行为。
+/// 落盘（`[Image saved: <path>]` 注记），None = 旧占位行为。
 pub async fn create_tools_from_client_named_with_sink(
     client: Box<dyn Client>,
     server_name: &str,
     timeout_secs: u64,
     image_sink: Option<McpImageSink>,
 ) -> Result<Vec<Box<dyn Tool>>, ClientError> {
-    let shared = std::sync::Arc::new(tokio::sync::Mutex::new(client));
-    let srv = sanitize_name(server_name);
+    let shared: SharedClient = std::sync::Arc::new(tokio::sync::Mutex::new(client));
+    create_tools_from_shared_named_with_sink(shared, server_name, timeout_secs, image_sink).await
+}
 
+/// [`create_tools_from_client_named_with_sink`] 的共享句柄形态（B70）：
+/// 调用方要保留 client 句柄时用——manager 发现路径登记句柄供后续同连接
+/// 刷新消费。client 须已 initialize；内部等锁无界（全新 client 天然无
+/// 并发持锁者；在册连接的刷新走 manager `refresh_tools` 的有界等锁 +
+/// [`build_adapters_from_shared`]）。
+pub async fn create_tools_from_shared_named_with_sink(
+    shared: SharedClient,
+    server_name: &str,
+    timeout_secs: u64,
+    image_sink: Option<McpImageSink>,
+) -> Result<Vec<Box<dyn Tool>>, ClientError> {
     let tools = {
         let mut guard = shared.lock().await;
         guard.list_tools().await?
     };
+    Ok(build_adapters_from_shared(
+        tools,
+        shared,
+        server_name,
+        timeout_secs,
+        image_sink,
+    ))
+}
+
+/// 把已 list 到的目录建成适配器（同步 builder，两条工厂共用的语义单点）：
+/// 配置名前缀 / 描述 / schema 清洗 / 同 server 工具名 sanitize 互撞保首个。
+pub(crate) fn build_adapters_from_shared(
+    tools: Vec<McpTool>,
+    shared: SharedClient,
+    server_name: &str,
+    timeout_secs: u64,
+    image_sink: Option<McpImageSink>,
+) -> Vec<Box<dyn Tool>> {
+    let srv = sanitize_name(server_name);
 
     let mut adapters: Vec<Box<dyn Tool>> = Vec::new();
     // 同 server 工具名 sanitize 互撞检测（缺陷 17 同族——server 名前缀互撞
@@ -357,12 +394,12 @@ pub async fn create_tools_from_client_named_with_sink(
         adapters.push(Box::new(adapter));
     }
 
-    Ok(adapters)
+    adapters
 }
 
 /// Internal adapter that uses an Arc<Mutex<Client>> for shared access.
 struct ArcClientAdapter {
-    client: std::sync::Arc<tokio::sync::Mutex<Box<dyn Client>>>,
+    client: SharedClient,
     mcp_tool: McpTool,
     tool_def: ToolDefinition,
     timeout: Duration,

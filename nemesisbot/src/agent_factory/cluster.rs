@@ -553,8 +553,13 @@ pub fn build_cluster_agent_loop(
     // 时 SpawnTool 诚实报 "not available"。v1 边界：sub-agent 只在主
     // gateway loop 开放（cluster B 端 spawn 见后续）。steer 槽（项3）同款
     // 不注入——无 spawn 面 = 无子代理可驾驶，工具诚实报 not available。
-    let (mut tool_config, _unused_cluster_spawn_slot, _unused_cluster_steer_slot) =
+    let (mut tool_config, _unused_cluster_spawn_slot, _unused_cluster_steer_slot, _ctx_slot) =
         build_shared_tool_config(shared, &cfg, &model_name, None);
+    // 剩余上下文只读观测槽（B77）：worker 不注入闭包（Arc 由 Cluster
+    // 调用方创建，Weak 注入点不在此）——显式置 None = 工具不注册
+    // （能力缺席=工具缺席；不学 spawn/steer 的「注册+调用诚实报错」
+    // 形态，观测面无 v1 边界理由留给 worker 一个死工具）。
+    tool_config.context_status_slot = None;
     // ASM-04（横扫存量加固）：集群 loop 工作区围栏强制 restrict=true。
     // 方向性事实：项目 loop（本地可信会话）强制 restrict=true，集群 loop
     // （执行远端半可信任务）此前跟随全局开关（默认 false）——B 端 file 工具

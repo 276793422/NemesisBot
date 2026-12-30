@@ -15,6 +15,7 @@ use nemesis_types::channel::OutboundMessage;
 use nemesis_types::error::{NemesisError, Result};
 
 use crate::base::Channel;
+use crate::splitter::{self, SplitLimit};
 use nemesis_types::channel::InboundMessage;
 
 // 内部通道清单（原 const 已删，收编）：cli/system/subagent
@@ -240,6 +241,10 @@ pub struct ChannelManager {
     outbox: parking_lot::Mutex<VecDeque<OutboxEntry>>,
     /// B60 档 1：续投策略（gateway 装配经 set_outbox_policy 接线）。
     outbox_policy: parking_lot::Mutex<OutboxPolicy>,
+    /// B73 通用分段：每通道限长覆盖表（gateway 装配经 set_split_limits
+    /// 接线；缺省空表 = 只用 splitter 默认表）。豁免通道（自带分段 6 +
+    /// rpc）在 effective_split_limit 结构性短路，覆盖配置对它们无效。
+    split_limits: parking_lot::RwLock<HashMap<String, SplitLimit>>,
 }
 
 impl ChannelManager {
@@ -258,6 +263,7 @@ impl ChannelManager {
             notify_hook: parking_lot::Mutex::new(None),
             outbox: parking_lot::Mutex::new(VecDeque::new()),
             outbox_policy: parking_lot::Mutex::new(OutboxPolicy::default()),
+            split_limits: parking_lot::RwLock::new(HashMap::new()),
         }
     }
 
@@ -426,6 +432,15 @@ impl ChannelManager {
                         content_len = msg.content.len(),
                         "[ChannelManager] received outbound message from bus"
                     );
+
+                    // B73 通用分段：内容超限的通道（splitter 默认表或
+                    // split_limits 覆盖表）先切段再逐段顺序投递（首段失败
+                    // 即停、失败段+余段按序入箱）；单段（无生效限长/未超
+                    // 限/豁免通道）走下方原路径零改动。
+                    if let Some(segments) = self.split_for_dispatch(&msg) {
+                        self.dispatch_segmented(&msg, &segments).await;
+                        continue;
+                    }
 
                     // B60 档 1：瞬时投递失败入续投箱（退避重投）。仅续投
                     // 启用时为失败重投预留副本——代价 = 启用时每条出站一次
@@ -760,6 +775,125 @@ impl ChannelManager {
     }
 
     // -----------------------------------------------------------------------
+    // B73 通用出站分段：接线 / 生效限长裁决 / 多段顺序投递
+    // -----------------------------------------------------------------------
+
+    /// 接线每通道限长覆盖表（gateway 装配时调用一次；缺省空表）。非法
+    /// 条目（unit 未识别 / max=0 / 豁免通道）在装配点响亮跳过，本方法
+    /// 不重复校验（装配点把关入口语义，派发点把关生效语义）。
+    pub fn set_split_limits(&self, limits: HashMap<String, SplitLimit>) {
+        *self.split_limits.write() = limits;
+    }
+
+    /// 本通道的生效限长：覆盖表优先，缺省查 splitter 内置默认表；豁免
+    /// 通道（自带分段 6 + rpc）结构性 None——覆盖配置对它们无效。
+    fn effective_split_limit(&self, channel_name: &str) -> Option<SplitLimit> {
+        if splitter::split_exempt(channel_name) {
+            return None;
+        }
+        let map = self.split_limits.read();
+        if let Some(l) = map.get(channel_name) {
+            return Some(*l);
+        }
+        splitter::default_split_limit(channel_name)
+    }
+
+    /// 派发前分段（主派发环专用）。Some(段表) = 内容超限需多段投递；
+    /// None = 单段走原路径零改动（无多余内容拷贝）。
+    fn split_for_dispatch(&self, msg: &OutboundMessage) -> Option<Vec<String>> {
+        let limit = self.effective_split_limit(&msg.channel)?;
+        let segments = splitter::split_message(&msg.content, &limit);
+        if segments.len() <= 1 {
+            return None;
+        }
+        info!(
+            channel = %msg.channel,
+            chat_id = %msg.chat_id,
+            segments = segments.len(),
+            max = limit.max,
+            unit = limit.unit.as_str(),
+            "[ChannelManager] outbound message split into segments"
+        );
+        Some(segments)
+    }
+
+    /// B73：多段顺序投递。失败即停（后续段不往平台送）；失败段+余下
+    /// 未投段按序入续投箱（同键 FIFO 保序——恢复后按原顺序补投，
+    /// 收件方看到的段序与首发一致）。每段独立走完整派发路径（allowed
+    /// 过滤 / mirror 扇出 / 通知钩子记账 / panic 隔离照常）。通道缺席
+    /// （永久配置错误）时不入内存箱：余段继续走派发路径、逐段过通知
+    /// 钩子——持久化箱收下完整的未投义务（不补投到半截）。派发中途
+    /// 停机（stop_all 落在段间）：已受理消息的余段照常尝试投递
+    /// （best-effort，与停机冲刷同语义）；失败落地后余段交入箱漏斗，
+    /// 由停机终局闸拒收并逐段计数（丢失必须留痕）。
+    ///
+    /// 已知边界（诚实声明）：①镜像扇出按段进行——源通道启用分段时，
+    /// sync 目标收到分段的 N 条消息（此前收整条）；②通知钩子按段记账
+    /// N 条；③失败段被钩子接管（持久化箱）时余段仍入内存箱——跨箱
+    /// 段序 best-effort（与既有双箱并存语义一致，投递义务优先）；④
+    /// 停机冲刷窗口不经本方法（dispatch_outbound 直发不分段，best-effort
+    /// 语义不变）。
+    async fn dispatch_segmented(&self, msg: &OutboundMessage, segments: &[String]) {
+        let total = segments.len();
+        for (idx, seg) in segments.iter().enumerate() {
+            let seg_msg = OutboundMessage {
+                content: seg.clone(),
+                ..msg.clone()
+            };
+            let outcome = self.dispatch_outbound_with_takeover(seg_msg).await;
+            if let Err(e) = outcome.result {
+                // 通道缺席 = 永久配置错误：内存箱拒收（与单段路径同闸——
+                // 全段重投必然再失败，白烧续投阶梯）。余下未投段**不提前
+                // 返程**，继续走完整派发路径：同通道必然同败于缺席查找
+                // （不触达平台），每段照常过通知钩子——持久化箱若接线，
+                // 收下的是**完整的未投义务**而非只有失败段的半截消息
+                // （复查修复的复查：首版 `return` 让余段从两个箱里同时
+                // 蒸发，通道日后恢复只补投到半截）。
+                if is_channel_missing_error(&e) {
+                    continue;
+                }
+                warn!(
+                    channel = %msg.channel,
+                    chat_id = %msg.chat_id,
+                    segment = idx + 1,
+                    total,
+                    error = %e,
+                    "[ChannelManager] segmented dispatch failed, stopping (failed + remaining segments go to outbox in order)"
+                );
+                if outcome.retry_taken_over {
+                    info!(
+                        channel = %msg.channel,
+                        "[ChannelManager] segmented failure taken over by durable retry box (remaining segments still enqueued in-memory)"
+                    );
+                }
+                // 失败段 + 余下未投段按序交入箱漏斗。逐段只判**策略**资格
+                // （outbox_eligible：镜像消息 / 策略关照旧不入箱）；停机
+                // 不做前置判别——派发中途停机（stop_all 落在段间）时由
+                // outbox_enqueue 箱锁内终局闸拒收并逐段计数留痕，与单段
+                // 路径在飞失败同纪律（复查修复：此前走 outbox_wants 的
+                // 停机前置判别，余段静默跳过 = 丢失不留痕）。接管时失败
+                // 段归持久化箱，内存箱只收未投余段——同一义务只许在一个
+                // 箱里（与单段路径注释同纪律）。
+                let rest = if outcome.retry_taken_over {
+                    &segments[idx + 1..]
+                } else {
+                    &segments[idx..]
+                };
+                for rest_seg in rest {
+                    let rest_msg = OutboundMessage {
+                        content: rest_seg.clone(),
+                        ..msg.clone()
+                    };
+                    if self.outbox_eligible(&rest_msg) {
+                        self.outbox_enqueue(rest_msg);
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // B60 出站续投（档 1）：策略接线 / 入箱 / 重投环
     // -----------------------------------------------------------------------
 
@@ -773,18 +907,23 @@ impl ChannelManager {
         self.outbox.lock().len()
     }
 
-    /// 本消息是否具备入箱资格（主派发环失败臂前置判别）：未停机（重投环
-    /// 已停的窗口入箱 = 死信蒸发）、非镜像（sync_via 已盖章不二次扩散）、
-    /// 策略启用且续投预算 > 0。
-    fn outbox_wants(&self, msg: &OutboundMessage) -> bool {
-        if self.shutdown.load(std::sync::atomic::Ordering::Acquire) {
-            return false;
-        }
+    /// 本消息是否具备入箱**策略**资格：非镜像（sync_via 已盖章不二次
+    /// 扩散）、续投策略启用且预算 > 0。不含停机判别——停机的终局闸在
+    /// [`Self::outbox_enqueue`] 箱锁内（拒收 + 计数 + 告警，丢失必须
+    /// 留痕）。
+    fn outbox_eligible(&self, msg: &OutboundMessage) -> bool {
         if msg.meta.sync_via.is_some() {
             return false;
         }
         let policy = self.outbox_policy.lock();
         policy.enabled && policy.max_attempts > 0
+    }
+
+    /// 主派发环单段路径的**派发前**判别（是否为失败重投预留副本）：
+    /// 策略资格 + 未停机（重投环已停的窗口入箱 = 死信蒸发，省一次消息
+    /// clone）。派发在飞期间停机翻转由 outbox_enqueue 终局闸兜底。
+    fn outbox_wants(&self, msg: &OutboundMessage) -> bool {
+        !self.shutdown.load(std::sync::atomic::Ordering::Acquire) && self.outbox_eligible(msg)
     }
 
     /// 入箱（主派发环失败臂调用；容量保险丝 = 丢**新到**消息并计数，

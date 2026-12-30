@@ -204,3 +204,53 @@ fn disabled_switch_without_acked_servers_stays_clean() {
     assert!(ghosts.is_empty() && changed.is_empty());
     assert!(mgr.find_new_servers(&[]).is_empty());
 }
+
+// B70：运行期目录变更旗标记账面——take = swap(false) 一次性消费 +
+// 排序去重；新旗标覆盖旧旗标条目（重挂载替换）。
+#[test]
+fn runtime_stale_flags_take_once_sorted() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.mcp.json");
+    write_cfg(
+        &cfg,
+        serde_json::json!([{ "name": "alpha", "command": "cmd-a", "args": [] }]),
+    );
+    let mgr = McpManager::new(cfg);
+
+    // 初始无记账：take 空。
+    assert!(mgr.take_runtime_stale_servers().is_empty());
+
+    // 记 a/b 两个旗标（b 先置 true）→ take 得排序双名 → 再 take 空。
+    let fa = Arc::new(AtomicBool::new(false));
+    let fb = Arc::new(AtomicBool::new(true));
+    mgr.note_runtime_stale_flag("alpha", fa.clone());
+    mgr.note_runtime_stale_flag("beta", fb.clone());
+    fa.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        mgr.take_runtime_stale_servers(),
+        vec!["alpha".to_string(), "beta".to_string()],
+        "按名字排序，与记账顺序无关"
+    );
+    assert!(
+        mgr.take_runtime_stale_servers().is_empty(),
+        "swap(false) 一次性消费"
+    );
+
+    // 只重置 alpha → take 单名。
+    fa.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(mgr.take_runtime_stale_servers(), vec!["alpha".to_string()]);
+
+    // 同名覆盖记账：新旗标替换旧条目，旧旗标翻转不再影响 take。
+    let fa2 = Arc::new(AtomicBool::new(false));
+    mgr.note_runtime_stale_flag("alpha", fa2.clone());
+    fa.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        mgr.take_runtime_stale_servers().is_empty(),
+        "旧旗标残留信号随条目替换丢弃"
+    );
+    fa2.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(mgr.take_runtime_stale_servers(), vec!["alpha".to_string()]);
+}

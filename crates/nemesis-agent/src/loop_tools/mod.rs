@@ -41,6 +41,7 @@ use crate::r#loop::{FileChange, FileChangeKind, McpToolSnapshotEntry, OperationO
 // 各子模块 pub 项经 pub use 保持原 loop_tools:路径不变。
 // ---------------------------------------------------------------------------
 mod cluster_rpc;
+mod context_status;
 mod exec;
 mod fs;
 mod interactive;
@@ -60,6 +61,7 @@ mod web;
 mod workflow;
 
 pub use cluster_rpc::*;
+pub use context_status::*;
 pub use exec::*;
 pub(crate) use fs::OUTSIDE_WORKSPACE_DENIAL_MARKER;
 pub use fs::*;
@@ -225,6 +227,11 @@ mod run_checks_tests;
 // / 回灌格式（选中项 / 超时按最佳判断继续）/ 槽未装配诚实报错 / id 自增。
 #[cfg(test)]
 mod question_tool_tests;
+
+// session_context_status 工具（B77）——注册门控（槽 Some 才注册）/
+// 槽未接线诚实报错 / 闭包读数回灌与 session_key 透传 / 只读平行安全面。
+#[cfg(test)]
+mod context_status_tests;
 
 // present_plan 计划审批——注册门控 / schema /
 // 批准翻转 build+事件 / 驳回与超时落 verdict / 无 broker 诚实报错 /

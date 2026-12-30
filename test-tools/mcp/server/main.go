@@ -142,14 +142,26 @@ type MCPServer struct {
 	tools     map[string]Tool
 	resources map[string]Resource
 	prompts   map[string]Prompt
+	// staticTools holds the built-in tool names (never replaced by dynamic
+	// tools; a dynamic entry with the same name is ignored).
+	staticTools map[string]bool
+	// toolsFile is the MCP_TEST_TOOLS_FILE path (empty = no dynamic tools);
+	// dynamicTools holds the dynamic tool names (one per line) currently
+	// loaded from it. The file is re-read on every tools/list, so a catalog
+	// edit becomes visible on the *live* connection without a server
+	// restart — the way a real server reports tools/list_changed.
+	toolsFile    string
+	dynamicTools map[string]bool
 }
 
 // NewMCPServer creates a new test MCP server
 func NewMCPServer() *MCPServer {
 	server := &MCPServer{
-		tools:     make(map[string]Tool),
-		resources: make(map[string]Resource),
-		prompts:   make(map[string]Prompt),
+		tools:        make(map[string]Tool),
+		staticTools:  make(map[string]bool),
+		resources:    make(map[string]Resource),
+		prompts:      make(map[string]Prompt),
+		dynamicTools: make(map[string]bool),
 	}
 	server.registerTools()
 	server.registerResources()
@@ -219,6 +231,81 @@ func (s *MCPServer) registerTools() {
 			"type":       "object",
 			"properties": map[string]interface{}{},
 		},
+	}
+
+	// notify_list_changed tool - emits a notifications/tools/list_changed
+	// notification line on stdout right before its response. Drives the
+	// client-side "server tool catalog changed" refresh path end to end.
+	// The description doubles as a build-feature marker: tests compare on
+	// "re-read on every tools/list" to tell a binary that reloads the dynamic
+	// catalog per request from an older one that read it once at startup.
+	s.tools["notify_list_changed"] = Tool{
+		Name:        "notify_list_changed",
+		Description: "Sends a notifications/tools/list_changed notification, then replies (dynamic catalog re-read on every tools/list)",
+		InputSchema: map[string]interface{}{
+			"type":       "object",
+			"properties": map[string]interface{}{},
+		},
+	}
+
+	for name := range s.tools {
+		s.staticTools[name] = true
+	}
+
+	// Dynamic tools from MCP_TEST_TOOLS_FILE (one name per line, '#'
+	// comments and blank lines ignored). Loaded once here so tools/call
+	// works before the first tools/list, then re-read on every tools/list
+	// (see reloadDynamicTools): an edit to the file shows up on the live
+	// connection, which lets tests prove the client refreshed its catalog
+	// in place after a catalog-change signal.
+	s.toolsFile = os.Getenv("MCP_TEST_TOOLS_FILE")
+	s.reloadDynamicTools()
+}
+
+// reloadDynamicTools re-reads MCP_TEST_TOOLS_FILE and swaps the dynamic tool
+// set in place (static tools untouched). An unreadable file keeps the current
+// dynamic set — a transient read error never wipes the catalog.
+func (s *MCPServer) reloadDynamicTools() {
+	if s.toolsFile == "" {
+		return
+	}
+	data, err := os.ReadFile(s.toolsFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[MCP Server] MCP_TEST_TOOLS_FILE unreadable (%v); keeping %d dynamic tools\n", err, len(s.dynamicTools))
+		return
+	}
+	var names []string
+	for _, line := range strings.Split(string(data), "\n") {
+		name := strings.TrimSpace(line)
+		if name == "" || strings.HasPrefix(name, "#") || s.staticTools[name] {
+			continue
+		}
+		names = append(names, name)
+	}
+	changed := len(names) != len(s.dynamicTools)
+	for name := range s.tools {
+		if s.dynamicTools[name] {
+			delete(s.tools, name)
+		}
+	}
+	next := make(map[string]bool, len(names))
+	for _, name := range names {
+		if !s.dynamicTools[name] {
+			changed = true
+		}
+		s.tools[name] = Tool{
+			Name:        name,
+			Description: fmt.Sprintf("Dynamic tool %s (from MCP_TEST_TOOLS_FILE)", name),
+			InputSchema: map[string]interface{}{
+				"type":       "object",
+				"properties": map[string]interface{}{},
+			},
+		}
+		next[name] = true
+	}
+	s.dynamicTools = next
+	if changed {
+		fmt.Fprintf(os.Stderr, "[MCP Server] Dynamic tool catalog now has %d tool(s) from %s\n", len(next), s.toolsFile)
 	}
 }
 
@@ -346,6 +433,10 @@ func (s *MCPServer) handleInitialize(req JSONRPCRequest) JSONRPCResponse {
 
 // handleToolsList handles the tools/list request
 func (s *MCPServer) handleToolsList(req JSONRPCRequest) JSONRPCResponse {
+	// Live catalog: re-read the dynamic tool file so an edit is visible
+	// without a restart (in-place refresh path).
+	s.reloadDynamicTools()
+
 	tools := make([]Tool, 0, len(s.tools))
 	for _, tool := range s.tools {
 		tools = append(tools, tool)
@@ -390,6 +481,19 @@ func (s *MCPServer) handleToolsCall(req JSONRPCRequest) JSONRPCResponse {
 	}
 
 	fmt.Fprintf(os.Stderr, "[MCP Server] Called tool: %s with args: %v\n", params.Name, params.Arguments)
+
+	// notify_list_changed：在真响应**之前**先吐一条
+	// notifications/tools/list_changed 通知行（fmt.Println 直写 stdout 不
+	// 经缓冲，与后续响应行的先后顺序确定）。客户端读循环会先看到通知、
+	// 再看到响应——驱动「目录变更旗标 → 惰性重挂载」全链。
+	if params.Name == "notify_list_changed" {
+		notif := map[string]interface{}{
+			"jsonrpc": "2.0",
+			"method":  "notifications/tools/list_changed",
+		}
+		notifJSON, _ := json.Marshal(notif)
+		fmt.Println(string(notifJSON))
+	}
 
 	result := s.executeTool(params.Name, params.Arguments)
 
@@ -469,7 +573,21 @@ func (s *MCPServer) executeTool(name string, args map[string]interface{}) ToolCa
 			},
 		}
 
+	case "notify_list_changed":
+		return ToolCallResult{
+			Content: []ToolContent{
+				{Type: "text", Text: "list_changed notification sent"},
+			},
+		}
+
 	default:
+		if s.dynamicTools[name] {
+			return ToolCallResult{
+				Content: []ToolContent{
+					{Type: "text", Text: fmt.Sprintf("pong: %s (dynamic)", name)},
+				},
+			}
+		}
 		return ToolCallResult{
 			Content: []ToolContent{
 				{Type: "text", Text: fmt.Sprintf("Unknown tool: %s", name)},
@@ -742,6 +860,15 @@ func (s *MCPServer) Run() error {
 }
 
 func main() {
+	// MCP_TEST_STARTS_FILE (opt-in): append one line per process start. Lets a
+	// test prove the client refreshed its catalog in place on the live
+	// connection instead of restarting the server (start count unchanged).
+	if startsFile := os.Getenv("MCP_TEST_STARTS_FILE"); startsFile != "" {
+		if out, err := os.OpenFile(startsFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+			fmt.Fprintln(out, "start")
+			out.Close()
+		}
+	}
 	server := NewMCPServer()
 	if err := server.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)

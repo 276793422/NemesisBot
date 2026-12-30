@@ -891,6 +891,10 @@ pub fn tier_allowed_tools(tier: ModelTier) -> &'static [&'static str] {
             // HIGH 落盘走审批卡 + 只能给自己设，小模型容易在琐碎场景
             // 滥用审批交互；big 全量天然含。
             "hooks",
+            // 剩余上下文只读观测面（B77）。Mini 不给——纯观测工具，
+            // 小模型轮次价值低（读了也不会据此调整批量策略）；big 全量
+            // 天然含。
+            "session_context_status",
         ],
         ModelTier::Big | ModelTier::Auto => &[],
     }

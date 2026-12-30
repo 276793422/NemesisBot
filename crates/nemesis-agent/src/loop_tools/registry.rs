@@ -88,6 +88,12 @@ pub struct SharedToolConfig {
     /// 与 SpawnTool 槽同款形态。`None` = 工具自建空槽（execute 诚实报
     /// not available——与 spawn 无闭包形态一致）。
     pub steer_slot: Option<Arc<std::sync::OnceLock<SubagentSteerFn>>>,
+    /// （B77）：`session_context_status` 工具读数闭包共享槽——
+    /// agent_factory 组装后注入（持 `Weak<AgentLoop>` 调
+    /// `session_context_status`），与 spawn/steer 槽同款形态。注册条件
+    /// 与 question 同族：`None` = 工具不注册（基线/扩展注册形态模型根本
+    /// 看不到；cluster worker 显式置 None——能力缺席=工具缺席）。
+    pub context_status_slot: Option<Arc<std::sync::OnceLock<ContextStatusFn>>>,
     /// （专家子代理）：spawn 工具的专家解析面——`action=list` 名册与
     /// `expert` 点名预检的消费面。`None`（Default）= 无专家子系统（list
     /// 诚实空名册 / 点名诚实报错）；生产装配点把与 spawn 闭包同一
@@ -725,6 +731,17 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
         );
     }
 
+    // session_context_status（B77）——模型侧剩余上下文只读观测面。
+    // 注册条件与 question 同族：槽 Some 才注册（register_extended_tools
+    // 基线形态 None=缺席；cluster worker 显式置 None）。槽接线但闭包未填
+    // （loop 重建窗口）= execute 诚实报错，不是注册期拦截能覆盖的形态。
+    if let Some(ref slot) = config.context_status_slot {
+        tools.insert(
+            "session_context_status".to_string(),
+            Box::new(ContextStatusTool::new(slot.clone())),
+        );
+    }
+
     // present_plan — plan 模式审批卡（批准翻 build /
     // 驳回结构化止步）。注册条件与 question 同源（broker 已接线 = 交互
     // 形态）；handle 由 agent_factory 构造并双侧注入（工具 + loop）。
@@ -1270,6 +1287,7 @@ pub fn register_extended_tools(
         spawn: spawn_config,
         spawn_slot: None,
         steer_slot: None,
+        context_status_slot: None,
         experts: None,
         skills_registry: None,
         skills_loader: None,

@@ -26,8 +26,23 @@
 //! - **文本无增量流式**：`AgentEvent::Message`（nemesis-agent）在 loop.rs
 //!   从未构造， broadcast 无文本事件——文本只在 Done 整段到达（
 //!   NDJSON 同界）。工具流实时、文本收尾送达。
-//! - `loadSession=false`：进程重启会话即失（instance 在内存）；
-//!   session/resume/list/close/delete 不宣告，未知方法 → -32601。
+//! - **会话生命周期面（B67，2026-12-30）**：宣告 `loadSession=true` +
+//!   `sessionCapabilities {resume, close, list}`。持久基座 = 轮边界
+//!   chat_log 行（`acp:{id}` 会话键，落 bot 资产区 session_logs）+
+//!   会话注册表（`logs/acp_sessions.json`：sessionId/cwd/updatedAt，
+//!   close 时移除）。据此：
+//!   - `session/list`：注册表发现（cwd 过滤；无分页，单页全量）；
+//!   - `session/load`：按 sessionId 重建装配 + 逐行重放 chat_log
+//!     （user/assistant → user_message_chunk/agent_message_chunk），
+//!     重放完回 `{}`（spec：updates 先于响应）；
+//!   - `session/resume`：同重建、**不重放**（spec）；
+//!   - `session/close`：取消在飞 turn + **原子**摘除会话/存根/注册表
+//!     （幂等，未知会话同样回 `{}`）。与在飞重建竞态时 close 必赢
+//!     （存根 = 「会话仍开放」的进程内真相源）：装配 await 窗口内的
+//!     close 使重建结果被丢弃，该次 load/resume 回 -32002、prompt 回
+//!     unknown sessionId，已关闭会话不复活。
+//!   重放只含文本轮（工具调用历史不重放——chat_log 无工具行，诚实
+//!   上限）；重放上限最近 10000 行。
 //! - `image/audio/embeddedContext=false`：收到未宣告 block 即 -32602；
 //!   resource_link（基线必选）降级为文本行拼入 prompt。
 //! - session/new 的 `mcpServers` 忽略（warn）：per-session 动态 MCP 要动
@@ -37,8 +52,14 @@
 //! - 轮次预算耗尽 → end_turn（不伪造 max_tokens/max_turn_requests 保真度）。
 //! - session/cancel 只作用于在飞 turn（排队中的下一轮不受影响）。
 //! - 会话表有界（BUG-20261117-072）：超 [`MAX_ACP_SESSIONS`] 时 LRU 逐出
-//!   空闲会话（cwd 存根保留——被逐会话再 prompt 时透明重装，历史按
-//!   session_key 续上）；全部在飞时软上限放行新会话，宁超限不拒新。
+//!   空闲会话（cwd 存根保留——被逐会话再 prompt 时透明重装；B67 起重装
+//!   真·续历史：装配时从 chat_log 水合轮次）；全部在飞时软上限放行新
+//!   会话，宁超限不拒新。
+//! - 注册表文件为进程内 Mutex 串行 + 原子写（临时文件 → sync → rename，
+//!   半截 JSON 不会落盘）；写失败 = warn 留痕 + 尽力而为降级（登记失败
+//!   → 重启后 list/load 缺该条目；close 摘除失败 → 条目残留、仍可被
+//!   load 拉起），不回错给已成功的会话操作。**多 ACP 进程并发**（两
+//!   编辑器）为 last-writer-wins，可能互盖条目——已知 v1 边界。
 //!
 //! 测试 seams：transport 泛化 AsyncRead/AsyncWrite（duplex 全流程单测）；
 //! session 装配注入 [`SessionFactory`]；协议逻辑与 [`PromptDriver`] 解耦。
@@ -593,9 +614,9 @@ struct AcpSession {
 
 /// 会话表容量上限（BUG-20261117-072）：每个 session/new 走一次完整 K1
 /// 装配（security 8 层 + SQLite 审批台账 + 事件泵），MB 级驻留/会话；
-/// dispatch 无 session/close，stdio EOF 前表只增不减——编辑器进程寿命
-/// 内无界增长。超限按 LRU 逐出空闲会话；cwd 存根保留使被逐会话下次
-/// prompt 透明重装。
+/// 编辑器未必逐个 close（B67 之前根本没有 session/close，stdio EOF 前
+/// 表只增不减）——不能指望客户端回收。超限按 LRU 逐出空闲会话；cwd
+/// 存根保留使被逐会话下次 prompt 透明重装。
 const MAX_ACP_SESSIONS: usize = 32;
 
 /// 逐出后保留的最小存根：cwd（透明重装入参）+ last_used（LRU 记账，
@@ -613,6 +634,103 @@ enum SessionLookupFailure {
     RebuildFailed(String),
 }
 
+/// load/resume 装配失败两态（错误码分流）：会话在装配途中被 close
+/// （线性化上 close 在先——响应与 close 之后到达的 load/resume 同款
+/// -32002 session not found）vs 装配本身失败（-32603）。
+#[derive(Debug)]
+enum EnsureLiveFailure {
+    Closed,
+    Rebuild(String),
+}
+
+impl EnsureLiveFailure {
+    fn into_error(self, id: Value, sid: &str) -> Value {
+        match self {
+            Self::Closed => make_error(id, -32002, &format!("session not found: {sid}")),
+            Self::Rebuild(msg) => make_error(id, -32603, &format!("session rebuild failed: {msg}")),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 会话注册表（B67 session/list 发现源；跨进程重启的 load 依据）
+// ---------------------------------------------------------------------------
+
+/// ACP 会话的重启存续条目：sessionId + 装配 cwd + 最后活跃时刻。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct RegistryEntry {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    cwd: PathBuf,
+    #[serde(default)]
+    updated_at: String,
+}
+
+/// 注册表文件形态（`logs/acp_sessions.json`）。
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct RegistryFile {
+    #[serde(default)]
+    sessions: Vec<RegistryEntry>,
+}
+
+/// 注册表读（缺文件/坏内容 = 空表，诚实缺省不炸）。
+fn registry_read(path: &std::path::Path) -> Vec<RegistryEntry> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<RegistryFile>(&raw)
+        .map(|f| f.sessions)
+        .unwrap_or_default()
+}
+
+/// 注册表写（read-modify-write 全量回写）。走仓库权威原子写 helper
+/// （同目录临时文件 → `sync_all` → rename 覆盖）：半截 JSON 会被
+/// [`registry_read`] 按「坏内容 = 空表」读回，下一次回写即把全空落盘 =
+/// 全部条目永久丢失——进程被杀（编辑器退出即杀 agent 进程属常态）撞上
+/// 非原子写的写窗正是这个形态。失败返回 Err（调用方 warn 留痕）。
+fn registry_write(path: &std::path::Path, sessions: &[RegistryEntry]) -> Result<(), String> {
+    let file = RegistryFile {
+        sessions: sessions.to_vec(),
+    };
+    let json = serde_json::to_string_pretty(&file)
+        .map_err(|e| format!("registry {}: serialize: {e}", path.display()))?;
+    nemesis_utils::write_file_atomic(&path.to_string_lossy(), json.as_bytes(), 0o600)
+}
+
+/// 注册表写失败留痕：尽力而为语义不变（不回错给已成功的会话操作），
+/// 但不得静默——list 缺条目 / close 条目残留这类可见降级必须可诊断。
+fn registry_write_failed(site: &str, path: &std::path::Path, e: String) {
+    tracing::warn!(
+        site,
+        path = %path.display(),
+        error = %e,
+        "[ACP] 会话注册表写失败（session/list 与跨重启 load 降级）"
+    );
+}
+
+/// ACP 会话的 chat_log 会话键（轮边界行与 session/load 重放共用）。
+fn session_chat_key(session_id: &str) -> String {
+    format!("acp:{session_id}")
+}
+
+/// chat_log → 重放轮（B67 session/load）：只取 user/assistant 文本行
+/// （chat_log 无工具行；steer/system 行非 ACP 形态，防御性过滤）。按
+/// 时间序（read_chat_log 返回旧→新）。上限 [`REPLAY_MAX_ROWS`]。
+const REPLAY_MAX_ROWS: usize = 10_000;
+
+/// 单行重放载荷（B67）：role → `user_message_chunk`/`agent_message_chunk`。
+fn history_row_update(role: &str, content: &str) -> Option<Value> {
+    let kind = match role {
+        "user" => "user_message_chunk",
+        "assistant" => "agent_message_chunk",
+        _ => return None,
+    };
+    Some(json!({
+        "sessionUpdate": kind,
+        "content": {"type": "text", "text": content},
+    }))
+}
+
 struct AcpServerCore {
     sessions: Mutex<HashMap<String, Arc<AcpSession>>>,
     /// cwd 存根表：session_id → 装配 cwd。会话被 LRU 逐出后存根仍在，
@@ -622,11 +740,182 @@ struct AcpServerCore {
     pending: Arc<PendingPermissions>,
     factory: Arc<dyn SessionFactory>,
     version: String,
+    /// 会话注册表路径（B67）：`logs/acp_sessions.json`（bot 资产区根）。
+    /// None = 未接线（测试缺省）——list/load 只认在内存的会话与存根。
+    registry_path: Option<PathBuf>,
+    /// 注册表文件读改写串行闸（进程内；并发 session/new 的 upsert 互斥）。
+    /// 也是 close 原子临界区的最外层锁：close 在它之下把「注册表摘除 +
+    /// live 会话摘除 + cwd 存根摘除」并成一个临界区（锁序 registry_io →
+    /// sessions → stubs，不反向；盖章/补种路径只在它之下碰 stubs）。
+    registry_io: Mutex<()>,
 }
 
 impl AcpServerCore {
     async fn send(&self, frame: Value) {
         let _ = self.outbound.send(frame).await;
+    }
+
+    // -- 会话注册表（B67；进程内 registry_io 串行）------------------------
+
+    fn registry_load(&self) -> Vec<RegistryEntry> {
+        let Some(p) = self.registry_path.as_ref() else {
+            return Vec::new();
+        };
+        let _g = self.registry_io.lock().expect("registry io lock poisoned");
+        registry_read(p)
+    }
+
+    /// upsert 一条（按 sessionId 覆盖）；注册表未接线 = no-op。
+    fn registry_upsert(&self, entry: RegistryEntry) {
+        let Some(p) = self.registry_path.as_ref() else {
+            return;
+        };
+        let _g = self.registry_io.lock().expect("registry io lock poisoned");
+        self.registry_upsert_locked(p, entry);
+    }
+
+    /// 无锁内层（调用方须已持 registry_io）。
+    fn registry_upsert_locked(&self, p: &std::path::Path, entry: RegistryEntry) {
+        let mut sessions = registry_read(p);
+        match sessions
+            .iter_mut()
+            .find(|e| e.session_id == entry.session_id)
+        {
+            Some(slot) => *slot = entry,
+            None => sessions.push(entry),
+        }
+        if let Err(e) = registry_write(p, &sessions) {
+            registry_write_failed("upsert", p, e);
+        }
+    }
+
+    /// 注册表摘除内层（调用方须已持 registry_io；不存在 = no-op）。close
+    /// 的唯一摘除路径 = [`Self::close_session_atomically`]。
+    fn registry_remove_locked(&self, p: &std::path::Path, session_id: &str) {
+        let mut sessions = registry_read(p);
+        let before = sessions.len();
+        sessions.retain(|e| e.session_id != session_id);
+        if sessions.len() != before
+            && let Err(e) = registry_write(p, &sessions)
+        {
+            registry_write_failed("remove", p, e);
+        }
+    }
+
+    /// 注册表盖章（load/resume 的 updatedAt）：**仅当会话仍开放**才落盘，
+    /// 返回是否盖了章。开放判定 = cwd 存根在册（存根是「会话仍开放」的
+    /// 进程内真相源：LRU 逐出只摘 live 不摘存根，只有 close 摘存根）。
+    /// 盖章与 close 的摘除同持 registry_io = 互斥——close 先行则盖章
+    /// 看到「存根已摘」诚实返回 false，不把刚摘掉的条目写回（复活）。
+    fn registry_touch(&self, sid: &str, cwd: PathBuf) -> bool {
+        let Some(p) = self.registry_path.as_ref() else {
+            return true;
+        };
+        let _g = self.registry_io.lock().expect("registry io lock poisoned");
+        if !self
+            .session_stubs
+            .lock()
+            .expect("session stubs lock poisoned")
+            .contains_key(sid)
+        {
+            return false;
+        }
+        self.registry_upsert_locked(
+            p,
+            RegistryEntry {
+                session_id: sid.to_string(),
+                cwd,
+                updated_at: chrono::Local::now().to_rfc3339(),
+            },
+        );
+        true
+    }
+
+    /// `session/close` 的原子临界区（B67 close 竞态修复）：注册表条目、
+    /// live 会话、cwd 存根**同临界区**摘除，返回被摘的在飞 cancel token
+    /// （调用方在锁外 cancel）。
+    ///
+    /// 为什么必须是一个临界区：装配/盖章路径以「存根在册」判定会话未
+    /// 关闭。三者分步摘除时，对方夹在两步之间复核会得到假阳性——旧序
+    /// 「live → 存根」下，重建在 live 摘除后、存根摘除前入册并通过存根
+    /// 复核 = 已关闭会话复活成 live（无存根、无注册表条目的孤儿，占位
+    /// 到 LRU 逐出为止）；反向分步则留下有存根无 live 的半开态。
+    fn close_session_atomically(&self, sid: &str) -> Option<CancellationToken> {
+        let _io = self.registry_io.lock().expect("registry io lock poisoned");
+        if let Some(p) = self.registry_path.as_ref() {
+            self.registry_remove_locked(p, sid);
+        }
+        let token = {
+            let mut sessions = self.sessions.lock().expect("sessions lock poisoned");
+            // 取在飞 token 与摘除 live 同锁：prompt 侧的 token 登记
+            // （live 复核 + 写入）也在 sessions 锁内——两者串行，不存在
+            // 「token 还没登记 close 就取空、随后照跑一轮」的夹缝。
+            let token = sessions
+                .get(sid)
+                .and_then(|session| session.cancel.lock().expect("cancel lock poisoned").take());
+            sessions.remove(sid);
+            token
+        };
+        self.session_stubs
+            .lock()
+            .expect("session stubs lock poisoned")
+            .remove(sid);
+        token
+    }
+
+    /// load/resume 装配前置门：未 live 会话种 cwd 存根。close 竞态防线：
+    /// 「全新补种」只有在注册表条目仍在册时才成立——lookup（session_known
+    /// / resolve_load_cwd）与补种之间 close 可能已把条目与存根一并摘除，
+    /// 此时补种 = 已关闭会话复活，回滚补种并如实拒绝。既有存根（LRU
+    /// 逐出后的会话）只更新 cwd，不受此门约束。与 close 同持 registry_io。
+    fn seed_stub_if_open(&self, sid: &str, cwd: PathBuf) -> Result<(), ()> {
+        let _io = self.registry_io.lock().expect("registry io lock poisoned");
+        let registered = self
+            .registry_path
+            .as_ref()
+            .is_some_and(|p| registry_read(p).iter().any(|e| e.session_id == sid));
+        let seeded_new = {
+            let mut stubs = self
+                .session_stubs
+                .lock()
+                .expect("session stubs lock poisoned");
+            let fresh = !stubs.contains_key(sid);
+            stubs
+                .entry(sid.to_string())
+                .and_modify(|s| s.cwd = cwd.clone())
+                .or_insert_with(|| SessionStub {
+                    cwd: cwd.clone(),
+                    last_used: Instant::now(),
+                });
+            fresh
+        };
+        if seeded_new && !registered {
+            self.session_stubs
+                .lock()
+                .expect("session stubs lock poisoned")
+                .remove(sid);
+            return Err(());
+        }
+        Ok(())
+    }
+
+    /// prompt 侧在飞 token 登记：live 复核与写入同在 sessions 锁内（与
+    /// [`Self::close_session_atomically`] 的「取 token + 摘 live」串行）。
+    /// 返回 false = 会话在装配返回与登记之间已被 close，本轮不得开跑。
+    fn register_turn_token(
+        &self,
+        sid: &str,
+        session: &Arc<AcpSession>,
+        token: &CancellationToken,
+    ) -> bool {
+        let sessions = self.sessions.lock().expect("sessions lock poisoned");
+        let live = sessions
+            .get(sid)
+            .is_some_and(|cur| Arc::ptr_eq(cur, session));
+        if live {
+            *session.cancel.lock().expect("cancel lock poisoned") = Some(token.clone());
+        }
+        live
     }
 
     fn initialize_result(&self, client_version: u16) -> Value {
@@ -641,7 +930,10 @@ impl AcpServerCore {
             "protocolVersion": negotiated,
             "agentInfo": {"name": "nemesisbot", "version": self.version},
             "agentCapabilities": {
-                "loadSession": false,
+                // B67：session/load（跨进程历史重放）+ resume/close/list 面
+                // 已接线（持久基座见模块头「会话生命周期面」）。
+                "loadSession": true,
+                "sessionCapabilities": {"resume": {}, "close": {}, "list": {}},
                 "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
                 "mcpCapabilities": {"http": false, "sse": false},
             },
@@ -659,17 +951,7 @@ impl AcpServerCore {
                 return;
             }
         };
-        let mcp_servers = params
-            .get("mcpServers")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
-        if mcp_servers > 0 {
-            // 诚实边界：per-session 动态 MCP v1 不支持（见模块头）。
-            eprintln!(
-                "acp: session mcpServers ({mcp_servers}) ignored in v1; configure MCP via config.json"
-            );
-        }
+        self.warn_mcp_servers(&params);
         let session_id = uuid::Uuid::new_v4().simple().to_string();
         let gate = Arc::new(PermissionGate::new(
             session_id.clone(),
@@ -691,7 +973,7 @@ impl AcpServerCore {
                     .insert(
                         session_id.clone(),
                         SessionStub {
-                            cwd,
+                            cwd: cwd.clone(),
                             last_used: Instant::now(),
                         },
                     );
@@ -706,6 +988,16 @@ impl AcpServerCore {
                             turn_lock: Arc::new(tokio::sync::Mutex::new(())),
                         }),
                     );
+                // B67：注册表登记（session/list 的发现源；写失败尽力而为
+                // ——list 缺该条目属可见降级，不回错给已成功的 session/new）。
+                // 先登记后回包：sessionId 只经响应告知客户端——登记在回包
+                // 之前完成，客户端收到响应后发出的 close 不可能夹在「已
+                // 回包」与「未登记」之间，把刚摘除的条目又写回。
+                self.registry_upsert(RegistryEntry {
+                    session_id: session_id.clone(),
+                    cwd: cwd.clone(),
+                    updated_at: chrono::Local::now().to_rfc3339(),
+                });
                 self.send(make_result(id, json!({"sessionId": session_id})))
                     .await;
             }
@@ -762,8 +1054,15 @@ impl AcpServerCore {
         };
 
         // guard 已由 get_or_rebuild_session 持有；锁住后才登记本轮 cancel token。
+        // 登记带 live 复核（B67 close 竞态）：透明重装的装配 await 窗口
+        // （K1 全量装配，秒级）内 session/close 可能已把会话摘除——此时
+        // 本轮不得开跑（否则 close 已回 `{}` 而这一轮照跑到结束）。
         let token = CancellationToken::new();
-        *session.cancel.lock().expect("cancel lock poisoned") = Some(token.clone());
+        if !self.register_turn_token(&sid, &session, &token) {
+            self.send(make_error(id, -32602, &format!("unknown sessionId: {sid}")))
+                .await;
+            return;
+        }
 
         // update 泵：驱动 → session/update 帧（sessionId 盖章），FIFO 保证
         // 全部 update 先于 prompt 响应出站（spec：updates before response）。
@@ -819,6 +1118,271 @@ impl AcpServerCore {
             && let Some(token) = session.cancel.lock().expect("cancel lock poisoned").take()
         {
             token.cancel();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // B67 会话生命周期面（load/resume/close/list）
+    // -----------------------------------------------------------------------
+
+    /// load/resume 共用的 cwd 解析：client 显式 cwd（`validate_cwd` 严格
+    /// 校验——显式给错 = 客户端违约 -32602）→ 注册表条目 cwd → cwd 存根。
+    /// 全 miss = Err（调用方按 -32602「无位置信息」报）。
+    fn resolve_load_cwd(&self, sid: &str, params: &Value) -> Result<PathBuf, String> {
+        if let Some(cwd) = params.get("cwd").and_then(|v| v.as_str()) {
+            return validate_cwd(cwd);
+        }
+        if let Some(e) = self.registry_load().iter().find(|e| e.session_id == sid) {
+            return Ok(e.cwd.clone());
+        }
+        if let Some(s) = self
+            .session_stubs
+            .lock()
+            .expect("session stubs lock poisoned")
+            .get(sid)
+        {
+            return Ok(s.cwd.clone());
+        }
+        Err(format!(
+            "missing cwd and no stored location for session {sid}"
+        ))
+    }
+
+    /// 会话是否本 server 认识（live / 存根 / 注册表任一在册）。
+    fn session_known(&self, sid: &str) -> bool {
+        if self
+            .sessions
+            .lock()
+            .expect("sessions lock poisoned")
+            .contains_key(sid)
+        {
+            return true;
+        }
+        if self
+            .session_stubs
+            .lock()
+            .expect("session stubs lock poisoned")
+            .contains_key(sid)
+        {
+            return true;
+        }
+        self.registry_load().iter().any(|e| e.session_id == sid)
+    }
+
+    /// 确保会话 live（B67 load/resume 装配）：live 即盖章返回；未 live 则
+    /// 过补种前置门后走 [`Self::get_or_rebuild_session`] 透明重装（复用
+    /// 全部竞态安全机制），再盖章。
+    ///
+    /// close 竞态三道防线（装配 await 窗口 = K1 全量装配，秒级；详见
+    /// [`Self::close_session_atomically`]）：① 补种前置门（lookup 与补种
+    /// 之间已 close → 拒绝）；② 重装入册后的存根复核（装配期间 close →
+    /// 丢弃重建结果，见 get_or_rebuild_session）；③ 盖章的开放复核（装配
+    /// 返回与盖章之间 close → 不写回注册表）。
+    async fn ensure_session_live(&self, sid: &str, cwd: PathBuf) -> Result<(), EnsureLiveFailure> {
+        let live = self
+            .sessions
+            .lock()
+            .expect("sessions lock poisoned")
+            .contains_key(sid);
+        if !live {
+            self.seed_stub_if_open(sid, cwd.clone())
+                .map_err(|()| EnsureLiveFailure::Closed)?;
+            // 装配全程持有 turn_lock（与 prompt 同轨）。串行域边界（复查
+            // 修正声明）：仅覆盖**重建路径**；live 会话本分支整体跳过——
+            // load 的重放在 handler 后段无锁进行，可与同会话在飞轮的活流
+            // 按出站 FIFO 时序交错。刻意不加锁：load 若持锁等在飞轮收尾，
+            // 重放会读到轮末刚落盘的本轮 user+assistant 行 → 已活流过的
+            // 内容再重放一遍 = 重复，比交错更糟（交错无重复无丢失：重放
+            // 读的是落盘快照，在飞轮 assistant 行轮末才落盘，活流不重发
+            // 用户行）。spec 上 load 本是（重）连后恢复用，客户端不应
+            // 对在飞会话并发 load。
+            self.get_or_rebuild_session(sid)
+                .await
+                .map_err(|f| match f {
+                    // 前置门已过 = 存根确曾在册；解析落 Unknown 只可能是
+                    // 存根被 close 摘除（含入册后存根复核丢弃重建结果）。
+                    SessionLookupFailure::Unknown => EnsureLiveFailure::Closed,
+                    SessionLookupFailure::RebuildFailed(e) => EnsureLiveFailure::Rebuild(e),
+                })?;
+        }
+        // 注册表 updatedAt 盖章（list 的「最后活跃」读数）；盖章时发现
+        // 存根已摘 = 装配返回后、盖章前被 close，不复活条目。
+        if !self.registry_touch(sid, cwd) {
+            return Err(EnsureLiveFailure::Closed);
+        }
+        Ok(())
+    }
+
+    /// `session/load`：重建装配（如需）→ 逐行重放 chat_log 文本轮 →
+    /// 回 `{}`。spec：重放 update 先于响应；未知会话 -32002。
+    async fn handle_session_load(&self, id: Option<Value>, params: Value) {
+        let Some(id) = id else { return };
+        let Some(sid) = params
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+        else {
+            self.send(make_error(id, -32602, "missing sessionId")).await;
+            return;
+        };
+        self.warn_mcp_servers(&params);
+        if !self.session_known(&sid) {
+            self.send(make_error(id, -32002, &format!("session not found: {sid}")))
+                .await;
+            return;
+        }
+        let cwd = match self.resolve_load_cwd(&sid, &params) {
+            Ok(p) => p,
+            Err(e) => {
+                self.send(make_error(id, -32602, &e)).await;
+                return;
+            }
+        };
+        if let Err(e) = self.ensure_session_live(&sid, cwd).await {
+            self.send(e.into_error(id, &sid)).await;
+            return;
+        }
+        // 重放（chat_log 时间序；只 user/assistant 文本轮——见
+        // history_row_update 过滤）。与响应同为 outbound 通道 FIFO，
+        // 「updates 先于响应」由通道顺序保证。读走 spawn_blocking 封装：
+        // 最多 REPLAY_MAX_ROWS 行的同步读不得占住 tokio worker（wire
+        // 历史路径的既有结论，BUG 2026-09-22）。
+        let key = session_chat_key(&sid);
+        let (rows, _, _, _) =
+            nemesis_agent::chat_log::read_chat_log_async(&key, REPLAY_MAX_ROWS, None).await;
+        for row in &rows {
+            let role = row.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            let content = row.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(update) = history_row_update(role, content) else {
+                continue;
+            };
+            self.send(make_notification(
+                "session/update",
+                json!({"sessionId": sid, "update": update}),
+            ))
+            .await;
+        }
+        self.send(make_result(id, json!({}))).await;
+    }
+
+    /// `session/resume`：同重建装配，**不重放**（spec）；上下文由
+    /// 装配水合（chat_log → instance）承接。未知会话 -32002。
+    async fn handle_session_resume(&self, id: Option<Value>, params: Value) {
+        let Some(id) = id else { return };
+        let Some(sid) = params
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+        else {
+            self.send(make_error(id, -32602, "missing sessionId")).await;
+            return;
+        };
+        self.warn_mcp_servers(&params);
+        if !self.session_known(&sid) {
+            self.send(make_error(id, -32002, &format!("session not found: {sid}")))
+                .await;
+            return;
+        }
+        let cwd = match self.resolve_load_cwd(&sid, &params) {
+            Ok(p) => p,
+            Err(e) => {
+                self.send(make_error(id, -32602, &e)).await;
+                return;
+            }
+        };
+        match self.ensure_session_live(&sid, cwd).await {
+            Ok(()) => self.send(make_result(id, json!({}))).await,
+            Err(e) => self.send(e.into_error(id, &sid)).await,
+        }
+    }
+
+    /// `session/close`：取消在飞 turn + 摘除会话/存根/注册表条目。
+    /// 幂等（spec）：未知会话同样回 `{}`。
+    async fn handle_session_close(&self, id: Option<Value>, params: Value) {
+        let Some(id) = id else { return };
+        let Some(sid) = params
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+        else {
+            self.send(make_error(id, -32602, "missing sessionId")).await;
+            return;
+        };
+        // 取消在飞 turn + 三表原子摘除（注册表 / live / 存根同一临界区：
+        // 装配与盖章路径以「存根在册」判定会话开放，分步摘除会放行已
+        // 关闭会话的重建入册——详见 close_session_atomically）。
+        if let Some(token) = self.close_session_atomically(&sid) {
+            token.cancel();
+        }
+        // 幂等：无论此前是否存在，同样回空对象。
+        self.send(make_result(id, json!({}))).await;
+    }
+
+    /// `session/list`：注册表发现（未接线 = 在内存存根兜底）→ cwd 过滤
+    /// → SessionInfo 单页全量（无分页，不回 nextCursor）。
+    async fn handle_session_list(&self, id: Option<Value>, params: Value) {
+        let Some(id) = id else { return };
+        // 合并注册表 + 在内存存根（注册表未接线/写失败降级面）——同 id
+        // 注册表条目优先（有 updatedAt）。
+        let mut entries: Vec<RegistryEntry> = self.registry_load();
+        {
+            let stubs = self
+                .session_stubs
+                .lock()
+                .expect("session stubs lock poisoned");
+            for (sid, stub) in stubs.iter() {
+                if !entries.iter().any(|e| e.session_id == *sid) {
+                    entries.push(RegistryEntry {
+                        session_id: sid.clone(),
+                        cwd: stub.cwd.clone(),
+                        updated_at: String::new(),
+                    });
+                }
+            }
+        }
+        // cwd 过滤（spec：绝对路径过滤）：字面相等或 canonicalize 相等
+        // （Windows 大小写/分隔符差异的健壮面；canonicalize 失败回落字面）。
+        let cwd_filter = params.get("cwd").and_then(|v| v.as_str());
+        if let Some(f) = cwd_filter {
+            let f_canon = std::fs::canonicalize(f).ok();
+            entries.retain(|e| {
+                if *e.cwd == *f {
+                    return true;
+                }
+                match (&f_canon, std::fs::canonicalize(&e.cwd).ok()) {
+                    (Some(a), Some(b)) => *a == b,
+                    _ => false,
+                }
+            });
+        }
+        let sessions: Vec<Value> = entries
+            .iter()
+            .map(|e| {
+                let mut o = json!({
+                    "sessionId": e.session_id,
+                    "cwd": e.cwd.display().to_string(),
+                });
+                if !e.updated_at.is_empty() {
+                    o["updatedAt"] = Value::String(e.updated_at.clone());
+                }
+                o
+            })
+            .collect();
+        self.send(make_result(id, json!({ "sessions": sessions })))
+            .await;
+    }
+
+    /// session/new|load|resume 共用的 mcpServers 诚实边界 warn。
+    fn warn_mcp_servers(&self, params: &Value) {
+        let mcp_servers = params
+            .get("mcpServers")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        if mcp_servers > 0 {
+            eprintln!(
+                "acp: session mcpServers ({mcp_servers}) ignored in v1; configure MCP via config.json"
+            );
         }
     }
 
@@ -895,6 +1459,12 @@ impl AcpServerCore {
     ///
     /// 返回 `(session, owned guard)`（BUG-20261208-069）：sessions 锁内取锁，
     /// 杜绝返回窗及等待窗内的孤儿 Arc 逐出竞态。
+    ///
+    /// close 竞态（B67）：重装入册后复核 cwd 存根——装配 await 窗口内被
+    /// `session/close` 的会话丢弃重建结果、落 `Unknown`（已关闭会话不
+    /// 复活）。调用方拿到 guard 之后仍需过各自的登记复核（prompt 的
+    /// token 登记 / load 的注册表盖章），三者合围装配 await 前后的全部
+    /// 夹缝，详见 [`Self::close_session_atomically`]。
     async fn get_or_rebuild_session(
         &self,
         sid: &str,
@@ -979,7 +1549,7 @@ impl AcpServerCore {
                         let guard = Arc::clone(&fresh.turn_lock)
                             .try_lock_owned()
                             .expect("fresh turn_lock must be unlocked");
-                        (fresh, Some(guard))
+                        (Arc::clone(&fresh), Some(guard))
                     }
                 }
             };
@@ -1000,6 +1570,29 @@ impl AcpServerCore {
                     g
                 }
             };
+            // 存根复核（B67 close 竞态防线②）：装配 await 窗口（K1 全量
+            // 装配，秒级）内 session/close 可能已把存根摘除——此时入册的
+            // 是「已关闭会话的复活」，丢弃自装结果重入解析（存根已不在 →
+            // 落 Unknown）。只摘自己插入的那个：Entry::Occupied 败者臂的
+            // 会话归胜者复核。摘除先于释锁——持 guard 摘，等待同一锁的
+            // 并发重建拿不到「已判死」的会话。close 的三表摘除是一个
+            // 临界区：存根在册 ⇒ live 入册未被 close 摘过。
+            let stub_alive = self
+                .session_stubs
+                .lock()
+                .expect("session stubs lock poisoned")
+                .contains_key(sid);
+            if !stub_alive {
+                let mut sessions = self.sessions.lock().expect("sessions lock poisoned");
+                if sessions
+                    .get(sid)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &fresh))
+                {
+                    sessions.remove(sid);
+                }
+                drop(guard);
+                continue;
+            }
             if let Some(stub) = self
                 .session_stubs
                 .lock()
@@ -1057,9 +1650,34 @@ impl AcpServerCore {
                 });
             }
             "session/cancel" => self.handle_cancel(&params),
+            // B67 会话生命周期面（宣告面见 initialize_result）。
+            "session/load" => {
+                let this = Arc::clone(self);
+                tokio::spawn(async move {
+                    this.handle_session_load(id, params).await;
+                });
+            }
+            "session/resume" => {
+                let this = Arc::clone(self);
+                tokio::spawn(async move {
+                    this.handle_session_resume(id, params).await;
+                });
+            }
+            "session/close" => {
+                let this = Arc::clone(self);
+                tokio::spawn(async move {
+                    this.handle_session_close(id, params).await;
+                });
+            }
+            "session/list" => {
+                let this = Arc::clone(self);
+                tokio::spawn(async move {
+                    this.handle_session_list(id, params).await;
+                });
+            }
             _ => {
-                // 未知/未宣告方法：请求回 -32601（session/load 等不宣告的
-                // 方法同此——诚实 method not found）；通知无 id，静默忽略。
+                // 未知/未宣告方法：请求回 -32601（诚实 method not found，
+                // 如 session/delete 等未实现面）；通知无 id，静默忽略。
                 if let Some(id) = id {
                     self.send(make_error(
                         id,
@@ -1211,23 +1829,34 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
     }
 }
 
-/// 跑 server 直到入站 EOF。transport 泛化（生产 stdio，测试 duplex）。
-pub async fn serve(
+/// `serve` + 会话注册表路径（B67：session/list 发现源 + 跨重启 load 的
+/// cwd 依据；`logs/acp_sessions.json`）。
+pub async fn serve_with_registry(
     reader: impl AsyncRead + Unpin,
     writer: impl AsyncWrite + Unpin + Send + 'static,
     factory: Arc<dyn SessionFactory>,
     version: String,
+    registry_path: PathBuf,
 ) -> Result<(), String> {
-    serve_with_frame_cap(reader, writer, factory, version, MAX_FRAME_BYTES).await
+    serve_full(
+        reader,
+        writer,
+        factory,
+        version,
+        MAX_FRAME_BYTES,
+        Some(registry_path),
+    )
+    .await
 }
 
-/// `serve` 的帧上限参数化形态（测试 seam：小 cap 直接测超限拒绝）。
-async fn serve_with_frame_cap(
+/// `serve` 的参数化形态（帧上限 + 注册表；测试 seam：小 cap 直接测超限拒绝）。
+async fn serve_full(
     reader: impl AsyncRead + Unpin,
     writer: impl AsyncWrite + Unpin + Send + 'static,
     factory: Arc<dyn SessionFactory>,
     version: String,
     frame_cap: usize,
+    registry_path: Option<PathBuf>,
 ) -> Result<(), String> {
     let (out_tx, mut out_rx) = mpsc::channel::<Value>(256);
     // 出站写者：一行一帧、逐行 flush。core drop（EOF 且在飞 turn 收尾）后
@@ -1255,6 +1884,8 @@ async fn serve_with_frame_cap(
         pending: Arc::new(PendingPermissions::new()),
         factory,
         version,
+        registry_path,
+        registry_io: Mutex::new(()),
     });
     let result = read_dispatch_loop(reader, Arc::clone(&core), frame_cap).await;
     drop(core); // sessions/gates/在飞任务持有的 Arc 归零后通道关闭
@@ -1445,6 +2076,23 @@ impl SessionFactory for RealSessionFactory {
             let _ = &gate; // no-security 编译下 gate 仍被 session 持有语义引用
             let instance = nemesis_agent::instance::AgentInstance::new(agent_loop.config().clone());
             let session_key = format!("acp:{session_id}");
+            // B67 历史水合：store 条目在（上轮落盘）→ 直接装载；store 双缺失
+            // → get_or_create 走自愈重建（chat_log 回放，gateway 侧
+            // get_or_create_instance 同一机制）。LRU 重装/进程重启后模型
+            // 上下文真·续上（轮边界 chat_log 行是持久真相源，见 LoopDriver）。
+            {
+                let sess_dir = crate::common::sessions_dir(&self.home);
+                let store = nemesis_agent::session::SessionStore::new_with_storage(&sess_dir);
+                let stored = store.get_or_create(&session_key);
+                if !stored.messages.is_empty() {
+                    let history: Vec<nemesis_agent::types::ConversationTurn> = stored
+                        .messages
+                        .into_iter()
+                        .map(nemesis_agent::types::ConversationTurn::from)
+                        .collect();
+                    instance.set_history(history);
+                }
+            }
             Ok(Box::new(LoopDriver {
                 agent_loop,
                 instance: Arc::new(instance),
@@ -1494,6 +2142,19 @@ impl PromptDriver for LoopDriver {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = TurnOutcome> + Send + 'a>> {
         Box::pin(async move {
+            // B67 轮边界落盘（user 行，「接纳即落盘」同 gateway
+            // process_admitted 纪律）：chat_log 是 ACP 会话的持久真相源
+            // （session/load 重放 + 装配水合 + LRU 重装续历史共用）。
+            // ACP 无 steer/system 注入形态，行恒带 channel=acp 标记。
+            nemesis_agent::chat_log::append_chat_log_meta(
+                &self.session_key,
+                "user",
+                &text,
+                &nemesis_agent::chat_log::ChatLogMeta {
+                    channel: Some("acp"),
+                    ..Default::default()
+                },
+            );
             let context = nemesis_agent::context::RequestContext::new(
                 "acp",
                 &self.session_key,
@@ -1569,9 +2230,6 @@ impl PromptDriver for LoopDriver {
 
             // fold（run_detached 同序：Done 优先；取消优先于一切——token 已
             // 触发时结局必为 cancelled，符合 spec「即使底层异常也回 cancelled」）。
-            if cancel.is_cancelled() {
-                return TurnOutcome::Cancelled;
-            }
             let mut done: Option<String> = None;
             let mut error: Option<String> = None;
             for e in events {
@@ -1581,12 +2239,66 @@ impl PromptDriver for LoopDriver {
                     _ => {}
                 }
             }
+            // B67 轮边界落盘（assistant 行）：每轮恒落恰一行 assistant，
+            // 维持 gateway「一轮 = jsonl 恰好 +2 行」不变量。行文案单一
+            // 真相源见 [`Self::assistant_row_text`]（含取消与终局事件同瞬
+            // 竞态的复查修复：此前取消臂的三条件闸使 cancel + Done/Error
+            // 在场时整轮不落任何行，user 行悬空）。
+            let row =
+                Self::assistant_row_text(cancel.is_cancelled(), done.as_ref(), error.as_ref());
+            Self::persist_assistant_row(&self.session_key, &row);
+            // 结局判定（run_detached 同序：Done 优先；取消优先于一切——
+            // token 已触发时结局必为 cancelled，符合 spec「即使底层异常
+            // 也回 cancelled」）。
+            if cancel.is_cancelled() {
+                return TurnOutcome::Cancelled;
+            }
             match (done, error) {
                 (Some(m), _) => TurnOutcome::Completed(m),
                 (None, Some(e)) => TurnOutcome::Failed(e),
                 (None, None) => TurnOutcome::Failed("agent produced no output".to_string()),
             }
         })
+    }
+}
+
+impl LoopDriver {
+    /// B67 轮边界落盘（assistant 行）：最终回复/错误/取消标记随行落盘，
+    /// 与 user 行合计维持「一轮 = jsonl 恰好 +2 行」（gateway finalize
+    /// 同不变量）。无模型徽章/时间线（ACP 驱动不持有该记账面）。
+    fn persist_assistant_row(session_key: &str, text: &str) {
+        nemesis_agent::chat_log::append_chat_log_meta(
+            session_key,
+            "assistant",
+            text,
+            &nemesis_agent::chat_log::ChatLogMeta::default(),
+        );
+    }
+
+    /// 收尾 assistant 行文案的单一真相源（prompt 收尾 fold 调用）。优先
+    /// 级 Done > Error > 状态标记：
+    /// - 终局事件在场 → 实际终局文本——**含「取消与 Done/Error 同瞬」
+    ///   的竞态**（复查修复）：turn 确实产出了终局，落真实文本而非
+    ///   「已取消」标记（重放侧所见 = 实际发生）；
+    /// - 纯取消（无终局事件）→「（本轮已取消）」诚实标记（重放/重建
+    ///   侧模型可见「这轮被取消」，不伪造最终回复文本）；
+    /// - 无终局无取消（异常收尾）→「agent produced no output」。
+    fn assistant_row_text(
+        cancelled: bool,
+        done: Option<&String>,
+        error: Option<&String>,
+    ) -> String {
+        if let Some(m) = done {
+            return m.clone();
+        }
+        if let Some(e) = error {
+            return e.clone();
+        }
+        if cancelled {
+            "（本轮已取消）".to_string()
+        } else {
+            "agent produced no output".to_string()
+        }
     }
 }
 
@@ -1623,11 +2335,17 @@ pub async fn run_server_with_io(
         Err(_) => None,
     };
     let factory = Arc::new(RealSessionFactory {
-        home,
+        home: home.clone(),
         memory_manager,
     });
     let version = crate::common::format_version();
-    serve(reader, writer, factory, version).await
+    // B67 会话注册表：bot 资产区 logs/acp_sessions.json（session/list
+    // 发现源 + 跨重启 load 的 cwd 依据；绝不落编辑器 cwd——BUG-20261226-027
+    // 同教义）。
+    let registry_path = acp_session_home_root(&home)
+        .join("logs")
+        .join("acp_sessions.json");
+    serve_with_registry(reader, writer, factory, version, registry_path).await
 }
 
 #[cfg(test)]

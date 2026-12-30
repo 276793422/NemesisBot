@@ -337,6 +337,7 @@ pub(super) fn build_shared_tool_config(
     nemesis_agent::SharedToolConfig,
     Arc<std::sync::OnceLock<nemesis_agent::loop_tools::SpawnFn>>,
     Arc<std::sync::OnceLock<nemesis_agent::loop_tools::SubagentSteerFn>>,
+    Arc<std::sync::OnceLock<nemesis_agent::loop_tools::ContextStatusFn>>,
 ) {
     let workspace_dir = shared.workspace_dir();
 
@@ -347,6 +348,10 @@ pub(super) fn build_shared_tool_config(
     // 子代理飞行中驾驶共享槽（项3）——同款原件形态，调用方在
     // Arc<AgentLoop> 定型后经 inject_steer_fn 注入 Weak 闭包。
     let steer_slot: Arc<std::sync::OnceLock<nemesis_agent::loop_tools::SubagentSteerFn>> =
+        Arc::new(std::sync::OnceLock::new());
+    // 剩余上下文只读观测共享槽（B77）——同款原件形态，调用方在
+    // Arc<AgentLoop> 定型后经 inject_context_status_fn 注入 Weak 闭包。
+    let context_status_slot: Arc<std::sync::OnceLock<nemesis_agent::loop_tools::ContextStatusFn>> =
         Arc::new(std::sync::OnceLock::new());
 
     // off 档 loop 级裁决（2026-12-02 安全档位批）：loop 构造期现读
@@ -559,6 +564,10 @@ pub(super) fn build_shared_tool_config(
         spawn_slot: Some(spawn_slot.clone()),
         // 子代理飞行中驾驶共享槽（项3）——同款延迟注入（inject_steer_fn）。
         steer_slot: Some(steer_slot.clone()),
+        // 剩余上下文只读观测共享槽（B77）——同款延迟注入
+        // （inject_context_status_fn）。集群 worker 调用方显式置 None
+        // （不注入 = 工具缺席，能力缺席=工具缺席家族纪律）。
+        context_status_slot: Some(context_status_slot.clone()),
         // 专家子代理名册（2026-11-13）：SharedResources.experts 建档后
         // 注入（SpawnTool list/预检消费）；None = 无专家面（list 诚实
         // 空名册 / 点名诚实报错——集群 loop、测试构建缺省）。
@@ -673,7 +682,7 @@ pub(super) fn build_shared_tool_config(
             None
         },
     };
-    (config, spawn_slot, steer_slot)
+    (config, spawn_slot, steer_slot, context_status_slot)
 }
 
 /// 把「复用主 loop 跑 detached 轮次」的闭包注入 spawn 共享槽。
@@ -1194,6 +1203,25 @@ pub(super) fn inject_steer_fn(
             .upgrade()
             .ok_or_else(|| "agent loop is being rebuilt; retry shortly".to_string())?;
         loop_arc.steer_subagent(id, instruction)
+    }));
+}
+
+/// 把剩余上下文读数闭包注入 `session_context_status` 工具共享槽（B77）。
+///
+/// 捕获 `Weak<AgentLoop>`（与 [`inject_steer_fn`] 同款防环形态）——升级
+/// 失败（loop 重建窗口）回灌 JSON `error` 字段（工具回灌面是 JSON 文本，
+/// 错误也在 JSON 内诚实标注，模型可据此稍后重试）。取数单一真相源 =
+/// `AgentLoop::session_context_status`（WSAPI `chat.context_status` 同源）。
+pub(super) fn inject_context_status_fn(
+    loop_arc: &Arc<nemesis_agent::r#loop::AgentLoop>,
+    context_status_slot: &Arc<std::sync::OnceLock<nemesis_agent::loop_tools::ContextStatusFn>>,
+) {
+    let weak = Arc::downgrade(loop_arc);
+    let _ = context_status_slot.set(Arc::new(move |session_key: &str| match weak.upgrade() {
+        Some(l) => l.session_context_status(session_key),
+        None => serde_json::json!({
+            "error": "agent loop is being rebuilt; retry shortly"
+        }),
     }));
 }
 

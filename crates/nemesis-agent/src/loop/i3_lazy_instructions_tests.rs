@@ -7,6 +7,8 @@
 // ③ 发现编排 `note_read_for_instructions`——根目录读不发现（根链常驻）、
 //    子目录读发现入队、相对路径按 workspace 根解析、工作区外忽略、
 //    同目录会话去重（claims）、空目录不认领（指令后到仍可发现）；
+// ③b B79 祖先链扫描——中间各级祖先入队（层间浅→深、层内保持发现链原序）、
+//    根级不重复、按层去重、空层级后到指令仍发现、claims 跨会话隔离；
 // ④ 注入端到端——build_messages 携带一次性注入段；drain 后缺席
 //    （字节回稳）；
 // ⑤ BUG-20261202-022 回归——claims 是 loop 级会话桶：跨轮持久（新实例
@@ -270,6 +272,198 @@ fn discovery_empty_dir_unclaimed_late_instructions_found() {
     let drained = agent_loop.drain_pending_instructions(Some("sess-a"));
     assert_eq!(drained.len(), 1);
     assert!(drained[0].1.contains("LATE RULES"));
+}
+
+// ---------------------------------------------------------------------------
+// ③b B79 祖先链扫描（直接父目录 → … → 工作区根，不含根）
+// ---------------------------------------------------------------------------
+
+/// 干净深目录夹具（无噪声指令文件）：root/src/deep/sub 四级。
+fn i3_deep_workspace() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src/deep/sub")).unwrap();
+    std::fs::write(dir.path().join("src/deep/sub/x.txt"), "-").unwrap();
+    dir
+}
+
+#[test]
+fn discovery_ancestor_chain_all_levels_queued_shallow_first() {
+    let ws = i3_deep_workspace();
+    let root = ws.path();
+    std::fs::write(root.join("src/CLAUDE.md"), "SRC-CLAUDE RULES").unwrap();
+    std::fs::write(root.join("src/deep/AGENTS.md"), "DEEP RULES").unwrap();
+
+    let agent_loop = i3_loop(root.to_path_buf());
+    agent_loop.note_read_for_instructions(
+        "sess-a",
+        &root.join("src/deep/sub/x.txt").display().to_string(),
+    );
+    let drained = agent_loop.drain_pending_instructions(Some("sess-a"));
+    assert_eq!(drained.len(), 2, "两级祖先的指令都必须入队");
+    // 注入顺序浅→深（与启动发现链一致：越深越靠后）。
+    assert!(drained[0].1.contains("SRC-CLAUDE RULES"));
+    assert!(drained[1].1.contains("DEEP RULES"));
+}
+
+/// 复查修复回归：层间「浅→深」归位此前用整表 `reverse()`——同一层内
+/// 加载器原序 `[AGENTS.md, CLAUDE.md]`（与启动发现链同序）被一并翻成
+/// `[CLAUDE.md, AGENTS.md]`；单层形态（B79 之前的唯一形态）同样被翻。
+/// 上面的用例每层只放一个文件，翻序不可见。本例每层双文件 + 与启动
+/// 发现链逐项对齐（根级除外——根链常驻，不经懒发现）。
+#[test]
+fn discovery_ancestor_chain_keeps_loader_order_within_level() {
+    let ws = i3_deep_workspace();
+    let root = ws.path();
+    for (dir, tag) in [("src", "SRC"), ("src/deep", "DEEP")] {
+        std::fs::write(
+            root.join(dir).join("AGENTS.md"),
+            format!("{tag}-AGENTS RULES"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(dir).join("CLAUDE.md"),
+            format!("{tag}-CLAUDE RULES"),
+        )
+        .unwrap();
+    }
+
+    let agent_loop = i3_loop(root.to_path_buf());
+    agent_loop.note_read_for_instructions(
+        "sess-a",
+        &root.join("src/deep/sub/x.txt").display().to_string(),
+    );
+    let drained = agent_loop.drain_pending_instructions(Some("sess-a"));
+    let contents: Vec<&str> = drained.iter().map(|(_, c)| c.as_str()).collect();
+    assert_eq!(
+        contents,
+        [
+            "SRC-AGENTS RULES",
+            "SRC-CLAUDE RULES",
+            "DEEP-AGENTS RULES",
+            "DEEP-CLAUDE RULES",
+        ],
+        "层间浅→深 + 层内 [AGENTS.md, CLAUDE.md] 原序"
+    );
+    // 路径锚与内容同序（渲染段的 "Instructions from" 锚不张冠李戴）。
+    for (path, content) in &drained {
+        let want_file = if content.contains("AGENTS") {
+            "AGENTS.md"
+        } else {
+            "CLAUDE.md"
+        };
+        assert_eq!(path.file_name().unwrap(), want_file, "路径锚与内容错位");
+    }
+    // 与启动发现链同序：启动链（根 → src/deep）去掉根级条目后逐项相等
+    // （本夹具根级无指令文件）。
+    let chain = crate::workspace_instructions::load_instruction_chain(root, &root.join("src/deep"));
+    let chain_contents: Vec<&str> = chain.iter().map(|(_, c)| c.as_str()).collect();
+    assert_eq!(
+        chain_contents, contents,
+        "懒发现链与启动发现链（去根）不同序"
+    );
+
+    // 单层形态（B79 之前的唯一形态）：层内原序不变。
+    let ws2 = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ws2.path().join("only")).unwrap();
+    std::fs::write(ws2.path().join("only/AGENTS.md"), "ONLY-AGENTS RULES").unwrap();
+    std::fs::write(ws2.path().join("only/CLAUDE.md"), "ONLY-CLAUDE RULES").unwrap();
+    let single = i3_loop(ws2.path().to_path_buf());
+    single.note_read_for_instructions(
+        "sess-s",
+        &ws2.path().join("only/f.txt").display().to_string(),
+    );
+    let drained = single.drain_pending_instructions(Some("sess-s"));
+    let contents: Vec<&str> = drained.iter().map(|(_, c)| c.as_str()).collect();
+    assert_eq!(contents, ["ONLY-AGENTS RULES", "ONLY-CLAUDE RULES"]);
+}
+
+#[test]
+fn discovery_ancestor_chain_root_level_never_queued() {
+    let ws = i3_deep_workspace();
+    let root = ws.path();
+    // 根目录指令文件在场——根链由启动发现链常驻注入，懒发现不得重复。
+    std::fs::write(root.join("AGENTS.md"), "ROOT RULES").unwrap();
+    std::fs::write(root.join("src/AGENTS.md"), "SRC RULES").unwrap();
+
+    let agent_loop = i3_loop(root.to_path_buf());
+    agent_loop.note_read_for_instructions(
+        "sess-a",
+        &root.join("src/deep/sub/x.txt").display().to_string(),
+    );
+    let drained = agent_loop.drain_pending_instructions(Some("sess-a"));
+    assert_eq!(
+        drained.len(),
+        1,
+        "根级 AGENTS.md 不得经懒发现入队（只允许 src 级）"
+    );
+    assert!(drained[0].1.contains("SRC RULES"));
+    assert!(!drained[0].1.contains("ROOT RULES"));
+}
+
+#[test]
+fn discovery_ancestor_chain_dedup_per_level_and_late_mid_level_found() {
+    let ws = i3_deep_workspace();
+    let root = ws.path();
+    std::fs::write(root.join("src/AGENTS.md"), "SRC RULES").unwrap();
+    std::fs::write(root.join("src/deep/AGENTS.md"), "DEEP RULES").unwrap();
+    // sub/ 无指令文件。
+
+    let agent_loop = i3_loop(root.to_path_buf());
+    agent_loop.note_read_for_instructions(
+        "sess-a",
+        &root.join("src/deep/sub/x.txt").display().to_string(),
+    );
+    assert_eq!(
+        agent_loop.drain_pending_instructions(Some("sess-a")).len(),
+        2,
+        "src + src/deep 两级入队"
+    );
+
+    // 同会话再读同级另一文件：src 与 src/deep 均已认领 → 零新增。
+    std::fs::write(root.join("src/deep/y.txt"), "-").unwrap();
+    agent_loop
+        .note_read_for_instructions("sess-a", &root.join("src/deep/y.txt").display().to_string());
+    assert!(
+        agent_loop
+            .drain_pending_instructions(Some("sess-a"))
+            .is_empty(),
+        "已认领层级不得重注入"
+    );
+
+    // 中间空层级指令后到 → 再读（层级已越过但 sub 未认领）→ 发现。
+    std::fs::write(root.join("src/deep/sub/AGENTS.md"), "SUB RULES").unwrap();
+    agent_loop.note_read_for_instructions(
+        "sess-a",
+        &root.join("src/deep/sub/x.txt").display().to_string(),
+    );
+    let drained = agent_loop.drain_pending_instructions(Some("sess-a"));
+    assert_eq!(drained.len(), 1, "sub 层后到指令必须被发现");
+    assert!(drained[0].1.contains("SUB RULES"));
+}
+
+#[test]
+fn discovery_ancestor_chain_session_scoped_claims() {
+    let ws = i3_deep_workspace();
+    let root = ws.path();
+    std::fs::write(root.join("src/AGENTS.md"), "SRC RULES").unwrap();
+
+    // 会话 A 扫过整条链；会话 B 首次读同文件仍独立发现（会话桶隔离）。
+    let agent_loop = i3_loop(root.to_path_buf());
+    agent_loop.note_read_for_instructions(
+        "sess-a",
+        &root.join("src/deep/sub/x.txt").display().to_string(),
+    );
+    assert_eq!(
+        agent_loop.drain_pending_instructions(Some("sess-a")).len(),
+        1
+    );
+    agent_loop.note_read_for_instructions(
+        "sess-b",
+        &root.join("src/deep/sub/x.txt").display().to_string(),
+    );
+    let drained = agent_loop.drain_pending_instructions(Some("sess-b"));
+    assert_eq!(drained.len(), 1, "会话 B 首读必须独立发现整条链");
+    assert!(drained[0].1.contains("SRC RULES"));
 }
 
 // ---------------------------------------------------------------------------

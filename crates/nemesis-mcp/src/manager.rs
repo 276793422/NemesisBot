@@ -5,6 +5,7 @@
 //! hot-reload via content comparison.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use nemesis_config::McpConfig;
 use tracing::{info, warn};
@@ -43,10 +44,11 @@ pub struct McpManager {
     /// 上下文/共享形态零变化）。`discover_tools` 是单一消费点（启动全量
     /// 挂载与热重载补挂都经它，manager 实例贯穿两者）。
     browser_profile: Option<String>,
-    /// 图像落盘槽（Phase 5 F1）。`discover_tools` 单一消费点
-    /// （`create_tools_from_client_named_with_sink` 逐适配器注入）——
-    /// MCP server 返回 image content 时经槽落盘，`[Image saved: <path>]`
-    /// 注记替代旧占位。None = 旧行为（启动默认，装配方显式 set 才启用）。
+    /// 图像落盘槽（Phase 5 F1）。`discover_tools` / `refresh_tools` 两个
+    /// 消费点（逐适配器注入——同连接刷新重建的适配器同样带槽，刷新不
+    /// 回退旧占位）——MCP server 返回 image content 时经槽落盘，
+    /// `[Image saved: <path>]` 注记替代旧占位。None = 旧行为（启动默认，
+    /// 装配方显式 set 才启用）。
     image_sink: Option<crate::adapter::McpImageSink>,
     /// 子进程 cwd 锚点（BUG-20261123-037：gateway agent loop 装配注入
     /// workspace 根；None = 继承进程 cwd 旧行为）。`discover_tools` 是
@@ -58,6 +60,29 @@ pub struct McpManager {
     /// （ghost = ack 在册但配置缺席；changed = 同名但指纹漂移）。
     /// 存序列化原值不做哈希——server 数量级小，原值比对即够，省碰撞面。
     acked_servers: std::collections::HashMap<String, String>,
+    /// server 名 → 挂载 client 的工具目录陈旧旗标（B70）。`discover_tools`
+    /// 单一记账点（与浏览器 profile/cwd 锚同款「装配期注入、discover 单点
+    /// 消费」家族纪律）：每个挂载 client 构造后记录其
+    /// [`crate::client::Client::tools_stale_flag`] Arc——client 三触发
+    /// （reinitialize 成功 / list_changed 通知 / unknown-tool 错误）置位，
+    /// agent loop 的 check_mcp_reload 每轮经 [`Self::take_runtime_stale_servers`]
+    /// 取走消费（swap false → 该 server 目录刷新，见 [`Self::refresh_tools`]）。
+    /// 条目只在**发现成功**后登记 = 恒指向在册工具所持的 client；刷新失败
+    /// 登记表不动（在册旧 client 的信号仍对得上号）。同连接刷新沿用同一
+    /// client，条目不变；[`Self::release_server`]（配置删除/变更/关闭）
+    /// 随工具摘除一并遗忘条目——旧 client 的残留置位不污染下一轮对账。
+    /// 内层 Mutex：discover_tools 以 `&self` 运行（调用方外层锁序
+    /// mgr → tools，内层短临界区无重入面）。
+    runtime_stale_flags:
+        std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    /// server 名 → 在册工具适配器共享的 client 句柄（B70 同连接刷新）。
+    /// 不变量：**有在册适配器持连接的 server 才有条目**——`discover_tools`
+    /// 发现成功且目录非空时登记（零工具 = 无适配器持连接，不登记，与旧
+    /// 行为一致：零工具 server 的连接随发现结束即释放）；
+    /// [`Self::refresh_tools`] 对在册连接原地重拉目录重建适配器（与在册
+    /// 工具同一句柄——不重连、不重启 server 进程；重拉为空同步摘条目）；
+    /// [`Self::release_server`] 摘条目 = 释放连接。内层 Mutex 同上。
+    mounted_clients: std::sync::Mutex<std::collections::HashMap<String, adapter::SharedClient>>,
 }
 
 impl McpManager {
@@ -73,6 +98,8 @@ impl McpManager {
             image_sink: None,
             working_dir: None,
             acked_servers: std::collections::HashMap::new(),
+            runtime_stale_flags: std::sync::Mutex::new(std::collections::HashMap::new()),
+            mounted_clients: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         match mgr.load_config() {
             Ok(consumed) => mgr.last_content = consumed,
@@ -333,6 +360,158 @@ impl McpManager {
         serde_json::to_string(server).unwrap_or_else(|_| format!("{server:?}"))
     }
 
+    /// B70：登记 server 的目录陈旧旗标（`discover_tools` 单一记账点 +
+    /// 测试 seam）。同名重记 = 替换（一次性语义，见字段注释）。
+    pub fn note_runtime_stale_flag(
+        &self,
+        server_name: &str,
+        flag: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        match self.runtime_stale_flags.lock() {
+            Ok(mut map) => {
+                map.insert(server_name.to_string(), flag);
+            }
+            Err(_) => {
+                // Mutex 中毒 = 持锁线程 panic（记账临界区无 panic 面，纯
+                // 防御臂）：放弃本条登记，目录刷新退化为「无此信号」，不断链。
+                warn!(
+                    server = %server_name,
+                    "[McpManager] runtime stale-flag registry poisoned; flag dropped"
+                );
+            }
+        }
+    }
+
+    /// B70：取走全部已置位的目录陈旧旗标（swap false）→ server 名单。
+    /// 返回排序去重名单；消费方（agent loop check_mcp_reload）对每个名字
+    /// 刷新目录：配置未变的 server 走 [`Self::refresh_tools`]（在册连接
+    /// 原地重拉，成功才换装；失败保留在册工具，等下一次信号——不自动
+    /// 重试，不每轮吃请求超时），与 ghost/changed 同轮双命中的走配置对账
+    /// 路径（摘除 + 清 ack → find_new_servers 判新重挂）。空名单 = 无运行
+    /// 期目录变更信号（与 config 变更对账互不影响）。
+    pub fn take_runtime_stale_servers(&self) -> Vec<String> {
+        let map = match self.runtime_stale_flags.lock() {
+            Ok(m) => m,
+            Err(_) => return Vec::new(),
+        };
+        let mut stale: Vec<String> = map
+            .iter()
+            .filter(|(_, flag)| flag.swap(false, std::sync::atomic::Ordering::Relaxed))
+            .map(|(name, _)| name.clone())
+            .collect();
+        stale.sort();
+        stale.dedup();
+        stale
+    }
+
+    /// B70：遗忘某 server 的目录陈旧旗标登记（配置里已无此 server 的
+    /// 残留置位不得再进对账）。
+    pub fn forget_runtime_stale_flag(&self, server_name: &str) {
+        if let Ok(mut map) = self.runtime_stale_flags.lock() {
+            map.remove(server_name);
+        }
+    }
+
+    /// B70：取某 server 在册工具适配器共享的 client 句柄（None = 无在册
+    /// 连接：零工具 server / 从未挂载成功 / 已释放）。临界区只做克隆，
+    /// 句柄的等锁与请求在临界区外进行。
+    pub fn mounted_client(&self, server_name: &str) -> Option<adapter::SharedClient> {
+        self.mounted_clients
+            .lock()
+            .ok()
+            .and_then(|m| m.get(server_name).cloned())
+    }
+
+    /// B70：登记/摘除某 server 的在册连接句柄（`discover_tools` /
+    /// `refresh_tools` 的记账点）。None = 摘除（目录为空 = 无适配器持
+    /// 连接；最后一个适配器随工具摘除释放时连接才真正终结）。
+    pub fn note_mounted_client(&self, server_name: &str, shared: Option<adapter::SharedClient>) {
+        match self.mounted_clients.lock() {
+            Ok(mut map) => match shared {
+                Some(shared) => {
+                    map.insert(server_name.to_string(), shared);
+                }
+                None => {
+                    map.remove(server_name);
+                }
+            },
+            Err(_) => {
+                // Mutex 中毒（记账临界区无 panic 面，纯防御臂）：条目落空 =
+                // 该 server 目录刷新回落全新发现，不断链。
+                warn!(
+                    server = %server_name,
+                    "[McpManager] mounted-client registry poisoned; entry dropped"
+                );
+            }
+        }
+    }
+
+    /// B70 配置对账释放：server 被 ghost（配置删除）/ changed（配置变更）/
+    /// 总开关关闭——工具摘除后调用。清 ack（返回是否确有 ack 记录，与
+    /// [`Self::unack_server`] 同义）+ 遗忘目录陈旧旗标登记 + 释放在册
+    /// 连接句柄。旗标必须随摘除一并遗忘：旧 client 的残留置位（在飞
+    /// unknown-tool / 拆除窗口内的 list_changed）否则会被下一轮对账取走，
+    /// 落成「stale but no tools found」的误导性 warn；句柄不摘则无适配器
+    /// 持有的连接（子进程）滞留。
+    pub fn release_server(&mut self, server_name: &str) -> bool {
+        let was_acked = self.acked_servers.remove(server_name).is_some();
+        self.forget_runtime_stale_flag(server_name);
+        self.note_mounted_client(server_name, None);
+        was_acked
+    }
+
+    /// B70 同连接刷新：在**在册连接**上重拉工具目录并重建适配器——与在册
+    /// 工具同一 client 句柄，不新建连接、不重启 server 进程（有状态
+    /// server 的会话态、独占资源型 server 的单实例锁、启动即发
+    /// list_changed 的 server 的重启风暴面都由此规避；连接已死时由
+    /// client 自身的恢复臂重连重握手）。
+    ///
+    /// 返回的新适配器与在册旧适配器共享连接：调用方比较目录、换装
+    /// （摘旧挂新）期间双方都可用，飞行中的工具调用不受影响。失败 =
+    /// 诚实 Err，调用方保留在册工具。无在册连接（零工具 server / 从未
+    /// 挂载成功）回落 [`Self::discover_tools`]（全新发现）。目录重拉为空
+    /// 时同步摘除句柄登记（此后无适配器持连接）。
+    pub async fn refresh_tools(&self, server: &ServerConfig) -> Result<Vec<Box<dyn Tool>>, String> {
+        let Some(shared) = self.mounted_client(&server.name) else {
+            return self.discover_tools(server).await;
+        };
+        let timeout = std::time::Duration::from_secs(if server.timeout_secs > 0 {
+            server.timeout_secs
+        } else {
+            30
+        });
+        // 等锁有界：在飞工具调用持锁最长 = 其自身执行超时，刷新不无限
+        // 排队（对账发生在 LLM 轮首，常态下无在飞调用）。目录重拉本身
+        // 只靠 client 逐请求超时兜底（与发现路径一致，不叠外层墙钟——
+        // 分页目录多次往返的累计时长不该被单请求预算截断）。
+        let tools = {
+            let guard = tokio::time::timeout(timeout, shared.lock()).await;
+            let mut guard = match guard {
+                Ok(guard) => guard,
+                Err(_) => {
+                    return Err(format!(
+                        "MCP server '{}' catalog refresh timed out waiting for in-flight calls on its connection",
+                        server.name
+                    ));
+                }
+            };
+            guard.list_tools().await.map_err(|e| {
+                format!("MCP server '{}' catalog refresh failed: {}", server.name, e)
+            })?
+        };
+        let tools = adapter::build_adapters_from_shared(
+            tools,
+            shared,
+            &server.name,
+            server.timeout_secs,
+            self.image_sink.clone(),
+        );
+        if tools.is_empty() {
+            self.note_mounted_client(&server.name, None);
+        }
+        Ok(tools)
+    }
+
     // -----------------------------------------------------------------------
     // Discovery
     // -----------------------------------------------------------------------
@@ -516,6 +695,13 @@ impl McpManager {
             Ok(c) => Box::new(c),
             Err(e) => return Err(e.to_string()),
         };
+        // B70 记账点：本 client 的目录陈旧旗标 Arc（与 manager 共享）。只在
+        // **发现成功**后登记（见函数尾部）——失败臂 client 被丢弃、旗标
+        // 永不再置位；记在 initialize 之前会把在册旧 client 的条目顶成死
+        // 旗标（刷新失败保留的在册工具之后真发出目录变更信号再也对不上
+        // 号）。client 稍后被包进共享句柄，先取 Arc；旗标状态住在原子量
+        // 里，登记时机不丢信号（发现期间被置位 = 登记后仍置位）。
+        let stale_flag = client.tools_stale_flag();
 
         let timeout = std::time::Duration::from_secs(if server.timeout_secs > 0 {
             server.timeout_secs
@@ -550,15 +736,29 @@ impl McpManager {
             "[McpManager] MCP server initialized"
         );
 
-        // Discover tools using config name
-        adapter::create_tools_from_client_named_with_sink(
-            client,
+        // Discover tools using config name. client 先包成共享句柄——成功后
+        // 同一句柄登记进在册连接表，供 B70 同连接刷新（refresh_tools）在
+        // 同一连接上重拉目录（不重连、不重启 server 进程）。
+        let shared: adapter::SharedClient = std::sync::Arc::new(tokio::sync::Mutex::new(client));
+        let discovered = adapter::create_tools_from_shared_named_with_sink(
+            shared.clone(),
             &server.name,
             server.timeout_secs,
             self.image_sink.clone(),
         )
-        .await
-        .map_err(|e| format!("Failed to discover tools from '{}': {}", server.name, e))
+        .await;
+        if let Ok(tools) = &discovered {
+            // 成功 = 该 client 被（返回给调用方的）工具适配器持有，旗标
+            // 从此有人置位；失败臂登记表保持发现前的条目（在册旧 client
+            // 的旗标与连接）不动。连接句柄同规则：目录非空才登记（零工具
+            // = 无适配器持连接，与旧行为一致——连接随发现结束即释放）。
+            self.note_runtime_stale_flag(&server.name, stale_flag);
+            self.note_mounted_client(
+                &server.name,
+                if tools.is_empty() { None } else { Some(shared) },
+            );
+        }
+        discovered.map_err(|e| format!("Failed to discover tools from '{}': {}", server.name, e))
     }
 
     // -----------------------------------------------------------------------

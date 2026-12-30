@@ -690,11 +690,12 @@ pub fn tool_to_operation(tool_name: &str) -> Option<OperationType> {
         // 纯读/静态查询/纯声明面（BUG-20261125-050 同批补齐）：
         // plugin_search 只读搜索、present_files/
         // present_plan 纯声明（零复制零改动）、tools_schema_get 静态
-        // schema 查询 → Internal（LOW，8 层照跑）。（loops 单工具六 action
+        // schema 查询、session_context_status 进程内上下文状态读（B77）
+        // → Internal（LOW，8 层照跑）。（loops 单工具六 action
         // 2026-12-09 收编后含读（status）含写（create/pause/finish/delete），
         // 按工具名粒度取保守档归 FileWrite——不再在本臂。）
         | "plugin_search" | "present_files" | "present_plan"
-        | "tools_schema_get" => {
+        | "tools_schema_get" | "session_context_status" => {
             Some(OperationType::Internal)
         }
         // Forge 自学习单工具（BUG-20261209-014 补表）：create/update 写

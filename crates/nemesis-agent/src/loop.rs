@@ -1754,6 +1754,10 @@ mod turn_wal_loop_tests;
 // 独立测试文件挂载（声明式，无内联测试）。
 #[cfg(test)]
 mod s9_tests;
+// B70（MCP 工具目录变更刷新）：真子进程 reconcile 实机测试
+// （Go mcp-test-server + 动态工具文件 + notify_list_changed 全链）。
+#[cfg(test)]
+mod mcp_refresh_tests;
 // （wip 侧车 2026-11-22）：loop 级咬合测试——真实 turn 路径「注册 →
 // hook 追加 → 折叠」生命周期、中断现场注入进 LLM 请求、折叠后不幽灵
 // 注入、错误收尾同样折叠。Journal 纯函数面归 wip_journal/tests.rs。

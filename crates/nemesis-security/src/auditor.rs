@@ -3133,6 +3133,8 @@ pub fn get_audit_log(auditor: &SecurityAuditor, filter: &AuditFilter) -> Vec<Aud
 }
 
 #[cfg(test)]
+mod b48_corpus_tests;
+#[cfg(test)]
 mod batch_target_tests;
 #[cfg(test)]
 mod cov_tests;

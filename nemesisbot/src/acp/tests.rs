@@ -405,7 +405,14 @@ async fn start_server(
         created: Arc::clone(&created),
         perm_log: Arc::clone(&perm_log),
     });
-    tokio::spawn(serve(sr, sw, factory, "test-1.0".to_string()));
+    tokio::spawn(serve_full(
+        sr,
+        sw,
+        factory,
+        "test-1.0".to_string(),
+        MAX_FRAME_BYTES,
+        None,
+    ));
     (TestClient::new(client_side), created, perm_log)
 }
 
@@ -418,12 +425,13 @@ async fn start_server_with_cap(script: Vec<FakeAction>, frame_cap: usize) -> Tes
         created: Arc::new(Mutex::new(Vec::new())),
         perm_log: Arc::new(Mutex::new(Vec::new())),
     });
-    tokio::spawn(serve_with_frame_cap(
+    tokio::spawn(serve_full(
         sr,
         sw,
         factory,
         "test-1.0".to_string(),
         frame_cap,
+        None,
     ));
     TestClient::new(client_side)
 }
@@ -548,7 +556,20 @@ async fn initialize_handshake_shape() {
     let r = &frame["result"];
     assert_eq!(r["protocolVersion"], PROTOCOL_VERSION);
     assert_eq!(r["agentInfo"]["name"], "nemesisbot");
-    assert_eq!(r["agentCapabilities"]["loadSession"], false);
+    // B67：历史可续接——loadSession 翻 true + 生命周期四能力宣告。
+    assert_eq!(r["agentCapabilities"]["loadSession"], true);
+    assert_eq!(
+        r["agentCapabilities"]["sessionCapabilities"]["resume"],
+        json!({})
+    );
+    assert_eq!(
+        r["agentCapabilities"]["sessionCapabilities"]["close"],
+        json!({})
+    );
+    assert_eq!(
+        r["agentCapabilities"]["sessionCapabilities"]["list"],
+        json!({})
+    );
     assert_eq!(r["agentCapabilities"]["promptCapabilities"]["image"], false);
     assert_eq!(r["agentCapabilities"]["mcpCapabilities"]["http"], false);
     assert_eq!(r["authMethods"], json!([]));
@@ -1238,7 +1259,14 @@ impl SessionFactory for ErrFactory {
 async fn start_with_factory(factory: Arc<dyn SessionFactory>) -> TestClient {
     let (client_side, server_side) = tokio::io::duplex(64 * 1024);
     let (sr, sw) = tokio::io::split(server_side);
-    tokio::spawn(serve(sr, sw, factory, "test-1.0".to_string()));
+    tokio::spawn(serve_full(
+        sr,
+        sw,
+        factory,
+        "test-1.0".to_string(),
+        MAX_FRAME_BYTES,
+        None,
+    ));
     TestClient::new(client_side)
 }
 
@@ -1343,7 +1371,14 @@ async fn eof_ends_server_cleanly_after_draining_output() {
         created: Arc::new(Mutex::new(Vec::new())),
         perm_log: Arc::new(Mutex::new(Vec::new())),
     });
-    let handle = tokio::spawn(serve(sr, sw, factory, "test-1.0".to_string()));
+    let handle = tokio::spawn(serve_full(
+        sr,
+        sw,
+        factory,
+        "test-1.0".to_string(),
+        MAX_FRAME_BYTES,
+        None,
+    ));
     let mut c = TestClient::new(client_side);
     c.send(&init_request(1)).await;
     let frame = c.recv().await;
@@ -1837,6 +1872,8 @@ async fn returned_session_is_not_evictable_before_prompt_turn() {
             created: Arc::new(Mutex::new(Vec::new())),
             perm_log: Arc::new(Mutex::new(Vec::new())),
         }),
+        registry_path: None,
+        registry_io: Mutex::new(()),
         version: "test".to_string(),
     };
 
@@ -1925,6 +1962,8 @@ async fn waiter_rebuilds_when_session_evicted_before_turn_lock_acquired() {
             created: Arc::clone(&created),
             perm_log: Arc::new(Mutex::new(Vec::new())),
         }),
+        registry_path: None,
+        registry_io: Mutex::new(()),
         version: "test".to_string(),
     });
 
@@ -2065,4 +2104,856 @@ async fn soft_cap_when_all_turns_in_flight_admits_new_session() {
         .await;
     let frame = c.recv().await;
     assert_eq!(frame["id"], 5000, "追加会话响应 id 错位: {frame}");
+}
+
+// ---------------------------------------------------------------------------
+// B67 会话生命周期（load/resume/close/list）+ 持久基座
+// ---------------------------------------------------------------------------
+
+/// 起 registry 接线的 duplex server（假工厂）。registry 路径由调用方给
+/// （tempdir，调用方持至函数尾防提前清理）。
+async fn start_server_with_registry(
+    script: Vec<FakeAction>,
+    registry_path: PathBuf,
+) -> (
+    TestClient,
+    Arc<Mutex<Vec<(String, Arc<PermissionGate>)>>>,
+    Arc<Mutex<Vec<PermissionOutcome>>>,
+) {
+    let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server_side);
+    let created = Arc::new(Mutex::new(Vec::new()));
+    let perm_log = Arc::new(Mutex::new(Vec::new()));
+    let factory = Arc::new(FakeFactory {
+        script,
+        created: Arc::clone(&created),
+        perm_log: Arc::clone(&perm_log),
+    });
+    tokio::spawn(serve_with_registry(
+        sr,
+        sw,
+        factory,
+        "test-1.0".to_string(),
+        registry_path,
+    ));
+    (TestClient::new(client_side), created, perm_log)
+}
+
+/// 注册表 seed 条目（测试用捷径：直写文件，绕过 server）。
+fn seed_registry(path: &std::path::Path, entries: &[(&str, &std::path::Path)]) {
+    let list: Vec<RegistryEntry> = entries
+        .iter()
+        .map(|(sid, cwd)| RegistryEntry {
+            session_id: (*sid).to_string(),
+            cwd: cwd.to_path_buf(),
+            updated_at: String::new(),
+        })
+        .collect();
+    registry_write(path, &list).unwrap();
+}
+
+/// 未知会话 load = -32002（spec：session not found）。
+#[tokio::test]
+async fn session_load_unknown_session_is_minus_32002() {
+    let (mut c, _, _) = start_server(vec![]).await;
+    c.send(&init_request(0)).await;
+    let _ = c.recv().await;
+    let cwd = tempfile::tempdir().unwrap();
+    c.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "session/load",
+                   "params": {"sessionId": "ghost", "cwd": cwd.path().to_string_lossy()}}))
+        .await;
+    let frame = c.recv().await;
+    assert_eq!(frame["id"], 1);
+    assert_eq!(frame["error"]["code"], -32002);
+    assert!(
+        frame["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ghost")
+    );
+}
+
+/// load 全链（registry seed → 装配重建 → chat_log 逐行重放 → 空对象
+/// 响应）：重放 update 严格先于响应（outbound FIFO），user→user_message_chunk
+/// / assistant→agent_message_chunk 顺序钉死；cwd 缺省由注册表条目补齐。
+/// chat_log 走真 home（goals_engine_tests 先例）：固定会话键幂等预清 +
+/// 测毕清理。
+#[tokio::test]
+async fn session_load_replays_history_then_empty_result() {
+    let registry_dir = tempfile::tempdir().unwrap();
+    let reg = registry_dir.path().join("acp_sessions.json");
+    let cwd = tempfile::tempdir().unwrap();
+    let sid = "b67-load-fixed";
+    let sk = session_chat_key(sid);
+    nemesis_agent::chat_log::delete_chat_log(&sk); // 幂等预清
+    nemesis_agent::chat_log::append_chat_log(&sk, "user", "u1");
+    nemesis_agent::chat_log::append_chat_log(&sk, "assistant", "a1");
+    seed_registry(&reg, &[(sid, cwd.path())]);
+
+    let (mut c, created, _) = start_server_with_registry(vec![], reg.clone()).await;
+    c.send(&init_request(0)).await;
+    let _ = c.recv().await;
+    // cwd 不带——由注册表条目补齐（resolve_load_cwd 臂 2）。
+    c.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "session/load",
+                   "params": {"sessionId": sid}}))
+        .await;
+    let u = c.recv().await;
+    assert_eq!(u["method"], "session/update", "重放帧缺失: {u}");
+    assert_eq!(u["params"]["sessionId"], sid);
+    assert_eq!(u["params"]["update"]["sessionUpdate"], "user_message_chunk");
+    assert_eq!(u["params"]["update"]["content"]["text"], "u1");
+    let a = c.recv().await;
+    assert_eq!(a["method"], "session/update");
+    assert_eq!(
+        a["params"]["update"]["sessionUpdate"],
+        "agent_message_chunk"
+    );
+    assert_eq!(a["params"]["update"]["content"]["text"], "a1");
+    let done = c.recv().await;
+    assert_eq!(done["id"], 1);
+    assert_eq!(done["result"], json!({}), "load 完成回空对象");
+    // 重建装配恰发生一次（工厂调用；会话此前不在内存）。
+    assert_eq!(created.lock().unwrap().len(), 1, "load 必须触发装配重建");
+    nemesis_agent::chat_log::delete_chat_log(&sk);
+}
+
+/// resume：同装配重建，**不重放**——响应前不得夹任何 session/update
+/// （spec MUST NOT）。
+#[tokio::test]
+async fn session_resume_rebuilds_without_replay() {
+    let registry_dir = tempfile::tempdir().unwrap();
+    let reg = registry_dir.path().join("acp_sessions.json");
+    let cwd = tempfile::tempdir().unwrap();
+    let sid = "b67-resume-fixed";
+    let sk = session_chat_key(sid);
+    nemesis_agent::chat_log::delete_chat_log(&sk);
+    nemesis_agent::chat_log::append_chat_log(&sk, "user", "u1");
+    nemesis_agent::chat_log::append_chat_log(&sk, "assistant", "a1");
+    seed_registry(&reg, &[(sid, cwd.path())]);
+
+    let (mut c, _, _) = start_server_with_registry(vec![], reg.clone()).await;
+    c.send(&init_request(0)).await;
+    let _ = c.recv().await;
+    c.send(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "session/resume",
+                   "params": {"sessionId": sid, "cwd": cwd.path().to_string_lossy()}}),
+    )
+    .await;
+    let frame = c.recv().await;
+    assert_eq!(frame["id"], 1, "resume 不得重放任何 update（首帧即响应）");
+    assert_eq!(frame["result"], json!({}));
+    nemesis_agent::chat_log::delete_chat_log(&sk);
+}
+
+/// close 幂等（未知会话同样 {}）+ 摘除三表（内存/存根/注册表）——摘除后
+/// load 变 -32002，list 不再含该条目。
+#[tokio::test]
+async fn session_close_idempotent_and_removes_everywhere() {
+    let registry_dir = tempfile::tempdir().unwrap();
+    let reg = registry_dir.path().join("acp_sessions.json");
+    let cwd = tempfile::tempdir().unwrap();
+    let sid = "b67-close-fixed";
+    seed_registry(&reg, &[(sid, cwd.path())]);
+
+    let (mut c, _, _) = start_server_with_registry(vec![], reg.clone()).await;
+    c.send(&init_request(0)).await;
+    let _ = c.recv().await;
+
+    // ① close 未知会话 = 幂等空对象。
+    c.send(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "session/close",
+                   "params": {"sessionId": "never-existed"}}),
+    )
+    .await;
+    let frame = c.recv().await;
+    assert_eq!(frame["id"], 1);
+    assert_eq!(frame["result"], json!({}), "close 未知会话必须幂等回空对象");
+
+    // ② close 已知会话（registry seed）→ 回空对象。
+    c.send(
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "session/close",
+                   "params": {"sessionId": sid}}),
+    )
+    .await;
+    let frame = c.recv().await;
+    assert_eq!(frame["id"], 2);
+    assert_eq!(frame["result"], json!({}));
+
+    // ③ 摘除后 load = -32002（注册表条目已移除）。
+    c.send(&json!({"jsonrpc": "2.0", "id": 3, "method": "session/load",
+                   "params": {"sessionId": sid, "cwd": cwd.path().to_string_lossy()}}))
+        .await;
+    let frame = c.recv().await;
+    assert_eq!(
+        frame["error"]["code"], -32002,
+        "close 后 load 必须报未知会话"
+    );
+
+    // ④ list 不再含该条目。
+    c.send(&json!({"jsonrpc": "2.0", "id": 4, "method": "session/list", "params": {}}))
+        .await;
+    let frame = c.recv().await;
+    let sessions = frame["result"]["sessions"].as_array().unwrap();
+    assert!(
+        !sessions.iter().any(|s| s["sessionId"] == sid),
+        "close 后 list 不得残留条目: {sessions:?}"
+    );
+
+    // ⑤ 再 close 同一会话：幂等依旧。
+    c.send(
+        &json!({"jsonrpc": "2.0", "id": 5, "method": "session/close",
+                   "params": {"sessionId": sid}}),
+    )
+    .await;
+    let frame = c.recv().await;
+    assert_eq!(frame["id"], 5);
+    assert_eq!(frame["result"], json!({}));
+}
+
+/// close 取消在飞 turn：prompt 飞行中（Emit 已出 = token 已注册）发
+/// close → 在飞轮收 cancel → 响应 stopReason=cancelled。
+#[tokio::test]
+async fn session_close_cancels_inflight_turn() {
+    let script = vec![
+        FakeAction::Emit(tool_started_update("call-1", "exec", "sleep")),
+        FakeAction::WaitCancel,
+        FakeAction::Finish(TurnOutcome::Cancelled),
+    ];
+    let (mut c, _, _) = start_server(script).await;
+    c.send(&init_request(0)).await;
+    let _ = c.recv().await;
+    let dir = tempfile::tempdir().unwrap();
+    c.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "session/new",
+                   "params": {"cwd": dir.path().to_string_lossy()}}))
+        .await;
+    let sid = c.recv().await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    c.send(
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+                   "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "x"}]}}),
+    )
+    .await;
+    // Emit 帧到达 = token 已注册（注册先于驱动执行）。
+    let frame = c.recv().await;
+    assert_eq!(frame["method"], "session/update");
+
+    // close（不是 session/cancel）：同样必须掐断在飞轮。close 任务与
+    // prompt 任务并发——close 的响应不等待在飞轮收尾（spec 只要求取消
+    // 在飞工作 + 释放资源，取消异步生效），两帧顺序不钉死、按收序校验
+    // 内容（close 先到是常态路径）。
+    c.send(
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "session/close",
+                   "params": {"sessionId": sid}}),
+    )
+    .await;
+    let mut got_close_result = false;
+    let mut got_cancelled_turn = false;
+    for _ in 0..2 {
+        let frame = c.recv().await;
+        if frame["id"] == 3 && frame["result"] == json!({}) {
+            got_close_result = true;
+        } else if frame["id"] == 2 && frame["result"]["stopReason"] == "cancelled" {
+            got_cancelled_turn = true;
+        } else {
+            panic!("close/prompt 之外的帧: {frame}");
+        }
+    }
+    assert!(
+        got_close_result && got_cancelled_turn,
+        "close 响应 + 在飞轮 cancelled 结局都必须到达（close={got_close_result} cancelled={got_cancelled_turn}）"
+    );
+}
+
+/// 可卡住的装配工厂（close 竞态专用）：对 `park_sid` 指定的会话，
+/// `create` 记完账后发 entered 信号并停到 release 放行（模拟完整 K1
+/// 装配的秒级窗口）；其余会话照 FakeFactory 即返。
+struct ParkingFactory {
+    inner: FakeFactory,
+    park_sid: Mutex<Option<String>>,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl ParkingFactory {
+    fn new(script: Vec<FakeAction>, park_sid: Option<String>) -> Self {
+        Self {
+            inner: FakeFactory {
+                script,
+                created: Arc::new(Mutex::new(Vec::new())),
+                perm_log: Arc::new(Mutex::new(Vec::new())),
+            },
+            park_sid: Mutex::new(park_sid),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// 等到工厂进入停住会话的装配（5s 未进入 = 用例失败）。
+    async fn wait_entered(&self) {
+        tokio::time::timeout(Duration::from_secs(5), self.entered.notified())
+            .await
+            .expect("装配应已进入（停住）");
+    }
+
+    /// 放行停住的装配。
+    fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
+impl SessionFactory for ParkingFactory {
+    fn create<'a>(
+        &'a self,
+        cwd: PathBuf,
+        session_id: String,
+        gate: Arc<PermissionGate>,
+    ) -> Pin<Box<dyn Future<Output = Result<Box<dyn PromptDriver>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let park = self
+                .park_sid
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|s| s == session_id);
+            let driver = self.inner.create(cwd, session_id, gate).await?;
+            if park {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(driver)
+        })
+    }
+}
+
+/// registry 接线 + 自定义工厂版 start_server（close 竞态用例专用）。
+async fn start_server_with_factory_and_registry(
+    factory: Arc<dyn SessionFactory>,
+    registry_path: PathBuf,
+) -> TestClient {
+    let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server_side);
+    tokio::spawn(serve_with_registry(
+        sr,
+        sw,
+        factory,
+        "test-1.0".to_string(),
+        registry_path,
+    ));
+    TestClient::new(client_side)
+}
+
+/// close 与在飞重建竞态（load 臂；复查修复回归锁）：装配停在 K1 窗口时
+/// close 先回 `{}`；放行后重建结果被**丢弃**——load 回 -32002 session not
+/// found（与 close 之后到达的 load 同款响应），会话不复活：prompt =
+/// unknown、不触发第二次装配、list / 注册表文件无残留。
+/// 修复前：close 只摘到空表，装配完成后照常入册——已关闭会话复活成
+/// live（无存根无注册表条目的孤儿）并可继续被 prompt。
+#[tokio::test]
+async fn session_close_during_rebuild_discards_rebuilt_session() {
+    let registry_dir = tempfile::tempdir().unwrap();
+    let reg = registry_dir.path().join("acp_sessions.json");
+    let cwd = tempfile::tempdir().unwrap();
+    let sid = "b67-race-load";
+    seed_registry(&reg, &[(sid, cwd.path())]);
+
+    let factory = Arc::new(ParkingFactory::new(vec![], Some(sid.to_string())));
+    let mut c = start_server_with_factory_and_registry(factory.clone(), reg.clone()).await;
+    c.send(&init_request(0)).await;
+    let _ = c.recv().await;
+
+    // load：装配进入并停住。
+    c.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "session/load",
+                   "params": {"sessionId": sid}}))
+        .await;
+    factory.wait_entered().await;
+
+    // 装配在飞时 close：立即回空对象（不被在飞装配阻塞）。
+    c.send(
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "session/close",
+                   "params": {"sessionId": sid}}),
+    )
+    .await;
+    let frame = c.recv().await;
+    assert_eq!(frame["id"], 2, "装配在飞时 close 须先行返回: {frame}");
+    assert_eq!(frame["result"], json!({}));
+
+    // 放行装配：重建结果丢弃，load 回 session not found（其前不得夹任何
+    // 重放帧——重放根本没发生）。
+    factory.release();
+    let frame = c.recv().await;
+    assert_eq!(frame["id"], 1, "close 之后不得出现重放帧: {frame}");
+    assert_eq!(
+        frame["error"]["code"], -32002,
+        "close 先行 → load = session not found: {frame}"
+    );
+    assert!(frame["error"]["message"].as_str().unwrap().contains(sid));
+
+    // 会话未复活：prompt = unknown session，且不触发第二次装配。
+    let frame = prompt_ok(&mut c, sid, 3).await;
+    assert_eq!(
+        frame["error"]["code"], -32602,
+        "已关闭会话不得被 prompt 复活: {frame}"
+    );
+    assert_eq!(
+        create_count(&factory.inner.created, sid),
+        1,
+        "被丢弃的重建不得重跑"
+    );
+
+    // list 与注册表文件均无残留。
+    c.send(&json!({"jsonrpc": "2.0", "id": 4, "method": "session/list", "params": {}}))
+        .await;
+    let frame = c.recv().await;
+    let sessions = frame["result"]["sessions"].as_array().unwrap();
+    assert!(
+        sessions.is_empty(),
+        "close 后 list 不得残留条目: {sessions:?}"
+    );
+    assert!(
+        registry_read(&reg).is_empty(),
+        "close 后注册表文件不得残留条目"
+    );
+}
+
+/// close 与在飞重建竞态（prompt 臂）：被 LRU 逐出的会话再 prompt 触发
+/// 透明重装，装配停在窗口时 close 先回 `{}`；放行后该轮**不得开跑**
+/// （驱动零 update），prompt 回 unknown sessionId，会话不复活。
+#[tokio::test]
+async fn session_close_during_transparent_rebuild_aborts_pending_prompt() {
+    let registry_dir = tempfile::tempdir().unwrap();
+    let reg = registry_dir.path().join("acp_sessions.json");
+    let factory = Arc::new(ParkingFactory::new(
+        vec![
+            FakeAction::Emit(json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "SHOULD-NOT-RUN"},
+            })),
+            FakeAction::Finish(TurnOutcome::Completed("late".to_string())),
+        ],
+        None,
+    ));
+    let mut c = start_server_with_factory_and_registry(factory.clone(), reg.clone()).await;
+    c.send(&init_request(0)).await;
+    let _ = c.recv().await;
+    let dir = tempfile::tempdir().unwrap();
+
+    // A 入册后被填满到 cap 逐出（cwd 存根保留 = 透明重装的依据）。
+    let sid = new_session(&mut c, dir.path(), 1).await;
+    for i in 0..MAX_ACP_SESSIONS {
+        new_session(&mut c, dir.path(), 100 + i as u64).await;
+    }
+    *factory.park_sid.lock().unwrap() = Some(sid.clone());
+
+    // prompt：透明重装进入并停住。
+    c.send(
+        &json!({"jsonrpc": "2.0", "id": 10, "method": "session/prompt",
+                   "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "x"}]}}),
+    )
+    .await;
+    factory.wait_entered().await;
+
+    // 装配在飞时 close。
+    c.send(
+        &json!({"jsonrpc": "2.0", "id": 11, "method": "session/close",
+                   "params": {"sessionId": sid}}),
+    )
+    .await;
+    let frame = c.recv().await;
+    assert_eq!(frame["id"], 11, "装配在飞时 close 须先行返回: {frame}");
+    assert_eq!(frame["result"], json!({}));
+
+    // 放行：该轮不开跑——驱动零 update，prompt 回 unknown sessionId。
+    factory.release();
+    let frame = c.recv().await;
+    assert_eq!(
+        frame["id"], 10,
+        "被 close 的重装轮不得产出任何 update: {frame}"
+    );
+    assert_eq!(
+        frame["error"]["code"], -32602,
+        "close 先行 → 该轮 prompt = unknown sessionId: {frame}"
+    );
+
+    // 会话未复活：再 prompt 仍 unknown，重建不重跑；list 不含 A。
+    let frame = prompt_ok(&mut c, &sid, 12).await;
+    assert_eq!(
+        frame["error"]["code"], -32602,
+        "已关闭会话不得复活: {frame}"
+    );
+    assert_eq!(
+        create_count(&factory.inner.created, &sid),
+        2,
+        "被丢弃的重建不得重跑"
+    );
+    c.send(&json!({"jsonrpc": "2.0", "id": 13, "method": "session/list", "params": {}}))
+        .await;
+    let frame = c.recv().await;
+    let sessions = frame["result"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), MAX_ACP_SESSIONS, "其余会话不受影响");
+    assert!(
+        !sessions.iter().any(|s| s["sessionId"] == sid),
+        "close 后 list 不得残留条目: {sessions:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// close 竞态防线原语（白盒回归锁；端到端竞态见上方两条 duplex 用例）
+// ---------------------------------------------------------------------------
+
+/// 白盒用 server core：出站接收端即弃（本组用例不出帧），注册表按参数接线。
+fn core_for_test(registry_path: Option<PathBuf>) -> AcpServerCore {
+    let (out_tx, _out_rx) = mpsc::channel::<Value>(8);
+    AcpServerCore {
+        sessions: Mutex::new(HashMap::new()),
+        session_stubs: Mutex::new(HashMap::new()),
+        outbound: out_tx,
+        pending: Arc::new(PendingPermissions::new()),
+        factory: Arc::new(FakeFactory {
+            script: vec![],
+            created: Arc::new(Mutex::new(Vec::new())),
+            perm_log: Arc::new(Mutex::new(Vec::new())),
+        }),
+        version: "test-1.0".to_string(),
+        registry_path,
+        registry_io: Mutex::new(()),
+    }
+}
+
+/// 白盒用会话（假驱动）。
+fn session_for_test() -> Arc<AcpSession> {
+    let (out_tx, _out_rx) = mpsc::channel::<Value>(8);
+    Arc::new(AcpSession {
+        driver: Box::new(FakeDriver {
+            actions: vec![],
+            gate: Arc::new(PermissionGate::new(
+                "whitebox".to_string(),
+                out_tx,
+                Arc::new(PendingPermissions::new()),
+            )),
+            perm_log: Arc::new(Mutex::new(Vec::new())),
+        }),
+        cancel: Mutex::new(None),
+        turn_lock: Arc::new(tokio::sync::Mutex::new(())),
+    })
+}
+
+fn seed_stub(core: &AcpServerCore, sid: &str, cwd: PathBuf) {
+    core.session_stubs.lock().unwrap().insert(
+        sid.to_string(),
+        SessionStub {
+            cwd,
+            last_used: Instant::now(),
+        },
+    );
+}
+
+fn stub_cwd(core: &AcpServerCore, sid: &str) -> Option<PathBuf> {
+    core.session_stubs
+        .lock()
+        .unwrap()
+        .get(sid)
+        .map(|s| s.cwd.clone())
+}
+
+fn registered_ids(reg: &std::path::Path) -> Vec<String> {
+    registry_read(reg)
+        .into_iter()
+        .map(|e| e.session_id)
+        .collect()
+}
+
+/// 防线① 补种前置门：全新补种只在注册表条目在册时成立；条目已不在
+/// （lookup 与补种之间被 close）= 拒绝并回滚，不留下「有存根无注册表」
+/// 的半开态（存根在 = 透明重装的依据，留下即已关闭会话可被再次拉起）。
+/// 既有存根（LRU 逐出后的会话）只更新 cwd，不受此门约束。
+#[test]
+fn seed_stub_requires_registry_entry_for_fresh_seed() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd_a = dir.path().join("a");
+    let cwd_b = dir.path().join("b");
+
+    // 注册表未接线：既有存根照常更新；无存根 = 无从证明开放 → 拒绝并回滚。
+    let core = core_for_test(None);
+    seed_stub(&core, "evicted", cwd_a.clone());
+    assert_eq!(core.seed_stub_if_open("evicted", cwd_b.clone()), Ok(()));
+    assert_eq!(stub_cwd(&core, "evicted"), Some(cwd_b.clone()));
+    assert_eq!(core.seed_stub_if_open("unknown", cwd_a.clone()), Err(()));
+    assert!(stub_cwd(&core, "unknown").is_none(), "被拒绝的补种须回滚");
+
+    // 注册表接线：条目在册（进程重启后的 load）→ 补种成立；不在册 → 拒绝。
+    let reg = dir.path().join("acp_sessions.json");
+    seed_registry(&reg, &[("registered", cwd_a.as_path())]);
+    let core = core_for_test(Some(reg));
+    assert_eq!(core.seed_stub_if_open("registered", cwd_b.clone()), Ok(()));
+    assert_eq!(stub_cwd(&core, "registered"), Some(cwd_b.clone()));
+    assert_eq!(core.seed_stub_if_open("closed", cwd_a.clone()), Err(()));
+    assert!(stub_cwd(&core, "closed").is_none());
+    // 条目不在册但存根在（session/new 的注册表写失败）→ 仍可重装。
+    seed_stub(&core, "unregistered", cwd_a.clone());
+    assert_eq!(
+        core.seed_stub_if_open("unregistered", cwd_b.clone()),
+        Ok(())
+    );
+    assert_eq!(stub_cwd(&core, "unregistered"), Some(cwd_b.clone()));
+}
+
+/// 防线③ 注册表盖章的开放复核：存根已摘（装配返回与盖章之间被 close）
+/// = 不盖章、不写回——否则把 close 刚摘掉的条目复活。
+#[test]
+fn registry_touch_refuses_when_session_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("ws");
+    let reg = dir.path().join("acp_sessions.json");
+    seed_registry(&reg, &[("other", dir.path())]);
+    let core = core_for_test(Some(reg.clone()));
+
+    // 会话已关闭（无存根）：拒绝且注册表不变。
+    assert!(!core.registry_touch("closed", cwd.clone()));
+    assert_eq!(
+        registered_ids(&reg),
+        ["other"],
+        "关闭的会话不得被盖章写回注册表"
+    );
+
+    // 开放（存根在册）：盖章落盘，updatedAt 非空。
+    seed_stub(&core, "open", cwd.clone());
+    assert!(core.registry_touch("open", cwd.clone()));
+    let entries = registry_read(&reg);
+    let open = entries
+        .iter()
+        .find(|e| e.session_id == "open")
+        .expect("盖章应落盘");
+    assert_eq!(open.cwd, cwd);
+    assert!(!open.updated_at.is_empty());
+
+    // 注册表未接线：无盘可写，恒视为成功（不阻断 load/resume）。
+    assert!(core_for_test(None).registry_touch("x", cwd));
+}
+
+/// prompt 侧在飞 token 登记：live 复核与写入同临界区——会话已被 close
+/// 摘除（或同 sid 已换成别的会话对象）= 不登记，调用方据此放弃本轮。
+#[test]
+fn turn_token_registration_requires_session_still_live() {
+    let core = core_for_test(None);
+    let session = session_for_test();
+    core.sessions
+        .lock()
+        .unwrap()
+        .insert("s".to_string(), Arc::clone(&session));
+
+    let token = CancellationToken::new();
+    assert!(core.register_turn_token("s", &session, &token));
+    let written = session.cancel.lock().unwrap().is_some();
+    assert!(written, "开放会话应登记 token");
+
+    // close 摘除后：同一会话对象不再 live，不得登记。
+    assert!(
+        core.close_session_atomically("s").is_some(),
+        "在飞 token 应被 close 取走"
+    );
+    let late = CancellationToken::new();
+    assert!(!core.register_turn_token("s", &session, &late));
+    let written = session.cancel.lock().unwrap().is_some();
+    assert!(!written, "被拒的登记不得写入 token");
+
+    // 同 sid 换成别的会话对象（并发重建的胜者）：旧对象同样不登记。
+    let winner = session_for_test();
+    core.sessions
+        .lock()
+        .unwrap()
+        .insert("s".to_string(), Arc::clone(&winner));
+    assert!(!core.register_turn_token("s", &session, &late));
+    let written = session.cancel.lock().unwrap().is_some();
+    assert!(!written);
+    assert!(core.register_turn_token("s", &winner, &late));
+}
+
+/// close 原子临界区：注册表条目 / live 会话 / cwd 存根同临界区摘除 +
+/// 取走在飞 token；重复 close 幂等。
+#[test]
+fn close_removes_all_three_tables_and_takes_in_flight_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let reg = dir.path().join("acp_sessions.json");
+    seed_registry(&reg, &[("a", dir.path()), ("b", dir.path())]);
+    let core = core_for_test(Some(reg.clone()));
+    let a = session_for_test();
+    let b = session_for_test();
+    for (sid, s) in [("a", &a), ("b", &b)] {
+        core.sessions
+            .lock()
+            .unwrap()
+            .insert(sid.to_string(), Arc::clone(s));
+        seed_stub(&core, sid, dir.path().to_path_buf());
+    }
+    let token = CancellationToken::new();
+    *a.cancel.lock().unwrap() = Some(token.clone());
+
+    let taken = core
+        .close_session_atomically("a")
+        .expect("在飞 token 应被取走");
+    assert!(!taken.is_cancelled(), "取消由调用方在锁外触发");
+    let (has_a, has_b) = {
+        let sessions = core.sessions.lock().unwrap();
+        (sessions.contains_key("a"), sessions.contains_key("b"))
+    };
+    assert!(!has_a, "live 会话应摘除");
+    assert!(has_b, "其余会话不受影响");
+    assert!(stub_cwd(&core, "a").is_none(), "cwd 存根应摘除");
+    assert!(stub_cwd(&core, "b").is_some());
+    assert_eq!(registered_ids(&reg), ["b"], "注册表条目应摘除");
+    let leftover = a.cancel.lock().unwrap().is_some();
+    assert!(!leftover, "在飞 token 已被取走");
+    // 重复 close 幂等（无在飞 token → None）。
+    assert!(core.close_session_atomically("a").is_none());
+}
+
+/// list：注册表发现 + cwd 过滤（spec：无匹配回空数组，不报错）。
+#[tokio::test]
+async fn session_list_discovers_and_filters_by_cwd() {
+    let registry_dir = tempfile::tempdir().unwrap();
+    let reg = registry_dir.path().join("acp_sessions.json");
+    let cwd_a = tempfile::tempdir().unwrap();
+    let cwd_b = tempfile::tempdir().unwrap();
+    seed_registry(&reg, &[("b67-a", cwd_a.path()), ("b67-b", cwd_b.path())]);
+
+    let (mut c, _, _) = start_server_with_registry(vec![], reg.clone()).await;
+    c.send(&init_request(0)).await;
+    let _ = c.recv().await;
+
+    // 无过滤：两条全回。
+    c.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "session/list", "params": {}}))
+        .await;
+    let frame = c.recv().await;
+    let sessions = frame["result"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2, "无过滤必须回全部注册表条目");
+    let ids: Vec<&str> = sessions
+        .iter()
+        .map(|s| s["sessionId"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"b67-a") && ids.contains(&"b67-b"));
+
+    // cwd 过滤：只回 cwd_a 那条。
+    c.send(&json!({"jsonrpc": "2.0", "id": 2, "method": "session/list",
+                   "params": {"cwd": cwd_a.path().to_string_lossy()}}))
+        .await;
+    let frame = c.recv().await;
+    let sessions = frame["result"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "cwd 过滤必须收敛到单条: {sessions:?}");
+    assert_eq!(sessions[0]["sessionId"], "b67-a");
+
+    // 无匹配 cwd：空数组（spec MUST）。
+    let other = tempfile::tempdir().unwrap();
+    c.send(&json!({"jsonrpc": "2.0", "id": 3, "method": "session/list",
+                   "params": {"cwd": other.path().to_string_lossy()}}))
+        .await;
+    let frame = c.recv().await;
+    assert_eq!(
+        frame["result"]["sessions"],
+        json!([]),
+        "无匹配必须回空数组不报错"
+    );
+}
+
+/// session/new 落注册表（upsert 接线）：new 后注册表文件含该条目 +
+/// updatedAt 盖章（后续 list 的「最后活跃」读数）。
+#[tokio::test]
+async fn session_new_upserts_registry_entry() {
+    let registry_dir = tempfile::tempdir().unwrap();
+    let reg = registry_dir.path().join("acp_sessions.json");
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, _, _) = start_server_with_registry(vec![], reg.clone()).await;
+    c.send(&init_request(0)).await;
+    let _ = c.recv().await;
+    c.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "session/new",
+                   "params": {"cwd": dir.path().to_string_lossy()}}))
+        .await;
+    let sid = c.recv().await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let entries = registry_read(&reg);
+    assert_eq!(entries.len(), 1, "session/new 必须登记注册表");
+    assert_eq!(entries[0].session_id, sid);
+    assert_eq!(entries[0].cwd, dir.path().to_path_buf());
+    assert!(!entries[0].updated_at.is_empty(), "new 必须盖 updatedAt");
+}
+
+/// LoopDriver 轮边界落盘（B67 持久基座的 +2 行不变量）：真 LoopDriver
+/// 需要真实装配，此处直接钉持久函数形态——user 行进轮前落盘、assistant
+/// 行收尾落盘、取消轮落「（本轮已取消）」标记行。装配面由
+/// session_load_replays_history_then_empty_result 端到端覆盖。
+#[test]
+fn chat_key_and_replay_row_shapes() {
+    // 会话键前缀（chat_log 持久命名空间）。
+    assert_eq!(session_chat_key("abc"), "acp:abc");
+    // role → 重放载荷映射；其余角色（steer/system 等）过滤为 None。
+    assert_eq!(
+        history_row_update("user", "hello"),
+        Some(json!({
+            "sessionUpdate": "user_message_chunk",
+            "content": {"type": "text", "text": "hello"},
+        }))
+    );
+    assert_eq!(
+        history_row_update("assistant", "reply"),
+        Some(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "reply"},
+        }))
+    );
+    assert_eq!(history_row_update("system", "x"), None);
+    assert_eq!(history_row_update("steer", "x"), None);
+    // 注册表缺文件/坏内容 = 空表（诚实缺省不炸）。
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(registry_read(&tmp.path().join("missing.json")).is_empty());
+    let bad = tmp.path().join("bad.json");
+    std::fs::write(&bad, "not json at all {{{").unwrap();
+    assert!(registry_read(&bad).is_empty());
+    // 收尾 assistant 行文案单一真相源：Done > Error > 状态标记。取消与
+    // 终局同瞬的竞态落实际终局文本（复查修复：此前三条件闸使取消+终局
+    // 同瞬整轮不落行，user 行悬空破坏 +2 行不变量）。
+    assert_eq!(
+        LoopDriver::assistant_row_text(true, Some(&"final".to_string()), None),
+        "final",
+        "取消+Done 同瞬：落实际终局文本"
+    );
+    assert_eq!(
+        LoopDriver::assistant_row_text(true, None, Some(&"boom".to_string())),
+        "boom",
+        "取消+Error 同瞬：落实际错误文本"
+    );
+    assert_eq!(
+        LoopDriver::assistant_row_text(true, None, None),
+        "（本轮已取消）"
+    );
+    assert_eq!(
+        LoopDriver::assistant_row_text(false, None, None),
+        "agent produced no output"
+    );
+}
+
+/// 注册表写 = 原子覆盖写（复查修复回归锁：此前裸 `std::fs::write` 非
+/// 原子，进程被杀撞上写窗即落半截 JSON → 被「坏内容 = 空表」读回 →
+/// 下次回写把全空落盘 = 全部条目丢失）。父目录不存在自动创建；目录内
+/// 恒只有目标文件（无临时文件残留）；覆盖写读回即最新全量内容。
+#[test]
+fn registry_write_is_atomic_replace_without_temp_litter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let reg = tmp.path().join("nested").join("acp_sessions.json");
+    seed_registry(&reg, &[("a", tmp.path())]);
+    seed_registry(&reg, &[("b", tmp.path()), ("c", tmp.path())]);
+    let entries = registry_read(&reg);
+    let ids: Vec<&str> = entries.iter().map(|e| e.session_id.as_str()).collect();
+    assert_eq!(ids, ["b", "c"], "覆盖写读回应为最新全量内容");
+    // 有序消费 read_dir（NTFS 字典序 vs ext4 哈希序是平台实现细节）。
+    let mut entries: Vec<String> = std::fs::read_dir(reg.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, ["acp_sessions.json"], "原子写不得残留临时文件");
 }

@@ -42,6 +42,13 @@ pub mod replay_guard;
 pub mod base;
 pub mod manager;
 pub mod rpc_channel;
+/// B73 通用出站分段器：manager 派发环投递前按通道限长分段（三族单位 /
+/// 默认高置信表 / 自带分段通道豁免）。恒编译——消费面是 manager 的
+/// split_limits 存储，配置缺席时零行为差异。
+pub mod splitter;
+/// B73 分段器单测（三族边界 / 段落优先 / 硬切 / 默认表 / 豁免名单）。
+#[cfg(test)]
+mod splitter_tests;
 pub mod web;
 // webhook 入站通道随 `webhook` feature 门控（IoT 最小包关——无外部
 // webhook 推送消费面；默认开 = 全量构建行为不变）。

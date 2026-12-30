@@ -106,6 +106,36 @@ pub struct ChannelsConfig {
     /// 续投（镜像消息与停机冲刷窗口不入箱）。
     #[serde(default)]
     pub outbox: OutboxRetryConfig,
+    /// B73 通用出站分段：每通道限长覆盖表（键 = 通道注册名）。缺省空表
+    /// = 只用内置默认表（slack/whatsapp/wecom 高置信条目）。自带分段的
+    /// 通道（bluesky/discord/irc/line/mastodon/telegram）与 rpc（correlation
+    /// 前缀单段语义）此处配置无效（manager 侧结构性豁免，不二次分段）。
+    #[serde(default)]
+    pub split_limits: std::collections::HashMap<String, SplitLimitConfig>,
+}
+
+/// B73：单通道出站限长条目（`channels.split_limits.<channel>` 段）。
+/// unit 三族：chars（Unicode 字符数）/ utf16（UTF-16 code unit 数，JS 系
+/// 平台限长口径）/ bytes（UTF-8 字节数）；未识别值在 gateway 装配点
+/// 响亮跳过（不静默纠偏）。max=0 视作无效条目（装配点响亮跳过）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SplitLimitConfig {
+    /// 限长值（0 = 无效条目，装配点跳过并 warn）。
+    pub max: usize,
+    /// 计量单位（chars|utf16|bytes，大小写不敏感；未知值装配点跳过并 warn）。
+    pub unit: String,
+}
+
+impl Default for SplitLimitConfig {
+    /// 手写而非 derive（serde 双路径陷阱同 OutboxRetryConfig）：max 缺省
+    /// 落 0 = 无效条目（装配点响亮跳过），不用 unit 字符串做默认闸。
+    fn default() -> Self {
+        Self {
+            max: 0,
+            unit: "chars".to_string(),
+        }
+    }
 }
 
 /// B60 出站续投档 1 配置（`channels.outbox` 段）。瞬时失败（通道 send

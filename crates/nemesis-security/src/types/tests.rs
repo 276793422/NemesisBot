@@ -201,6 +201,8 @@ fn test_tool_to_operation_inventory_complete() {
         "mcp_list",
         "memory_search",
         "memory_list",
+        // B77 只读观测面（纯进程内状态读）。
+        "session_context_status",
     ] {
         assert_eq!(
             tool_to_operation(name),

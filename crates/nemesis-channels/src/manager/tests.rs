@@ -3712,3 +3712,414 @@ async fn b60_hook_takeover_outranks_retry_budget() {
         0
     );
 }
+
+// ---------------------------------------------------------------------------
+// B73 通用出站分段（manager 级）：分段顺序 / 首败即停+入箱保序 / 覆盖键
+// 生效 / 豁免通道
+// ---------------------------------------------------------------------------
+
+use crate::splitter::SplitUnit;
+
+/// 脚本化 stub：按脚本逐次决定 send 成败（分段首败即停测试用）。
+struct ScriptedChannel {
+    name: String,
+    script: parking_lot::Mutex<VecDeque<bool>>,
+    sent: Arc<parking_lot::RwLock<Vec<String>>>,
+}
+
+impl ScriptedChannel {
+    fn new(name: &str, script: Vec<bool>) -> Self {
+        Self {
+            name: name.to_string(),
+            script: parking_lot::Mutex::new(script.into()),
+            sent: Arc::new(parking_lot::RwLock::new(Vec::new())),
+        }
+    }
+
+    fn sent_messages(&self) -> Vec<String> {
+        self.sent.read().clone()
+    }
+}
+
+#[async_trait]
+impl Channel for ScriptedChannel {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn start(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn stop(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn send(&self, msg: OutboundMessage) -> Result<()> {
+        let ok = self.script.lock().pop_front().unwrap_or(true);
+        if ok {
+            self.sent.write().push(msg.content.clone());
+            Ok(())
+        } else {
+            Err(NemesisError::Channel("scripted failure".to_string()))
+        }
+    }
+}
+
+/// 覆盖键生效 + 分段顺序：派发环对超限内容按切分点切段、按序逐段投递。
+#[tokio::test(start_paused = true)]
+async fn b73_dispatch_loop_splits_by_override_limit_in_order() {
+    let mgr = Arc::new(ChannelManager::new());
+    let ch = Arc::new(StubChannel::new("b73ch"));
+    mgr.register(ch.clone()).await.unwrap();
+    mgr.set_split_limits(HashMap::from([(
+        "b73ch".to_string(),
+        SplitLimit {
+            max: 11,
+            unit: SplitUnit::Chars,
+        },
+    )]));
+    mgr.start_dispatch_loop().unwrap();
+    let tx = mgr.outbound_sender();
+    // 3 段 ×10 chars，分隔 \n 落在每个 11-char 预算窗内 → 切 3 段。
+    let content = "0123456789\nabcdefghij\nklmnopqrst";
+    tx.send(OutboundMessage::new("b73ch", "c1", content))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    assert_eq!(
+        ch.sent_messages(),
+        vec![
+            "0123456789".to_string(),
+            "abcdefghij".to_string(),
+            "klmnopqrst".to_string()
+        ],
+        "分段按序逐段投递"
+    );
+    assert_eq!(mgr.outbox_len(), 0, "全段成功不入箱");
+    drop(tx);
+}
+
+/// 首段失败即停：失败段+余下未投段按序入箱（同键 FIFO 保序——恢复后
+/// 按原段序补投）。
+#[tokio::test(start_paused = true)]
+async fn b73_segmented_first_failure_stops_and_enqueues_in_order() {
+    let mgr = Arc::new(ChannelManager::new());
+    // 脚本：段 1 Ok、段 2 Err → 停（段 3 不送平台）。
+    let ch = Arc::new(ScriptedChannel::new("b73fail", vec![true, false]));
+    mgr.register(ch.clone()).await.unwrap();
+    mgr.set_split_limits(HashMap::from([(
+        "b73fail".to_string(),
+        SplitLimit {
+            max: 11,
+            unit: SplitUnit::Chars,
+        },
+    )]));
+    mgr.start_dispatch_loop().unwrap();
+    let tx = mgr.outbound_sender();
+    tx.send(OutboundMessage::new(
+        "b73fail",
+        "c1",
+        "0123456789\nabcdefghij\nklmnopqrst",
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    assert_eq!(
+        ch.sent_messages(),
+        vec!["0123456789".to_string()],
+        "首败即停：仅段 1 抵达平台"
+    );
+    let boxed: Vec<String> = mgr
+        .outbox
+        .lock()
+        .iter()
+        .map(|e| e.msg.content.clone())
+        .collect();
+    assert_eq!(
+        boxed,
+        vec!["abcdefghij".to_string(), "klmnopqrst".to_string()],
+        "失败段+余段按原段序入箱"
+    );
+    drop(tx);
+}
+
+/// 复查修复回归（接管双箱）：分段 + 钩子声明接管 → 失败段归持久化箱，
+/// 内存箱只收未投余段。此前 `&segments[idx..]` 把失败段再入内存箱 =
+/// 同一义务双箱（慢失败形态并发重投 → 用户收两条相同回复）。
+#[tokio::test(start_paused = true)]
+async fn b73_segmented_takeover_enqueues_only_remaining_segments() {
+    let mgr = Arc::new(ChannelManager::new());
+    // 脚本：段 1 Ok、段 2 Err → 停（段 3 未投）。
+    let ch = Arc::new(ScriptedChannel::new("b73take", vec![true, false]));
+    mgr.register(ch.clone()).await.unwrap();
+    mgr.set_notify_hook(std::sync::Arc::new(|_msg, result| result.is_err()));
+    mgr.set_split_limits(HashMap::from([(
+        "b73take".to_string(),
+        SplitLimit {
+            max: 11,
+            unit: SplitUnit::Chars,
+        },
+    )]));
+    mgr.start_dispatch_loop().unwrap();
+    let tx = mgr.outbound_sender();
+    tx.send(OutboundMessage::new(
+        "b73take",
+        "c1",
+        "0123456789\nabcdefghij\nklmnopqrst",
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    assert_eq!(
+        ch.sent_messages(),
+        vec!["0123456789".to_string()],
+        "首败即停：仅段 1 抵达平台"
+    );
+    let boxed: Vec<String> = mgr
+        .outbox
+        .lock()
+        .iter()
+        .map(|e| e.msg.content.clone())
+        .collect();
+    assert_eq!(
+        boxed,
+        vec!["klmnopqrst".to_string()],
+        "接管：内存箱只收未投余段，失败段归持久化箱"
+    );
+    drop(tx);
+}
+
+/// 复查修复回归（通道缺席）：分段派发遇通道缺席（永久配置错误）→ 全
+/// 不入内存箱（此前分段失败臂漏单段路径的 is_channel_missing_error
+/// 判别，未注册通道的超限内容全段入箱烧完重投阶梯）；余下未投段逐段
+/// 照常过通知钩子——持久化箱收下**完整的未投义务**（复查修复的复查：
+/// 首版提前 return 让余段从两个箱里同时蒸发，通道恢复只补投到半截）。
+#[tokio::test(start_paused = true)]
+async fn b73_segmented_channel_missing_never_enqueues() {
+    let mgr = Arc::new(ChannelManager::new());
+    // 钩子记账收集：通道缺席时三段都应交到钩子（不接管，仅记账）。
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_hook = Arc::clone(&seen);
+    mgr.set_notify_hook(std::sync::Arc::new(move |msg, result| {
+        if result.is_err() {
+            seen_hook.lock().unwrap().push(msg.content.clone());
+        }
+        false
+    }));
+    mgr.set_split_limits(HashMap::from([(
+        "ghost".to_string(),
+        SplitLimit {
+            max: 11,
+            unit: SplitUnit::Chars,
+        },
+    )]));
+    mgr.start_dispatch_loop().unwrap();
+    let tx = mgr.outbound_sender();
+    // "ghost" 通道未注册 → 每段派发即通道缺席错误（不触达平台）。
+    tx.send(OutboundMessage::new(
+        "ghost",
+        "c1",
+        "0123456789\nabcdefghij\nklmnopqrst",
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    assert_eq!(mgr.outbox_len(), 0, "通道缺席是永久错误，全段不入内存箱");
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![
+            "0123456789".to_string(),
+            "abcdefghij".to_string(),
+            "klmnopqrst".to_string()
+        ],
+        "三段按序完整交到通知钩子（未投义务不蒸发）"
+    );
+    drop(tx);
+}
+
+/// 复查修复回归（派发中途停机的记账对齐）：段 1 在飞时 stop_all → 失败
+/// 落地 → 失败段 + 两个未投段全部交入箱漏斗，由停机终局闸拒收并**逐段
+/// 计数**。此前余段走 outbox_wants 的停机前置判别 → 静默跳过（零计数
+/// 零告警），与单段路径在飞失败「拒收 + outbox_dropped_shutdown 留痕」
+/// 的纪律不一致（丢失必须留痕）。桩通道显式通知门控派发时序，无 sleep
+/// 依赖。
+#[tokio::test]
+async fn b73_segmented_in_flight_stop_drops_remaining_honestly() {
+    let mgr = Arc::new(ChannelManager::new());
+    let ch = Arc::new(BlockingFailChannel::new("b73shut"));
+    mgr.register(ch.clone()).await.unwrap();
+    mgr.set_split_limits(HashMap::from([(
+        "b73shut".to_string(),
+        SplitLimit {
+            max: 11,
+            unit: SplitUnit::Chars,
+        },
+    )]));
+    mgr.start_dispatch_loop().unwrap();
+    let tx = mgr.outbound_sender();
+    tx.send(OutboundMessage::new(
+        "b73shut",
+        "c1",
+        "0123456789\nabcdefghij\nklmnopqrst",
+    ))
+    .await
+    .unwrap();
+    // 段 1 派发已进入通道 send（停机落在其飞行中）。
+    ch.entered.notified().await;
+    mgr.stop_all().await.unwrap();
+    ch.release.notify_one();
+
+    // 失败臂在 send 返回后的同一段同步码内跑完：终局闸计数到 3
+    // （失败段 + 两个未投段）即失败臂已决。
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while mgr
+        .metrics()
+        .outbox_dropped_shutdown
+        .load(std::sync::atomic::Ordering::Relaxed)
+        < 3
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "segmented failure arm never reached the enqueue funnel"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(mgr.outbox_len(), 0, "停机后内存箱不收（重投环已退）");
+    assert_eq!(
+        mgr.metrics()
+            .outbox_enqueued
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        mgr.metrics()
+            .send_errors
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "首败即停：仅段 1 触达平台"
+    );
+    drop(tx);
+}
+
+/// 豁免通道结构性忽略覆盖键：自带分段通道与 rpc（correlation 前缀单段
+/// 语义）即使被点名限长也整条投递（stub 本体不再切——验证 manager 层
+/// 不二次分段）。
+#[tokio::test(start_paused = true)]
+async fn b73_exempt_channels_ignore_override() {
+    let mgr = Arc::new(ChannelManager::new());
+    let discord_ch = Arc::new(StubChannel::new("discord"));
+    let rpc_ch = Arc::new(StubChannel::new("rpc"));
+    mgr.register(discord_ch.clone()).await.unwrap();
+    mgr.register(rpc_ch.clone()).await.unwrap();
+    let tiny = |name: &str| {
+        (
+            name.to_string(),
+            SplitLimit {
+                max: 5,
+                unit: SplitUnit::Chars,
+            },
+        )
+    };
+    mgr.set_split_limits(HashMap::from([tiny("discord"), tiny("rpc")]));
+    mgr.start_dispatch_loop().unwrap();
+    let tx = mgr.outbound_sender();
+
+    let long = "x".repeat(40);
+    tx.send(OutboundMessage::new("discord", "c1", &long))
+        .await
+        .unwrap();
+    tx.send(OutboundMessage::new("rpc", "c1", &long))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    assert_eq!(
+        discord_ch.sent_messages(),
+        vec![long.clone()],
+        "自带分段通道整条投递（manager 层不二次分段）"
+    );
+    assert_eq!(
+        rpc_ch.sent_messages(),
+        vec![long],
+        "rpc correlation 前缀单段语义，整条投递"
+    );
+    drop(tx);
+}
+
+/// 默认表无覆盖即生效；覆盖键优先于默认表。
+#[tokio::test(start_paused = true)]
+async fn b73_default_table_applies_and_override_beats_it() {
+    let mgr = Arc::new(ChannelManager::new());
+    let slack_ch = Arc::new(StubChannel::new("slack"));
+    mgr.register(slack_ch.clone()).await.unwrap();
+    mgr.start_dispatch_loop().unwrap();
+    let tx = mgr.outbound_sender();
+
+    // 无覆盖：slack 默认 40000 chars → 40050 chars 硬切 2 段。
+    let long = "x".repeat(40_050);
+    tx.send(OutboundMessage::new("slack", "c1", &long))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let sent = slack_ch.sent_messages();
+    assert_eq!(sent.len(), 2, "默认表生效：切 2 段");
+    assert_eq!(sent[0].chars().count(), 40_000);
+    assert_eq!(sent[1], "x".repeat(50));
+
+    // 覆盖键优先：同通道覆盖 max=5 → 后续消息按 5 切。
+    mgr.set_split_limits(HashMap::from([(
+        "slack".to_string(),
+        SplitLimit {
+            max: 5,
+            unit: SplitUnit::Chars,
+        },
+    )]));
+    tx.send(OutboundMessage::new("slack", "c1", "abcdefghij"))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let sent = slack_ch.sent_messages();
+    assert_eq!(
+        &sent[2..],
+        &["abcde".to_string(), "fghij".to_string()],
+        "覆盖键压过默认表"
+    );
+    drop(tx);
+}
+
+/// 未超限/无限长的通道零改动：内容原样整条投递（单段路径不切段）。
+#[tokio::test(start_paused = true)]
+async fn b73_within_limit_content_dispatches_untouched() {
+    let mgr = Arc::new(ChannelManager::new());
+    let ch = Arc::new(StubChannel::new("b73ok"));
+    mgr.register(ch.clone()).await.unwrap();
+    mgr.set_split_limits(HashMap::from([(
+        "b73ok".to_string(),
+        SplitLimit {
+            max: 100,
+            unit: SplitUnit::Chars,
+        },
+    )]));
+    mgr.start_dispatch_loop().unwrap();
+    let tx = mgr.outbound_sender();
+    tx.send(OutboundMessage::new(
+        "b73ok",
+        "c1",
+        "short but\nmulti\nline",
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(
+        ch.sent_messages(),
+        vec!["short but\nmulti\nline".to_string()],
+        "限长内零改动"
+    );
+    drop(tx);
+}

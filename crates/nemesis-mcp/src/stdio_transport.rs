@@ -11,7 +11,9 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio::time::{Duration, timeout};
 
-use crate::transport::{Transport, TransportError, TransportRequest, TransportResponse};
+use crate::transport::{
+    Transport, TransportError, TransportRequest, TransportResponse, server_request_reply,
+};
 
 // ---------------------------------------------------------------------------
 // StdioTransport
@@ -59,6 +61,12 @@ pub struct StdioTransport {
     /// Some = `connect()` spawn 时显式 `current_dir`（与 cc_hooks/exec
     /// 工具「用户脚本 cwd 锚 workspace」家族纪律同源）。
     cwd: Option<std::path::PathBuf>,
+    /// B70：服务器工具目录变更旗标。读循环扫到
+    /// `notifications/tools/list_changed` 通知行置位（见 trait 默认方法
+    /// 注释——通知行在管道里等下一次请求的读循环消费）；client 每请求
+    /// 往返后经 `take_tools_changed` 取走清零。无锁：单写者（读循环）+
+    /// 单读者（client 轮询，恒在 send 返回后），Relaxed 够用。
+    tools_changed: std::sync::atomic::AtomicBool,
 }
 
 impl StdioTransport {
@@ -82,6 +90,7 @@ impl StdioTransport {
             browser_profile_opt_in: false,
             write_interrupted: false,
             cwd: None,
+            tools_changed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -193,6 +202,17 @@ fn classify_line(line: &str) -> LineKind {
     } else {
         LineKind::Notification(method)
     }
+}
+
+/// server→client 请求行的 id 抽取（B68）。
+///
+/// 解析失败或 id 缺失 = 无法关联响应 → `None`（保持跳过旧行为——
+/// 没有id 的「请求」在 JSON-RPC 里不成请求）。id 恒等返回原值（数字/
+/// 字符串两态都透传——回填什么就关联什么）。
+fn server_request_id(line: &str) -> Option<serde_json::Value> {
+    let v = serde_json::from_str::<serde_json::Value>(line.trim()).ok()?;
+    v.get("id")?;
+    Some(v["id"].clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -578,21 +598,71 @@ impl Transport for StdioTransport {
                         );
                     }
                     LineKind::Notification(method) => {
-                        tracing::trace!(
-                            method = %method,
-                            "[StdioTransport] MCP notification skipped"
-                        );
+                        // B70：目录变更通知置旗（惰性消费——行本身照旧跳过，
+                        // 旗标由 client 在本请求往返后经 take_tools_changed
+                        // 取走）。其余通知（progress 之外的 logging 等）保持
+                        // trace 跳过。
+                        if method == "notifications/tools/list_changed" {
+                            self.tools_changed
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                            tracing::debug!(
+                                "[StdioTransport] server tool catalog changed notification received"
+                            );
+                        } else {
+                            tracing::trace!(
+                                method = %method,
+                                "[StdioTransport] MCP notification skipped"
+                            );
+                        }
                     }
                     LineKind::ServerRequest(method) => {
                         // server→client 请求（id+method 并存）
                         // 不是本次请求的响应——旧形态归 Response，id 撞车时被
                         // 当响应吞掉（result=None 空成功）。客户端未宣告
-                        // sampling/roots 能力，无法应答，跳过（server 侧自行
-                        // 超时）。
-                        tracing::trace!(
-                            method = %method,
-                            "[StdioTransport] server-to-client request skipped (capability not implemented)"
-                        );
+                        // sampling/roots 能力，无法应答。
+                        // B68：立即回执让 server 马上降级，不再干等到自己
+                        // 超时。回执内容单一真相源 = [`server_request_reply`]：
+                        // `ping` 回空 result（规范 MUST），其余能力类请求回
+                        // -32601。能力宣告仍保持 false（不假装支持）；
+                        // server 收到错误后的降级行为由 server 自决（规范
+                        // 要求处理 declined/error）。回写 best-effort：
+                        // 写失败/超时不断链（server 可能马上吐本次请求的
+                        // 真响应；管道状态交既有断链纪律管）——此处持
+                        // stdout 读锁，stdin 是不相交字段，只做不可变借用。
+                        match server_request_id(&buf) {
+                            Some(id) => {
+                                let reply_line =
+                                    format!("{}\n", server_request_reply(&id, &method));
+                                if let Some(stdin) = self.stdin.as_ref() {
+                                    let write = async {
+                                        let mut w = stdin.lock().await;
+                                        w.write_all(reply_line.as_bytes()).await?;
+                                        w.flush().await
+                                    };
+                                    match timeout(Duration::from_secs(5), write).await {
+                                        Ok(Ok(())) => tracing::debug!(
+                                            method = %method,
+                                            "[StdioTransport] replied to server-to-client request"
+                                        ),
+                                        Ok(Err(e)) => tracing::warn!(
+                                            method = %method,
+                                            error = %e,
+                                            "[StdioTransport] failed to write reply to server-to-client request (best-effort, continuing)"
+                                        ),
+                                        Err(_) => tracing::warn!(
+                                            method = %method,
+                                            "[StdioTransport] reply to server-to-client request write timed out (best-effort, continuing)"
+                                        ),
+                                    }
+                                }
+                            }
+                            None => {
+                                tracing::trace!(
+                                    method = %method,
+                                    "[StdioTransport] server-to-client request without usable id, skipped"
+                                );
+                            }
+                        }
                     }
                     LineKind::Garbage => {
                         tracing::trace!("[StdioTransport] MCP non-JSON stdout line skipped");
@@ -610,6 +680,11 @@ impl Transport for StdioTransport {
 
     fn is_connected(&self) -> bool {
         self.connected
+    }
+
+    fn take_tools_changed(&self) -> bool {
+        self.tools_changed
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
     fn name(&self) -> &str {

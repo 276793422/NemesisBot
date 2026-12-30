@@ -742,7 +742,7 @@ pub fn build_agent_loop_from_spec(
             ))
         }),
     };
-    let (mut tool_config, spawn_slot, steer_slot) =
+    let (mut tool_config, spawn_slot, steer_slot, context_status_slot) =
         build_shared_tool_config(shared, &cfg, &model_name, knowledge_handle.clone());
     // present_plan 工具供给（与 loop verdict 消费槽同一句柄）。
     tool_config.plan_present = Some(project_plan_present);
@@ -1220,6 +1220,9 @@ pub fn build_agent_loop_from_spec(
     // 校验链单点在 AgentLoop::steer_subagent（loop_origin 比对保证
     // 只驾驶本项目 loop 派生的子代理）。
     inject_steer_fn(&agent_loop, &steer_slot);
+    // 剩余上下文只读观测（B77）：项目 loop 同款读数闭包注入——
+    // 取数单一真相源在 AgentLoop::session_context_status。
+    inject_context_status_fn(&agent_loop, &context_status_slot);
     // 治理补全：connector 治理面与主 loop 同源——项目/
     // selfbuilt loop 同装 MCP（enable_mcp_reload），独占接管与 connector
     // 工具必须同覆盖，否则项目会话成为独占旁路（治理资产仍锚主 workspace，

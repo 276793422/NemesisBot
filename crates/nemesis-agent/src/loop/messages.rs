@@ -202,21 +202,26 @@ impl AgentLoop {
 
     /// (devtool-upgrade): lazy sub-directory instruction discovery.
     /// Called on a SUCCESSFUL read_file whose path resolves inside the
-    /// workspace: if the file's directory (≠ workspace root — the root chain
-    /// is always injected) carries AGENTS.md/CLAUDE.md and was never claimed
-    /// this session, queue its contents for the next build's one-shot
-    /// injection (same channel shape as the external_changes section).
+    /// workspace: walk the file's ANCESTOR directory chain from its direct
+    /// parent up to (but excluding) the workspace root — the root chain is
+    /// always injected by the startup discovery — and queue every level that
+    /// carries AGENTS.md/CLAUDE.md and was never claimed this session for
+    /// the next build's one-shot injection (B79: 只扫直接父目录会漏掉中间
+    /// 各级祖先——读 `docs/PLAN/x.md` 时 `docs/CLAUDE.md` 永不进链).
     ///
     /// Directories without instruction files stay UNCLAIMED so instructions
     /// added later (agent or user-authored) are still discovered on a later
     /// read. Relative paths resolve against the workspace root (read_file
-    /// accepts them); outside-root paths are silently ignored. Dedup state
-    /// is loop-level keyed by `session_key`（BUG-20261202-022：此前挂
-    /// AgentInstance——实例每次消息 mint 新建，claims 跨轮即失，同目录
-    /// 后续每轮重读都整段重注入；现挂 loop 级会话桶，跨轮持久、跨会话互
-    /// 不串扰）。
+    /// accepts them); outside-root paths (incl. symlink-resolved escapes)
+    /// are silently ignored. Dedup state is loop-level keyed by
+    /// `session_key`（BUG-20261202-022：此前挂 AgentInstance——实例每次
+    /// 消息 mint 新建，claims 跨轮即失，同目录后续每轮重读都整段重注入；
+    /// 现挂 loop 级会话桶，跨轮持久、跨会话互不串扰）。
     pub(crate) fn note_read_for_instructions(&self, session_key: &str, path: &str) {
         use nemesis_path::paths::canonicalize_for_compare;
+        // 病态深路径（深嵌套依赖目录尾部）扫描上限：24 级祖先足以覆盖任意
+        // 合理工作区布局，超出不再逐级 stat。
+        const MAX_INSTRUCTION_ANCESTOR_SCAN: usize = 24;
         let root = match self.workspace_root.read().clone() {
             Some(r) => r,
             None => return,
@@ -230,50 +235,78 @@ impl AgentLoop {
         let Some(parent) = abs.parent() else {
             return;
         };
-        let parent_canon = canonicalize_for_compare(parent);
         let root_canon = canonicalize_for_compare(&root);
-        // Outside the workspace, or the root itself → not a lazy subdir.
-        if !parent_canon.starts_with(&root_canon) || parent_canon == root_canon {
+        // 认领检查与入桶在同一把锁内（含逐级目录 fs 读）原子完成——检查-
+        // 入桶之间无窗口。每级一次 canonicalize + 两个文件的 stat+read，短
+        // 临界区；纯同步函数，无 await 持锁风险。
+        let handle = self.knowledge_handle.read().clone();
+        // 按层收集（下标 0 = 最深层），层内保持加载器原序 [AGENTS.md,
+        // CLAUDE.md]（与启动发现链同序）。
+        let mut levels: Vec<Vec<(std::path::PathBuf, String)>> = Vec::new();
+        let mut scanned = 0usize;
+        {
+            let mut claims = self.instruction_claims.lock();
+            // 逐级向上：直接父目录 → … → 工作区根（不含根——根链常驻注入，
+            // 不重复）。fs 读用词法路径形态（与挂载 code_root 注册形态一致，
+            // redirect 子树判定按词法归一）；认领键用 canonical 归一（跨
+            // 8.3 短名/大小写变体去重）。
+            let mut dir = parent.to_path_buf();
+            loop {
+                if scanned >= MAX_INSTRUCTION_ANCESTOR_SCAN {
+                    break;
+                }
+                scanned += 1;
+                let dir_canon = canonicalize_for_compare(&dir);
+                // 等于根（根链常驻）或越出工作区（含符号链接解析出界）→ 停。
+                if dir_canon == root_canon || !dir_canon.starts_with(&root_canon) {
+                    break;
+                }
+                let already = claims
+                    .get(session_key)
+                    .is_some_and(|s| s.contains(&dir_canon));
+                let level_files = if already {
+                    // 已认领层级跳过 fs 读。
+                    Vec::new()
+                } else {
+                    // 镜像优先（2026-12-07 发现②）：懒发现子目录指令同样走
+                    // redirect-aware 读——三件套镜像在场读镜像，条目路径 =
+                    // 实际生效源。None（未接线）= 本地直读旧形态。
+                    crate::workspace_instructions::load_dir_instruction_files_with_redirect(
+                        &dir,
+                        handle.as_deref(),
+                    )
+                };
+                if !level_files.is_empty() {
+                    claims
+                        .entry(session_key.to_string())
+                        .or_default()
+                        .insert(dir_canon);
+                    levels.push(level_files);
+                }
+                // 空目录不认领：指令后到（agent/用户新写）仍可在后续 read
+                // 时被发现。
+                match dir.parent() {
+                    Some(up) => dir = up.to_path_buf(),
+                    None => break,
+                }
+            }
+        }
+        if levels.is_empty() {
             return;
         }
-        // 认领检查与入桶在同一把锁内（含目录 fs 读）原子完成——检查-入桶
-        // 之间无窗口。load_dir_instruction_files_with_redirect 是一次目录
-        // 内两个文件的 stat+read，短临界区；纯同步函数，无 await 持锁风险。
-        let files = {
-            let mut claims = self.instruction_claims.lock();
-            if claims
-                .get(session_key)
-                .is_some_and(|s| s.contains(&parent_canon))
-            {
-                return;
-            }
-            // 镜像优先（2026-12-07 发现②）：懒发现子目录指令同样走
-            // redirect-aware 读——三件套镜像在场读镜像，条目路径 = 实际
-            // 生效源。None（未接线）= 本地直读旧形态。
-            let handle = self.knowledge_handle.read().clone();
-            let files = crate::workspace_instructions::load_dir_instruction_files_with_redirect(
-                parent,
-                handle.as_deref(),
-            );
-            if files.is_empty() {
-                // 空目录不认领：指令后到（agent/用户新写）仍可在后续
-                // read 时被发现。
-                return;
-            }
-            claims
-                .entry(session_key.to_string())
-                .or_default()
-                .insert(parent_canon);
-            files
-        };
+        // 注入顺序与启动发现链一致：层间浅→深（越深越靠后，更具体的指令
+        // 后读）。收集是深→浅，按**层**反转归位——层内顺序不动（整表
+        // reverse 会把同层 [AGENTS.md, CLAUDE.md] 一并翻成 [CLAUDE.md,
+        // AGENTS.md]，与启动链不同序）。
         self.pending_instructions
             .lock()
             .entry(session_key.to_string())
             .or_default()
-            .extend(files);
+            .extend(levels.into_iter().rev().flatten());
         info!(
-            "[AgentLoop] I3 lazy instructions: sub-directory {} queued for next build",
-            parent.display()
+            "[AgentLoop] I3 lazy instructions: ancestor chain from {} ({} levels scanned) queued for next build",
+            parent.display(),
+            scanned
         );
     }
 

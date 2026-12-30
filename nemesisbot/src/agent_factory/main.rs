@@ -594,7 +594,7 @@ pub fn build_agent_loop(
     let knowledge_handle = std::sync::Arc::new(nemesis_agent::knowledge::KnowledgeHandle::new(
         nemesis_path::resolve_workspace_knowledge_config_path_in_workspace(&workspace_dir),
     ));
-    let (mut tool_config, spawn_slot, steer_slot) =
+    let (mut tool_config, spawn_slot, steer_slot, context_status_slot) =
         build_shared_tool_config(shared, &cfg, &model_name, Some(knowledge_handle.clone()));
     // bot 域产物/会话态根覆盖（BUG-20261226-027 横扫）：ACP 形态
     // workspace=编辑器 cwd——todowrite 会话态与截图 temp / web_fetch
@@ -1281,6 +1281,9 @@ pub fn build_agent_loop(
     // 子代理飞行中驾驶（项3）：steer 闭包注入（Weak 同款防环；校验链
     // 单点在 AgentLoop::steer_subagent）。
     inject_steer_fn(&agent_loop, &steer_slot);
+    // 剩余上下文只读观测（B77）：读数闭包注入（Weak 同款防环；取数
+    // 单一真相源在 AgentLoop::session_context_status）。
+    inject_context_status_fn(&agent_loop, &context_status_slot);
     // 插件 invoker 重挂（每次重建都要——Weak 指旧 loop，重启后
     // upgrade 失败 = guest tool-invoke 全哑）。estop watch 联动在 init_agent
     // spawn 一次（watcher 是 manager 级任务，不随 loop 重建泄）。

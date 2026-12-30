@@ -116,6 +116,68 @@ for line in sys.stdin:
     t.close().await.unwrap();
 }
 
+// B70：子进程在真响应之前先打 notifications/tools/list_changed 通知行 →
+// 读循环置旗、响应照常返回、旗标一次性消费（client 在请求出口轮询）。
+#[tokio::test]
+async fn b70_list_changed_notification_before_response_sets_flag() {
+    let python_script = r#"
+import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+    except Exception:
+        continue
+    if req.get("method") == "tools/list":
+        note = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+        sys.stdout.write(json.dumps(note) + "\n")
+        sys.stdout.flush()
+        resp = {"jsonrpc": "2.0", "id": req.get("id"), "result": {"tools": []}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": req.get("id"), "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+
+    let mut t = StdioTransport::new(
+        "python",
+        vec!["-c".to_string(), python_script.to_string()],
+        vec![],
+    );
+    if t.connect().await.is_err() {
+        eprintln!("Skipping b70 test: python not available");
+        return;
+    }
+
+    // 对照请求：无通知 → 旗标保持 false。
+    let plain = TransportRequest {
+        jsonrpc: JSONRPC_VERSION.to_string(),
+        id: Some(serde_json::Value::Number(1.into())),
+        method: "ping".to_string(),
+        params: None,
+    };
+    let resp = t.send(&plain, 5000).await.unwrap();
+    assert!(resp.result.is_some());
+    assert!(!t.take_tools_changed(), "对照请求不得置旗");
+
+    // tools/list：通知行先于响应到达 → 响应正常 + 旗标置位 + 一次性。
+    let req = TransportRequest {
+        jsonrpc: JSONRPC_VERSION.to_string(),
+        id: Some(serde_json::Value::Number(2.into())),
+        method: "tools/list".to_string(),
+        params: None,
+    };
+    let resp = t.send(&req, 5000).await.unwrap();
+    assert_eq!(resp.id, serde_json::Value::Number(2.into()));
+    assert!(resp.result.is_some());
+    assert!(t.take_tools_changed(), "通知行必须置旗");
+    assert!(!t.take_tools_changed(), "旗标一次性消费");
+
+    t.close().await.unwrap();
+}
+
 // ---- New tests ----
 
 #[test]
@@ -1645,4 +1707,118 @@ fn bug072_plain_command_unchanged() {
     assert_eq!(t.command, "npx");
     let t2 = StdioTransport::new("python ./server.py", vec![], vec![]);
     assert_eq!(t2.command, "python ./server.py");
+}
+
+// ---------------------------------------------------------------------------
+// B68：server→client 请求立即回 -32601（能力未宣告，不干等到对端超时）
+// ---------------------------------------------------------------------------
+
+/// `server_request_id` 纯函数四形态：数字 id / 字符串 id / 无 id（通知
+/// 形态不该走到这里，防御 None）/ 非 JSON。
+#[test]
+fn b68_server_request_id_shapes() {
+    assert_eq!(
+        server_request_id(r#"{"jsonrpc":"2.0","id":7,"method":"roots/list"}"#),
+        Some(serde_json::json!(7))
+    );
+    assert_eq!(
+        server_request_id(r#"{"jsonrpc":"2.0","id":"srv-1","method":"x"}"#),
+        Some(serde_json::json!("srv-1"))
+    );
+    assert_eq!(server_request_id(r#"{"jsonrpc":"2.0","method":"x"}"#), None);
+    assert_eq!(server_request_id("not json"), None);
+}
+
+/// 真子进程 e2e：server 先发 sampling 请求 → 我方立即回 -32601 →
+/// server 脚本读到回执并把错误码回填进**真响应**返回——三行脚本闭环
+/// 证明「回执真的写进了 stdin 且 id 正确回填」。脚本若收不到回执会
+/// 阻塞在第二个 readline → send 撞超时红。
+#[tokio::test]
+async fn b68_stdio_server_request_replied_minus_32601_roundtrip() {
+    let script = r#"
+import sys, json
+line = sys.stdin.readline()
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "sampling/createMessage", "params": {}}) + "\n")
+sys.stdout.flush()
+reply = json.loads(sys.stdin.readline())
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"ok": True, "reply_code": reply["error"]["code"], "reply_id": reply["id"], "reply_data": reply["error"]["data"]}}) + "\n")
+sys.stdout.flush()
+"#;
+    let mut t = StdioTransport::new("python", vec!["-c".to_string(), script.to_string()], vec![]);
+    if t.connect().await.is_err() {
+        eprintln!("Skipping test: python not available");
+        return;
+    }
+
+    let req = TransportRequest {
+        jsonrpc: JSONRPC_VERSION.to_string(),
+        id: Some(serde_json::Value::Number(1.into())),
+        method: "tools/list".to_string(),
+        params: None,
+    };
+    let resp = t.send(&req, 10000).await.unwrap();
+    assert_eq!(resp.id, serde_json::Value::Number(1.into()));
+    let result = resp.result.expect("真响应必须是 result");
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["reply_code"], -32601, "回执错误码必须 -32601");
+    assert_eq!(result["reply_id"], 1, "id 必须回填 server 请求的 id");
+    let data = result["reply_data"].as_str().unwrap_or("");
+    assert!(
+        data.contains("sampling/createMessage") && data.contains("capability not declared"),
+        "data 必须带方法名与能力未宣告语义，实际: {data}"
+    );
+    t.close().await.unwrap();
+}
+
+/// B68 复查修复（真子进程 e2e）：server 先发 `ping`（心跳保活）再发能力
+/// 类请求 `roots/list`，两条都在真响应之前——`ping` 回执必须是空 result
+/// （MCP 规范：接收方 MUST respond promptly with an empty response；旧实现
+/// 一律 -32601 = 保活型 server 把错误判成保活失败），能力类请求仍回
+/// -32601。脚本把两条回执原样回填进真响应，证明回执真的写进了 stdin。
+#[tokio::test]
+async fn b68_stdio_server_ping_replied_empty_result_roundtrip() {
+    let script = r#"
+import sys, json
+line = sys.stdin.readline()
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": "hb-1", "method": "ping"}) + "\n")
+sys.stdout.flush()
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "roots/list"}) + "\n")
+sys.stdout.flush()
+r1 = json.loads(sys.stdin.readline())
+r2 = json.loads(sys.stdin.readline())
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"r1": r1, "r2": r2}}) + "\n")
+sys.stdout.flush()
+"#;
+    let mut t = StdioTransport::new("python", vec!["-c".to_string(), script.to_string()], vec![]);
+    if t.connect().await.is_err() {
+        eprintln!("Skipping test: python not available");
+        return;
+    }
+
+    let req = TransportRequest {
+        jsonrpc: JSONRPC_VERSION.to_string(),
+        id: Some(serde_json::Value::Number(1.into())),
+        method: "tools/list".to_string(),
+        params: None,
+    };
+    let resp = t.send(&req, 10000).await.unwrap();
+    assert_eq!(resp.id, serde_json::Value::Number(1.into()));
+    let result = resp.result.expect("真响应必须是 result");
+
+    // ping 回执：空 result、无 error、字符串 id 原样回填。
+    assert_eq!(
+        result["r1"],
+        serde_json::json!({"jsonrpc": "2.0", "id": "hb-1", "result": {}}),
+        "ping 回执必须是空 result 且不带 error"
+    );
+    // 能力类请求回执：仍 -32601 + 方法名。
+    assert_eq!(result["r2"]["id"], 2, "id 必须回填 server 请求的 id");
+    assert_eq!(result["r2"]["error"]["code"], -32601);
+    let data = result["r2"]["error"]["data"].as_str().unwrap_or("");
+    assert!(
+        data.contains("roots/list") && data.contains("capability not declared"),
+        "data 必须带方法名与能力未宣告语义，实际: {data}"
+    );
+    assert!(result["r2"].get("result").is_none());
+    t.close().await.unwrap();
 }

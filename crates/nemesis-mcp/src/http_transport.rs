@@ -7,7 +7,9 @@
 use async_trait::async_trait;
 use tokio::time::Duration;
 
-use crate::transport::{Transport, TransportError, TransportRequest, TransportResponse};
+use crate::transport::{
+    Transport, TransportError, TransportRequest, TransportResponse, server_request_reply,
+};
 
 // ---------------------------------------------------------------------------
 // HttpTransport
@@ -40,6 +42,11 @@ pub struct HttpTransport {
     header_lines: Vec<String>,
     /// connect() 时解析好的头（send() 应用；close() 清空——会话级现查）。
     resolved_headers: Vec<(String, String)>,
+    /// B70：服务器工具目录变更旗标。响应 SSE 流里扫到
+    /// `notifications/tools/list_changed` 通知事件置位；client 每请求
+    /// 往返后经 `take_tools_changed` 取走清零（语义与 stdio 同源，见
+    /// Transport trait 默认方法注释）。
+    tools_changed: std::sync::atomic::AtomicBool,
 }
 
 impl HttpTransport {
@@ -82,6 +89,7 @@ impl HttpTransport {
             connected: false,
             header_lines,
             resolved_headers: Vec::new(),
+            tools_changed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -285,7 +293,15 @@ impl Transport for HttpTransport {
         }
 
         if content_type.contains("text/event-stream") {
-            parse_sse_response(response).await
+            // B68：server→client 请求的 -32601 回执上下文（best-effort）。
+            let replier = SseReplyContext {
+                client: &self.client,
+                url: &self.url,
+                session_id: self.session_id.as_deref(),
+                headers: &self.resolved_headers,
+            };
+            // B70：目录变更旗标直通解析层（通知事件在流内被扫到即置位）。
+            parse_sse_response(response, Some(&replier), Some(&self.tools_changed)).await
         } else {
             // BUG-20261114-046：成功路径响应体有帽读入——此前 `text()`
             // 整包无界（时间有界但字节无界，快管道超时窗口内 GB 级灌内存）。
@@ -318,6 +334,11 @@ impl Transport for HttpTransport {
 
     fn is_connected(&self) -> bool {
         self.connected
+    }
+
+    fn take_tools_changed(&self) -> bool {
+        self.tools_changed
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
     fn name(&self) -> &str {
@@ -422,6 +443,62 @@ async fn capped_response_body(mut response: reqwest::Response) -> Result<String,
 // SSE parsing
 // ---------------------------------------------------------------------------
 
+/// SSE 流内 server→client 请求的 best-effort 回执上下文（B68）。
+///
+/// MCP Streamable HTTP：server→client 请求（ping / sampling/roots/
+/// elicitation）搭载在本次 POST 的 SSE 响应流里；回执 = 对 endpoint
+/// **再 POST** 一条 JSON-RPC 响应（规范允许客户端经 HTTP POST 回应
+/// server 发起的请求；内容单一真相源 =
+/// [`crate::transport::server_request_reply`]：`ping` 回空 result，其余
+/// 能力类请求回 `-32601` 错误响应）。携带回 POST 所需的最小面
+/// （client/endpoint/会话与鉴权头），`parse_sse_response` 是自由函数拿不到
+/// `self`——经本上下文传入。
+struct SseReplyContext<'a> {
+    client: &'a reqwest::Client,
+    url: &'a str,
+    session_id: Option<&'a str>,
+    headers: &'a [(String, String)],
+}
+
+impl SseReplyContext<'_> {
+    /// 对 server→client 请求回执（`ping` = 空 result；其余 =
+    /// `-32601 Method not found`，能力未宣告）。
+    /// **best-effort**：任何失败只 warn 不上抛——回执失败不该杀正在读的
+    /// 响应流（server 可能马上就要吐本次调用的真响应；管道状态交既有
+    /// 断链/重握手纪律管）。短超时（5s）防 server 不排 POST 时挂住读流。
+    /// 回执 POST 的非 2xx 状态记 warn（可观测：server 拒收回执）。
+    async fn reply_to_server_request(&self, id: &serde_json::Value, method: &str) {
+        let body = server_request_reply(id, method);
+        let mut req = self.client.post(self.url).json(&body);
+        for (name, value) in self.headers {
+            req = req.header(name.as_str(), value.as_str());
+        }
+        if let Some(sid) = self.session_id {
+            req = req.header("Mcp-Session-Id", sid);
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(5), req.send()).await {
+            Ok(Ok(resp)) if !resp.status().is_success() => tracing::warn!(
+                method = %method,
+                status = %resp.status(),
+                "[mcp.http] server rejected reply to server-to-client request (best-effort, continuing)"
+            ),
+            Ok(Ok(_)) => tracing::debug!(
+                method = %method,
+                "[mcp.http] replied to server-to-client request"
+            ),
+            Ok(Err(e)) => tracing::warn!(
+                method = %method,
+                error = %nemesis_utils::http_redact::reqwest_error_for_log(&e),
+                "[mcp.http] failed to POST reply to server-to-client request (best-effort, continuing)"
+            ),
+            Err(_) => tracing::warn!(
+                method = %method,
+                "[mcp.http] reply to server-to-client request POST timed out (best-effort, continuing)"
+            ),
+        }
+    }
+}
+
 /// Read SSE events from an HTTP response and extract the first JSON-RPC
 /// data payload.
 ///
@@ -439,6 +516,8 @@ async fn capped_response_body(mut response: reqwest::Response) -> Result<String,
 /// （`classify_line`）已修的同类问题，HTTP SSE 路径漏配。
 async fn parse_sse_response(
     mut response: reqwest::Response,
+    replier: Option<&SseReplyContext<'_>>,
+    tools_changed: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<TransportResponse, TransportError> {
     let mut buffer = String::new();
     // 增量 UTF-8 解码残尾（chunk 边界劈开的多字节字符；BUG-20261109-007：
@@ -452,6 +531,29 @@ async fn parse_sse_response(
             if let Some(json_str) = sse_data_payload(&event_text) {
                 match response_payload(&json_str)? {
                     SsePayload::Response(resp) => return Ok(resp),
+                    SsePayload::ServerRequest { id, method } => {
+                        // server→client 请求（B68）：best-effort 回执
+                        // （`ping` 空 result / 能力类请求 -32601）后继续
+                        // 读流——server 立刻降级，不再干等到自己超时。
+                        // 能力宣告仍保持 false（不假装支持）。
+                        if let Some(ctx) = replier {
+                            ctx.reply_to_server_request(&id, &method).await;
+                        }
+                        buffer = rest;
+                        continue;
+                    }
+                    SsePayload::ListChanged => {
+                        // B70：目录变更通知——置旗后照常跳过继续读流
+                        //（旗标由 client 在本请求往返后取走传播）。
+                        if let Some(flag) = tools_changed {
+                            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        tracing::debug!(
+                            "[mcp.http] server tool catalog changed notification received"
+                        );
+                        buffer = rest;
+                        continue;
+                    }
                     SsePayload::Skipped => {
                         // 通知/垃圾事件：跳过，继续读下一事件。
                         buffer = rest;
@@ -502,6 +604,19 @@ async fn parse_sse_response(
                 {
                     match response_payload(&json_str)? {
                         SsePayload::Response(resp) => return Ok(resp),
+                        // EOF 尾 extraction 命中 server→client 请求 = 流已
+                        // 断后到达的迟到请求——回执 POST 仍可送达，但流断
+                        // 通常意味着会话异常（连接层自有断链/重握手纪律），
+                        // 不在此追发。跳过。
+                        SsePayload::ServerRequest { .. } => {}
+                        // 目录变更通知 / 其余通知：流已结束，旗标置位仍有
+                        // 意义（下次请求往返后被取走），但无响应可等——
+                        // 落到下方统一的「流结束无数据」错误。
+                        SsePayload::ListChanged => {
+                            if let Some(flag) = tools_changed {
+                                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
                         SsePayload::Skipped => {}
                     }
                 }
@@ -516,14 +631,26 @@ async fn parse_sse_response(
 enum SsePayload {
     /// 带 `id` 的 JSON-RPC 响应（含错误响应）。
     Response(TransportResponse),
+    /// server→client 请求（B68）：携带 id + method，由调用方 best-effort
+    /// 回执（`ping` 空 result / 其余 `-32601`）后继续读流（回执通道 =
+    /// 向 endpoint 再 POST 响应）。
+    ServerRequest {
+        id: serde_json::Value,
+        method: String,
+    },
     /// JSON-RPC 通知（无 `id`）或非 JSON 垃圾载荷——跳过（trace 已记）。
     Skipped,
+    /// `notifications/tools/list_changed` 通知（B70）：解析层单独分类，
+    /// 由调用方置「工具目录变更」旗标后照常跳过（`response_payload` 是
+    /// 自由函数拿不到 transport 旗标字段，方法名信息经变体带出）。
+    ListChanged,
 }
 
 /// 判定 SSE `data:` 载荷类别：无 `id` 字段 = 通知，跳过；
 /// `id` + `method` 并存 = server→client 请求（JSON-RPC
-/// 响应永不携带 `method`，此前误归响应形态，id 撞车即被吞成空成功），跳过；
-/// 非 JSON = 垃圾，跳过（与 stdio 侧 `classify_line` 的
+/// 响应永不携带 `method`，此前误归响应形态，id 撞车即被吞成空成功）——
+/// B68 起抽出 id/method 交调用方回执（`ping` 空 result / 其余 -32601；
+/// 此前静默跳过，server 干等到自己超时）；非 JSON = 垃圾，跳过（与 stdio
 /// Notification/ServerRequest/Garbage 分类同语义）；带 `id` 无 `method` 但
 /// 形状非法 = 协议违例，硬报错（保留旧失败面）。
 fn response_payload(json_str: &str) -> Result<SsePayload, TransportError> {
@@ -536,15 +663,19 @@ fn response_payload(json_str: &str) -> Result<SsePayload, TransportError> {
             .get("method")
             .and_then(|m| m.as_str())
             .unwrap_or("unknown");
+        // B70：目录变更通知单独分类（旗标由调用方置——本函数是自由函数，
+        // 拿不到 transport 字段）；其余通知照旧 trace 跳过。
+        if method == "notifications/tools/list_changed" {
+            return Ok(SsePayload::ListChanged);
+        }
         tracing::trace!(method = %method, "[mcp.http] SSE JSON-RPC notification skipped");
         return Ok(SsePayload::Skipped);
     }
     if let Some(method) = value.get("method").and_then(|m| m.as_str()) {
-        tracing::trace!(
-            method = %method,
-            "[mcp.http] SSE server-to-client request skipped (capability not implemented)"
-        );
-        return Ok(SsePayload::Skipped);
+        return Ok(SsePayload::ServerRequest {
+            id: value.get("id").cloned().unwrap_or(serde_json::Value::Null),
+            method: method.to_string(),
+        });
     }
     serde_json::from_value(value)
         .map(SsePayload::Response)

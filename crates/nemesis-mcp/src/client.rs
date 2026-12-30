@@ -105,6 +105,17 @@ pub trait Client: Send + Sync {
 
     /// Return `true` if the client is connected and initialized.
     fn is_connected(&self) -> bool;
+
+    /// 目录陈旧旗标共享槽（B70）：manager 在 `discover_tools` 装配期记录
+    /// 该 Arc；agent loop 的 `check_mcp_reload` 每轮对账消费（swap false
+    /// → 该 server 同连接刷新目录，成功才换装）。置位来源三触发——
+    /// ①重握手成功（reinitialize 恢复臂 / 未初始化闸自愈；重启后目录
+    /// 可能变）；②传输层收到 `notifications/tools/list_changed`（请求
+    /// 往返后传播）；③call_tool 收「工具不存在」类错误。
+    /// 默认实现返回独立新旗标（无人记账 = 信号无处落地，无害）。
+    fn tools_stale_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -141,6 +152,11 @@ pub struct McpClient {
     /// 外层确定性先到，`timed out after Ns` 语义保持）。manager 注册 /
     /// CLI test·tools 直连 / agent loop 发现三条路径同源生效。
     request_timeout_ms: u64,
+    /// B70：工具目录陈旧旗标（与 manager 经 [`Client::tools_stale_flag`]
+    /// 共享；置位来源三触发见 trait 方法注释）。构造期自建——manager 在
+    /// discover_tools 记录同一 Arc；不经 manager 的构造（CLI 直连等）
+    /// 旗标无人记账，置位无害。
+    tools_stale: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl McpClient {
@@ -157,6 +173,7 @@ impl McpClient {
             capabilities: None,
             protocol_version: None,
             request_timeout_ms: 30_000,
+            tools_stale: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -509,6 +526,19 @@ impl McpClient {
             .transport
             .send(&request, self.request_timeout_ms)
             .await?;
+        // B70 触发②传播点：本次请求的读循环若扫到
+        // `notifications/tools/list_changed`（stdio 通知行在管道里等读 /
+        // HTTP 通知事件混在响应 SSE 流里），transport 旗标已置位——这里
+        // 取走并向 manager 共享旗标传播。挂在裸发送出口 = 任何请求往返
+        // （含 tools/call 本身、握手、恢复重试）都即时传播，无需额外轮询点。
+        if self.transport.take_tools_changed() {
+            tracing::debug!(
+                "[McpClient] server reported tool catalog change (list_changed); \
+                 marking tools stale for reconcile"
+            );
+            self.tools_stale
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(transport::from_transport_response(&transport_resp))
     }
 
@@ -520,6 +550,15 @@ impl McpClient {
         self.transport.close().await?;
         self.initialized = false;
         self.do_initialize().await?;
+        // B70 触发①：重连成功 = 对端很可能是重启后的新进程，工具目录可能
+        // 已变（同配置重spawn 的 stdio server 换了二进制/读的文件变了都算）。
+        // 置旗交 reconcile 对账（同连接重拉目录，变了才换装），本层不猜
+        // 目录是否真变——保守上报，误差一次 tools/list 往返。
+        tracing::debug!(
+            "[McpClient] reinitialized after reconnect; marking tools stale for reconcile"
+        );
+        self.tools_stale
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -540,6 +579,13 @@ impl McpClient {
         if !self.initialized {
             tracing::debug!("[McpClient] not initialized; re-running handshake before operation");
             self.do_initialize().await?;
+            // B70 触发①同族：恢复臂上次握手失败会把 initialized 留在
+            // false，本次经本闸重握手成功与「重连成功」是同一事件（对端
+            // 很可能是重启后的新进程，目录可能已变）——同样置旗交
+            // reconcile。不置 = 这条自愈路径换上的新目录永不进对账，工具
+            // 表滞留旧目录直到下一个无关信号。
+            self.tools_stale
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
     }
@@ -650,6 +696,24 @@ impl McpClient {
     }
 }
 
+/// 「工具不存在」类服务端错误判定（B70 触发③的措辞闸，纯函数）。
+///
+/// 措辞匹配大小写不敏感、从宽（各 server 措辞/取码不一：MCP 规范示例
+/// `Unknown tool: x`、Go 测试服务器 `Tool not found: x`，均常见 -32602
+/// 但非硬约定——**不设 code 卡**）。纯参数校验错误（如 `Invalid params`
+/// 缺必填字段）不含这些措辞 = 不触发，避免把模型传错参数归咎于目录脱节。
+///
+/// 已知边界（复查记录）：只判 JSON-RPC error 形态（规范对 unknown tool
+/// 的主形态是协议错误）；把 unknown tool 当 `CallToolResult{isError:true}`
+/// 正常结果返回的 server 不触发③——调用仍诚实失败（错误文本回灌模型），
+/// 只是没有目录自愈。刻意不扩到结果载荷：isError:true 按 spec 语义 =
+/// 工具已执行过的执行错误，对其重试有副作用翻倍风险；本仓 Go 测试服务
+/// 器活路径走 -32602（executeTool 的 isError 臂是防御死代码）。
+fn is_unknown_tool_error(err: &JSONRPCError) -> bool {
+    let m = err.message.to_lowercase();
+    m.contains("unknown tool") || m.contains("tool not found") || m.contains("no such tool")
+}
+
 #[async_trait]
 impl Client for McpClient {
     async fn initialize(&mut self) -> ClientResult<InitializeResult> {
@@ -673,9 +737,55 @@ impl Client for McpClient {
             "arguments": arguments,
         });
 
-        let resp = self.send_request("tools/call", Some(params)).await?;
+        let resp = self
+            .send_request("tools/call", Some(params.clone()))
+            .await?;
 
         if let Some(err) = &resp.error {
+            // B70 触发③：「工具不存在」类错误 = 客户端注册目录与服务端
+            // 实际目录脱节（server 重启后目录变了 / 工具被移除改名 / 目录
+            // 更新中瞬态）。处置：置目录陈旧旗标（下一轮 reconcile 同连接
+            // 刷新目录对账）+ 立即重拉目录 + 原调用重试一次（重拉间隙目录
+            // 落定的瞬态自愈；重试是最终态——成功回成功，仍失败回重试的
+            // 错误，不循环不无限重试）。措辞匹配从宽（unknown tool / tool not
+            // found / no such tool，大小写不敏感；code 不设卡——各 server
+            // 取码不一，Go 测试服务器 -32602、规范示例同码但非硬约定），
+            // 纯参数校验错误（"Invalid params"）不含措辞 = 不触发。
+            if is_unknown_tool_error(err) {
+                tracing::debug!(
+                    tool = %name,
+                    "[McpClient] server reports unknown tool; marking stale, \
+                     re-listing and retrying once"
+                );
+                self.tools_stale
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                // 重拉目录（best-effort：失败只 debug 留痕，不掩盖原错误，
+                // 重试照做——server 侧目录状态不依赖我方 list 结果）。
+                if let Err(e) = self.list_tools().await {
+                    tracing::debug!("[McpClient] re-list after unknown-tool error failed: {e}");
+                }
+                let id2 = self.alloc_id();
+                let retry = TransportRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: Some(serde_json::Value::Number(id2.into())),
+                    method: "tools/call".to_string(),
+                    params: Some(params),
+                };
+                let retry_resp = self.send_request_raw(retry).await?;
+                return if let Some(retry_err) = &retry_resp.error {
+                    Err(ClientError::Server(retry_err.clone()))
+                } else {
+                    let result: ToolCallResult = match retry_resp.result {
+                        Some(v) => serde_json::from_value(v).map_err(|e| {
+                            ClientError::ResponseParse(format!(
+                                "tools/call result parse failed: {e}"
+                            ))
+                        })?,
+                        None => ToolCallResult::default(),
+                    };
+                    Ok(result)
+                };
+            }
             return Err(ClientError::Server(err.clone()));
         }
 
@@ -797,6 +907,10 @@ impl Client for McpClient {
 
     fn is_connected(&self) -> bool {
         !self.closed && self.initialized && self.transport.is_connected()
+    }
+
+    fn tools_stale_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.tools_stale.clone()
     }
 }
 

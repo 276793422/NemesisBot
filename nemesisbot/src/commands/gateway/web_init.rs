@@ -527,6 +527,44 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
             backoff_ladder_secs: cfg.channels.outbox.backoff_ladder_secs.clone(),
         });
 
+        // B73 通用出站分段：config `channels.split_limits` 覆盖表接线
+        // （缺省空表 = 只用 splitter 内置默认表）。非法条目（unit 未识别
+        // / max=0 / 豁免通道）响亮跳过不静默——诚实入口。
+        {
+            let mut split_limits = std::collections::HashMap::new();
+            for (name, raw) in &cfg.channels.split_limits {
+                if nemesis_channels::splitter::split_exempt(name) {
+                    warn!(
+                        channel = %name,
+                        "channels.split_limits.{name} has no effect (channel splits its own messages / correlation single-segment semantics); manager-level splitting is exempt"
+                    );
+                    continue;
+                }
+                match nemesis_channels::splitter::SplitUnit::parse(&raw.unit) {
+                    Some(unit) if raw.max > 0 => {
+                        split_limits.insert(
+                            name.clone(),
+                            nemesis_channels::splitter::SplitLimit { max: raw.max, unit },
+                        );
+                    }
+                    Some(_) => {
+                        warn!(
+                            channel = %name,
+                            "channels.split_limits.{name}.max=0 has no effect (invalid limit, entry ignored)"
+                        );
+                    }
+                    None => {
+                        warn!(
+                            channel = %name,
+                            unit = %raw.unit,
+                            "channels.split_limits.{name} has unknown unit (expected chars|utf16|bytes), entry ignored"
+                        );
+                    }
+                }
+            }
+            channel_manager.set_split_limits(split_limits);
+        }
+
         // channels.web.allow_from 装饰性定性（BUG-20261116-035）：web 入站
         // 身份是每连接临时会话 id（nemesis-web session.rs `web:<uuid>`），
         // 无稳定 sender 可做 allow_list 门控；web 入站准入由 auth_token

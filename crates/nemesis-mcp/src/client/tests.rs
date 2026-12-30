@@ -1869,3 +1869,324 @@ fn bug070_huge_config_timeout_saturates_not_wraps() {
     let client = McpClient::from_server_config(&config).expect("config 形态合法必须构造成功");
     assert_eq!(client.request_timeout_ms(), u64::MAX, "饱和不回绕");
 }
+
+// ===========================================================================
+// B70：MCP 工具目录变更刷新（三触发 + 传播 + 重拉重试）
+// =========================================================================
+
+/// 「工具不存在」措辞闸纯函数：unknown tool / tool not found / no such tool
+/// 命中（大小写不敏感）；纯参数校验/内部错误不命中。
+#[test]
+fn b70_unknown_tool_error_wording_gate() {
+    let mk = |msg: &str| crate::types::JSONRPCError {
+        code: -32602,
+        message: msg.to_string(),
+        data: None,
+    };
+    assert!(super::is_unknown_tool_error(&mk("Unknown tool: foo")));
+    assert!(super::is_unknown_tool_error(&mk("Tool not found: foo")));
+    assert!(super::is_unknown_tool_error(&mk("NO SUCH TOOL: foo")));
+    assert!(!super::is_unknown_tool_error(&mk("Invalid params")));
+    assert!(!super::is_unknown_tool_error(&mk("Internal error")));
+    assert!(!super::is_unknown_tool_error(&mk(
+        "rate limited, retry later"
+    )));
+}
+
+/// 触发③：unknown-tool 错误 → 置旗 + 重拉目录 + 原调用重试一次成功。
+/// 请求序断言：tools/call（原始）→ tools/list（重拉）→ tools/call（重试），
+/// 恰一次重拉、恰一次重试。
+#[tokio::test]
+async fn b70_unknown_tool_error_sets_flag_relists_and_retries_once() {
+    // SharedMockTransport：client 持 Box（clone 把手），本地把手做脚本预载
+    // 与请求序断言（既有 recovery_failure_does_not_permanently_brick 同款）。
+    let shared = crate::transport::SharedMockTransport::new();
+    let init_result = serde_json::json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {},
+        "serverInfo": { "name": "test-server", "version": "1.0" }
+    });
+    shared.add_success("initialize", init_result).await;
+    shared
+        .add_success("notifications/initialized", serde_json::json!({}))
+        .await;
+    shared
+        .add_error("tools/call", -32602, "Tool not found: ghost_tool")
+        .await;
+    shared
+        .add_success("tools/list", serde_json::json!({ "tools": [] }))
+        .await;
+    shared
+        .add_success(
+            "tools/call",
+            serde_json::json!({
+                "content": [{ "type": "text", "text": "catalog settled" }],
+                "isError": false
+            }),
+        )
+        .await;
+
+    let mut client = McpClient::new(Box::new(shared.clone()));
+    client.initialize().await.unwrap();
+    assert!(
+        !client
+            .tools_stale_flag()
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "前置：目录旗标初始为 false"
+    );
+
+    let result = client
+        .call_tool("ghost_tool", serde_json::json!({}))
+        .await
+        .expect("重拉+重试后目录落定，原调用必须自愈成功");
+    assert!(!result.is_error);
+    assert_eq!(result.content[0].text.as_deref(), Some("catalog settled"));
+    assert!(
+        client
+            .tools_stale_flag()
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "unknown-tool 错误必须置目录陈旧旗标（reconcile 重挂载信号）"
+    );
+
+    let reqs = shared.take_requests().await;
+    let methods: Vec<&str> = reqs.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(
+        methods,
+        vec![
+            "initialize",
+            "notifications/initialized",
+            "tools/call",
+            "tools/list",
+            "tools/call"
+        ],
+        "请求序必须恰为：原始调用 → 重拉目录 → 重试一次（不多不少）"
+    );
+}
+
+/// 触发③失败面：重试仍 unknown-tool → 回重试的错误（最终态），不循环。
+#[tokio::test]
+async fn b70_unknown_tool_retry_failure_surfaces_retry_error() {
+    let mut mock = crate::transport::MockTransport::new_connected();
+    let init_result = serde_json::json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {},
+        "serverInfo": { "name": "test-server", "version": "1.0" }
+    });
+    mock.add_success("initialize", init_result.clone());
+    mock.add_success("notifications/initialized", serde_json::json!({}));
+    mock.add_error("tools/call", -32602, "Tool not found: ghost_tool");
+    mock.add_success("tools/list", serde_json::json!({ "tools": [] }));
+    mock.add_error("tools/call", -32602, "Tool not found: ghost_tool");
+
+    let mut client = McpClient::new(Box::new(mock));
+    client.initialize().await.unwrap();
+
+    let err = client
+        .call_tool("ghost_tool", serde_json::json!({}))
+        .await
+        .expect_err("重试仍失败必须诚实回错");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Tool not found"),
+        "错误必须来自重试的最终态: {msg}"
+    );
+}
+
+/// 负样本：纯参数校验错误（Invalid params）不触发置旗/重拉/重试。
+#[tokio::test]
+async fn b70_param_validation_error_does_not_trigger_catalog_refresh() {
+    let mut mock = crate::transport::MockTransport::new_connected();
+    let init_result = serde_json::json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {},
+        "serverInfo": { "name": "test-server", "version": "1.0" }
+    });
+    mock.add_success("initialize", init_result.clone());
+    mock.add_success("notifications/initialized", serde_json::json!({}));
+    mock.add_error("tools/call", -32602, "Invalid params: missing field `text`");
+
+    let mut client = McpClient::new(Box::new(mock));
+    client.initialize().await.unwrap();
+
+    let err = client
+        .call_tool("echo", serde_json::json!({ "wrong": 1 }))
+        .await
+        .expect_err("参数校验错误照常上抛");
+    assert!(err.to_string().contains("Invalid params"));
+    assert!(
+        !client
+            .tools_stale_flag()
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "参数校验错误不是目录变更信号，不得置旗"
+    );
+}
+
+/// 触发①：reinitialize 成功（重连重握手）→ 置目录陈旧旗标。
+/// （经 send_request 恢复臂触发的同路径已由
+/// session_expired_triggers_reinitialize_and_retry 覆盖行为面；本测直击
+/// reinitialize 本身的置旗语义。）
+#[tokio::test]
+async fn b70_reinitialize_sets_tools_stale_flag() {
+    let mut mock = crate::transport::MockTransport::new_connected();
+    let init_result = serde_json::json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {},
+        "serverInfo": { "name": "test-server", "version": "1.0" }
+    });
+    // 首次握手 + reinitialize 的重握手（initialize 各一次）。
+    mock.add_success("initialize", init_result.clone());
+    mock.add_success("notifications/initialized", serde_json::json!({}));
+    mock.add_success("initialize", init_result);
+    mock.add_success("notifications/initialized", serde_json::json!({}));
+
+    let mut client = McpClient::new(Box::new(mock));
+    client.initialize().await.unwrap();
+    assert!(
+        !client
+            .tools_stale_flag()
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "前置：正常握手（首次挂载）不置旗"
+    );
+
+    client.reinitialize().await.unwrap();
+    assert!(
+        client
+            .tools_stale_flag()
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "重连成功 = 对端可能是重启后的新进程，必须置目录陈旧旗标"
+    );
+}
+
+/// 触发①同族（自愈闸）：恢复臂握手失败把 `initialized` 留在 false 后，
+/// 下一次操作经 `ensure_initialized` 重握手成功——与「重连成功」是同一
+/// 事件（对端很可能是重启后的新进程），必须置目录陈旧旗标；漏置 = 这条
+/// 自愈路径换上的新目录永不进对账，工具表滞留旧目录直到下一个无关信号。
+/// （行为面自愈本身由 recovery_failure_does_not_permanently_brick_client
+/// 覆盖；本测只钉旗标语义。）
+#[tokio::test]
+async fn b70_self_heal_handshake_sets_tools_stale_flag() {
+    let mock = crate::transport::SharedMockTransport::new();
+    let init_result = serde_json::json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {},
+        "serverInfo": { "name": "test-server", "version": "1.0" }
+    });
+    // 第一段：首次握手成功 → tools/call 会话过期 → 恢复重握手失败
+    // （本段无第二次 initialize 脚本）。
+    mock.add_success("initialize", init_result.clone()).await;
+    mock.add_success("notifications/initialized", serde_json::json!({}))
+        .await;
+    mock.add_send_failure(
+        "tools/call",
+        crate::transport::TransportError::session_expired(),
+    )
+    .await;
+
+    let mut client = McpClient::new(Box::new(mock.clone()));
+    client.initialize().await.unwrap();
+
+    let err = client
+        .call_tool("echo", serde_json::json!({}))
+        .await
+        .expect_err("恢复失败必须诚实报错");
+    assert!(
+        err.to_string().contains("session recovery also failed"),
+        "前置：本段必须走到「恢复重握手也失败」，实际: {err}"
+    );
+    assert!(
+        !client
+            .tools_stale_flag()
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "恢复失败不是「重连成功」，不得置旗"
+    );
+
+    // 第二段：server 恢复在线 → 下一次操作经自愈闸重握手 → 必须置旗。
+    mock.add_success("initialize", init_result).await;
+    mock.add_success("notifications/initialized", serde_json::json!({}))
+        .await;
+    mock.add_success("tools/list", serde_json::json!({ "tools": [] }))
+        .await;
+
+    client.list_tools().await.expect("自愈重握手后目录照常可拉");
+    assert!(
+        client
+            .tools_stale_flag()
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "自愈闸重握手成功 = 重连成功，必须置目录陈旧旗标"
+    );
+
+    // 旗标置位与恢复臂同路径：请求序 = 首次握手 → 失败调用 → 恢复臂重握手
+    // （无脚本，失败）→ 自愈闸重握手 → initialized 通知 → 目录。
+    let reqs = mock.take_requests().await;
+    let methods: Vec<&str> = reqs.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(
+        methods,
+        vec![
+            "initialize",
+            "notifications/initialized",
+            "tools/call",
+            "initialize",
+            "initialize",
+            "notifications/initialized",
+            "tools/list"
+        ],
+        "自愈路径请求序必须恰为：首次握手 → 失败调用 → 失败的重握手 → 自愈重握手 → 目录"
+    );
+}
+
+/// 触发②：transport 旗标（读循环扫到 list_changed 置位）→ 请求往返后
+/// client 传播到共享旗标，且 transport 旗标一次性消费（二次往返不再传播）。
+#[tokio::test]
+async fn b70_transport_tools_changed_flag_propagates_after_request_roundtrip() {
+    let shared = crate::transport::SharedMockTransport::new();
+    let init_result = serde_json::json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {},
+        "serverInfo": { "name": "test-server", "version": "1.0" }
+    });
+    shared.add_success("initialize", init_result).await;
+    shared
+        .add_success("notifications/initialized", serde_json::json!({}))
+        .await;
+    // tools/list 两份响应：第一份驱动旗标传播，第二份验证旗标已消费。
+    shared
+        .add_success("tools/list", serde_json::json!({ "tools": [] }))
+        .await;
+    shared
+        .add_success("tools/list", serde_json::json!({ "tools": [] }))
+        .await;
+
+    let mut client = McpClient::new(Box::new(shared.clone()));
+    client.initialize().await.unwrap();
+    assert!(
+        !client
+            .tools_stale_flag()
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "前置：正常握手不置旗"
+    );
+
+    // 模拟读循环扫到通知行（真 stdio/http 传输在 send 的读循环里置位）。
+    shared.set_tools_changed().await;
+
+    client.list_tools().await.unwrap();
+    assert!(
+        client
+            .tools_stale_flag()
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "请求往返后 transport 旗标必须传播到 client 共享旗标"
+    );
+
+    // 二次往返：transport 旗标已取走清零 → 共享旗标保持 true（client 侧
+    // 语义：置位后直到 reconcile 消费前不自行清除）且不再额外置位可证
+    // transport 侧确实清零——把 client 旗标手动清零后再往返一次验证。
+    client
+        .tools_stale_flag()
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    client.list_tools().await.unwrap();
+    assert!(
+        !client
+            .tools_stale_flag()
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "transport 旗标必须一次性消费：二次往返不得再传播"
+    );
+}
