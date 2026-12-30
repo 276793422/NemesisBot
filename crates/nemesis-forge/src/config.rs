@@ -231,10 +231,16 @@ fn default_llm_budget() -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArtifactsConfig {
     /// Maximum number of skills to maintain.
+    ///
+    /// ⚠ 保留键（核实未消费）：容量上限从未实施，改它无效果
+    /// （BUG-20261231-003）。
     #[serde(default = "default_max_skills")]
     pub max_skills: usize,
 
     /// Maximum number of scripts to maintain.
+    ///
+    /// ⚠ 保留键（核实未消费）：容量上限从未实施，改它无效果
+    /// （BUG-20261231-003）。
     #[serde(default = "default_max_scripts")]
     pub max_scripts: usize,
 
