@@ -1122,7 +1122,15 @@ fn pid_alive(pid: u32) -> bool {
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .output();
         match out {
-            Ok(o) => String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")),
+            Ok(o) => {
+                // BUG-20261231-007② 横向：tasklist 非零退出 = 探测失败，
+                // 与下方 spawn 失败同归保守「按还在」——空 stdout 与真退场
+                // 不可分辨，不得造「旧进程已退场」假事实。
+                if !o.status.success() {
+                    return true;
+                }
+                String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\""))
+            }
             // 探测失败按还在（保守：继续等，等价于旧进程未退场）。
             Err(_) => true,
         }

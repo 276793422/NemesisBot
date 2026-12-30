@@ -1122,25 +1122,47 @@ fn install_lock_serializes_holders() {
 
 // PID 存活探测
 
+/// 构造「合法域内但当前未分配」的死 PID（两平台各自探针；None = 环境
+/// 不满足，诚实跳过——环境探针纪律）。BUG-20261231-007②：旧 Windows 臂
+/// 用 u32::MAX——越界值吃 tasklist `ERROR: Invalid query` 非零退出
+/// （实测钉死），修正后的探测失败语义归保守「按还在」，u32::MAX 不再
+/// 可证死，前提换成真实域内空位（现役最大 PID + 1000）。
+fn in_range_dead_pid() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("tasklist")
+            .args(["/NH", "/FO", "CSV"])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW（黑窗纪律）
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines()
+            .filter_map(|l| l.split("\",").nth(1))
+            .filter_map(|p| p.trim_matches('"').parse::<u32>().ok())
+            .max()
+            .and_then(|m| m.checked_add(1000))
+    }
+    #[cfg(not(windows))]
+    {
+        // Linux：procps 4 的 /usr/bin/kill 对超 pid_t 域的值反而 rc=0
+        // （判活假象，CI；bash builtin rc=1 但 Command 找的
+        // 是 PATH 上的二进制）——用 ns_last_pid+N 构造域内空位。
+        std::fs::read_to_string("/proc/sys/kernel/ns_last_pid")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .and_then(|last| last.checked_add(1000))
+    }
+}
+
 #[test]
 fn wait_for_pid_exit_returns_fast_for_dead_pid() {
-    // Windows：u32::MAX 不可能是真实 PID——tasklist 探不到 → 判死。
-    // Linux：procps 4 的 /usr/bin/kill 对超 pid_t 域的值反而 rc=0
-    // （判活假象，CI；bash builtin rc=1 但 Command 找的
-    // 是 PATH 上的二进制）——改用 ns_last_pid+N 构造「合法域内但当前
-    // 未分配」的死 PID；procfs 不可读则诚实跳过（环境探针纪律）。
-    #[cfg(windows)]
-    let dead_pid = u32::MAX;
-    #[cfg(not(windows))]
-    let dead_pid = match std::fs::read_to_string("/proc/sys/kernel/ns_last_pid")
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-    {
-        Some(last) => last.saturating_add(1000),
-        None => {
-            eprintln!("skip: ns_last_pid unavailable, cannot construct in-range dead pid");
-            return;
-        }
+    let Some(dead_pid) = in_range_dead_pid() else {
+        eprintln!("skip: cannot construct in-range dead pid (probe unavailable)");
+        return;
     };
     assert!(wait_for_pid_exit(dead_pid, 5_000), "死 PID 立即判退场");
 }
@@ -1167,13 +1189,7 @@ fn lock_pre_wait_env_absent_or_dead_pid_proceeds() {
         "env 缺席 = 非受控重启，放行"
     );
 
-    #[cfg(windows)]
-    let dead_pid: Option<u32> = Some(u32::MAX);
-    #[cfg(not(windows))]
-    let dead_pid: Option<u32> = std::fs::read_to_string("/proc/sys/kernel/ns_last_pid")
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .map(|last| last.saturating_add(1000));
+    let dead_pid: Option<u32> = in_range_dead_pid();
 
     if let Some(pid) = dead_pid {
         unsafe {

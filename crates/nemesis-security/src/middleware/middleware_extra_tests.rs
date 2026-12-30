@@ -2983,3 +2983,47 @@ async fn extra_network_download_url_cross_origin_redirect_stops_not_follows() {
         "expected passthrough 302 error, got: {err}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261231-007①：kill 容忍判定纯函数（标记快路径 + 存活复核权威）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn kill_tolerance_marker_fast_path_hits() {
+    // 英文标记（C locale / en-US OS）仍走快路径。
+    assert!(SecureProcessWrapper::kill_failure_tolerated(
+        "ERROR: The process \"99\" not found.",
+        None
+    ));
+    assert!(SecureProcessWrapper::kill_failure_tolerated(
+        "kill: (99) - No such process",
+        None
+    ));
+}
+
+#[test]
+fn kill_tolerance_liveness_is_authoritative_on_localized_stderr() {
+    // 本地化 OS（zh-CN taskkill 中文文案）永不命中英文标记：
+    // 存活复核 = 已死 → 容忍；仍存活 → 不容忍。
+    let localized = "错误: 没有找到进程 \"99\"。";
+    assert!(!SecureProcessWrapper::kill_failure_tolerated(
+        localized, None
+    ));
+    assert!(SecureProcessWrapper::kill_failure_tolerated(
+        localized,
+        Some(false)
+    ));
+    assert!(!SecureProcessWrapper::kill_failure_tolerated(
+        localized,
+        Some(true)
+    ));
+    // 探测不可用（None）= 无法证实已死 → 不容忍（fail-closed）。
+    assert!(!SecureProcessWrapper::kill_failure_tolerated(
+        "Access is denied.",
+        None
+    ));
+    assert!(!SecureProcessWrapper::kill_failure_tolerated(
+        "Access is denied.",
+        Some(true)
+    ));
+}

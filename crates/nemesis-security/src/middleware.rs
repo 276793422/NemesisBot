@@ -1099,6 +1099,49 @@ impl<'a> SecureProcessWrapper<'a> {
         Ok(pid)
     }
 
+    /// PID 存活探查（单次）：外部工具出口 + PID 十进制数字判定（数字不受
+    /// 码页/本地化影响）。Windows 臂对 tasklist 非零退出按探测失败处理
+    /// （无匹配 = 退出 0 + INFO 行，实测钉死）；Unix 臂维持既有语义
+    /// （ps 无匹配退出 1 = 已死信号，空 stdout 判定）。
+    async fn process_alive(&self, pid: u32) -> Result<bool, String> {
+        let check_cmd = if cfg!(target_os = "windows") {
+            format!("tasklist /FI \"PID eq {}\" /NH", pid)
+        } else {
+            format!("ps -p {} -o pid=", pid)
+        };
+
+        let output = shell_command(&check_cmd)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .await
+            .map_err(|e| format!("failed to check process: {}", e))?;
+
+        #[cfg(windows)]
+        if !output.status.success() {
+            return Err(format!(
+                "process probe failed with status {:?}",
+                output.status.code()
+            ));
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(stdout.trim().contains(&pid.to_string()))
+    }
+
+    /// kill 失败路径的容忍判定（BUG-20261231-007① 纯函数核心）：英文
+    /// stderr 标记是快路径（大小写不敏感——coreutils 实际文案
+    /// "No such process" 首字母大写，旧小写精确匹配从未命中）；权威判定
+    /// = 杀后存活复核（本地化 OS 上 taskkill 中文文案永不命中英文标记）。
+    /// 探测不可用（None）= 无法证实已死 → 不容忍。
+    fn kill_failure_tolerated(stderr: &str, liveness: Option<bool>) -> bool {
+        let s = stderr.to_lowercase();
+        if s.contains("no such process") || s.contains("not found") {
+            return true;
+        }
+        liveness == Some(false)
+    }
+
     /// Kill a process by PID with security check.
     ///
     /// On Windows, calls `taskkill /F /PID <pid>`.
@@ -1125,15 +1168,16 @@ impl<'a> SecureProcessWrapper<'a> {
             .map_err(|e| format!("failed to execute kill command: {}", e))?;
 
         if output.status.success() {
+            return Ok(());
+        }
+        let stderr = decode_child_output(&output.stderr);
+        // BUG-20261231-007①：容忍判定 = 标记快路径 + 杀后存活复核权威；
+        // 复核不可用视作仍存活（不可无证据宣告成功）。
+        let liveness = self.process_alive(pid).await.ok();
+        if Self::kill_failure_tolerated(&stderr, liveness) {
             Ok(())
         } else {
-            let stderr = decode_child_output(&output.stderr);
-            // On Unix, kill may report "no such process" if it already exited.
-            if stderr.contains("no such process") || stderr.contains("not found") {
-                Ok(())
-            } else {
-                Err(format!("failed to kill process {}: {}", pid, stderr.trim()))
-            }
+            Err(format!("failed to kill process {}: {}", pid, stderr.trim()))
         }
     }
 
@@ -1188,39 +1232,17 @@ impl<'a> SecureProcessWrapper<'a> {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
 
         loop {
-            // Check if process is still running
-            let check_cmd = if cfg!(target_os = "windows") {
-                format!("tasklist /FI \"PID eq {}\" /NH", pid)
-            } else {
-                format!("ps -p {} -o pid=", pid)
-            };
-
-            let output = shell_command(&check_cmd)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .output()
-                .await
-                .map_err(|e| format!("failed to check process: {}", e))?;
-
-            // BUG-20261231-006 定性排除：仅按 PID 十进制数字 contains 判定，
-            // 数字 0x30-0x39 不在 GBK 双字节次字节域（0x40-0x7E/0x80-0xFE），
-            // 两种解码判定恒等。
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let is_running = if cfg!(target_os = "windows") {
-                stdout.contains(&pid.to_string())
-            } else {
-                stdout.trim().contains(&pid.to_string())
-            };
-
-            if !is_running {
-                // Process has exited. Try to get exit code on Windows.
-                if cfg!(target_os = "windows") {
-                    // Windows: no portable way to get exit code of non-child process
+            // BUG-20261231-007②：探测失败（Windows tasklist 非零退出）不得
+            // 误判「已退出」——按既有 spawn 失败同型诚实报错，不造 exit 0
+            // 假终局。
+            match self.process_alive(pid).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    // Process has exited; no portable exit code for
+                    // non-child processes.
                     return Ok(0);
                 }
-                // On Unix, `waitpid` only works for our children. Return 0 for
-                // non-child processes that have exited.
-                return Ok(0);
+                Err(e) => return Err(format!("process wait probe failed for pid {}: {}", pid, e)),
             }
 
             if tokio::time::Instant::now() >= deadline {
