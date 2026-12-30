@@ -212,6 +212,9 @@ const CHANNEL_FIELDS: Record<string, Omit<SchemaField, 'key' | 'default'>> = {
   corp_id: { label: 'Corp ID', type: 'string' },
   listen_addr: { label: '监听地址', type: 'string' },
   callback_path: { label: '回调路径', type: 'string' },
+  // wecom 回调重放防护时效窗（BUG-20261230-001 d3b0ae53d 加键漏登记本 schema，
+  // contract 防漂移闸红出；0=显式关闭防护，见 Rust 侧语义注释）
+  replay_window_secs: { label: '回调重放防护时效窗（秒，0=关）', type: 'number', range: { min: 0, max: 86_400, step: 30 } },
   bot_token: { label: 'Bot Token', type: 'string', secret: true },
   app_token: { label: 'App Token', type: 'string', secret: true },
   channel_secret: { label: 'Channel Secret', type: 'string', secret: true },
