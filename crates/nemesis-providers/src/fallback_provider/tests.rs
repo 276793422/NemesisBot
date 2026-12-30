@@ -1317,3 +1317,99 @@ async fn test_fallback_primary_success_has_no_stamp() {
         resp.extra
     );
 }
+
+/// BUG-20261230-013 回归锁：两级链都真实失败（RateLimit）后进冷却，冷却
+/// 窗口内的新请求全冷却跳过（零尝试）→ 必须返回链的真实失败（RateLimit、
+/// retriable），而非合成 `Unknown{"all providers in fallback chain
+/// exhausted"}`（非 retriable、agent loop 恢复环全不接、直接终局）。
+#[tokio::test]
+async fn chat_all_cooldown_skip_returns_stored_chain_error() {
+    let provider = FallbackProvider::new(
+        "stored-err",
+        vec![
+            FallbackEntry {
+                provider: Arc::new(MockFailProvider {
+                    name: "fa".to_string(),
+                    model: "ma".to_string(),
+                    retriable: true,
+                }),
+                model: "ma".to_string(),
+            },
+            FallbackEntry {
+                provider: Arc::new(MockFailProvider {
+                    name: "fb".to_string(),
+                    model: "mb".to_string(),
+                    retriable: true,
+                }),
+                model: "mb".to_string(),
+            },
+        ],
+    );
+
+    // 首轮：两级都真实尝试 → 两级都进冷却 → 返回最后一级的 RateLimit。
+    let err1 = provider
+        .chat(&hello_messages(), &[], "ma", &ChatOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err1,
+            FailoverError::RateLimit { provider, .. } if provider == "fb"
+        ),
+        "{err1:?}"
+    );
+
+    // 冷却窗口内第二轮：两级全跳过（零尝试）→ 返回存档的真实 RateLimit。
+    let err2 = provider
+        .chat(&hello_messages(), &[], "ma", &ChatOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err2,
+            FailoverError::RateLimit { provider, .. } if provider == "fb"
+        ),
+        "全冷却跳过必须返回链真实失败，得到 {err2:?}"
+    );
+    assert!(
+        err2.is_retriable(),
+        "存档错误必须保持 retriable（agent loop 恢复环可接手）：{err2:?}"
+    );
+    assert!(
+        !matches!(&err2, FailoverError::Unknown { message, .. }
+            if message.contains("all providers in fallback chain exhausted")),
+        "不得再落合成 exhausted Unknown：{err2:?}"
+    );
+}
+
+/// BUG-20261230-013 边界：共享 CooldownTracker 预标记冷却（链上无任何
+/// 失败史、last_chain_error 为 None）→ 合成 Unknown 兜底保留。
+#[tokio::test]
+async fn chat_all_cooldown_skip_without_history_falls_back_to_synthetic_unknown() {
+    let cooldown = Arc::new(CooldownTracker::new());
+    let provider = FallbackProvider::with_cooldown(
+        "no-history",
+        vec![FallbackEntry {
+            provider: Arc::new(MockSuccessProvider {
+                name: "pre-cooled".to_string(),
+                model: "mp".to_string(),
+            }),
+            model: "mp".to_string(),
+        }],
+        cooldown.clone(),
+    );
+    // 模拟共享 tracker 的预标记（键形态 = cooldown_key：name:effective_model）。
+    cooldown.mark_failure("pre-cooled:mp", FailoverReason::RateLimit, None);
+
+    let err = provider
+        .chat(&hello_messages(), &[], "mp", &ChatOptions::default())
+        .await
+        .unwrap_err();
+    match err {
+        FailoverError::Unknown { message, .. } => assert!(
+            message.contains("all providers in fallback chain exhausted"),
+            "{message}"
+        ),
+        other => panic!("无失败史时预期合成兜底 Unknown，得到 {other:?}"),
+    }
+}

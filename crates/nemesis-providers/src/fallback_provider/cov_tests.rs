@@ -152,7 +152,9 @@ async fn execute_image_ignores_cooldown_and_attempts_anyway() {
 }
 
 /// LLMProvider::chat：首调失败进冷却记账（343 的 warn 臂），再调全冷却 →
-/// 兜底 Unknown「all providers in fallback chain exhausted」（459-461）。
+/// 返回链的真实失败（BUG-20261230-013：此前兜底合成 Unknown
+/// 「all providers in fallback chain exhausted」非 retriable、不在任何
+/// agent loop 恢复环词表，直接终局且文案撒谎）。
 #[tokio::test]
 async fn chat_trait_exhaustion_and_cooldown_skip() {
     let provider = FallbackProvider::new("cov-chain", vec![stub("chat-a")]);
@@ -165,12 +167,11 @@ async fn chat_trait_exhaustion_and_cooldown_skip() {
         .await
         .unwrap_err();
     match err2 {
-        FailoverError::Unknown { message, .. } => {
-            assert!(
-                message.contains("all providers in fallback chain exhausted"),
-                "{message}"
-            );
+        FailoverError::Timeout { ref provider, .. } => {
+            assert_eq!(provider, "chat-a", "必须是链的真实失败（存档的 Timeout）");
         }
-        other => panic!("预期 Unknown，得到 {other:?}"),
+        other => panic!("预期存档的真实 Timeout，得到 {other:?}"),
     }
+    // 回归锁：存档错误保持 retriable（agent loop 限流/瞬态/网络等待环可接手）。
+    assert!(err2.is_retriable(), "{err2:?}");
 }

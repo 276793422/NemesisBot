@@ -104,6 +104,16 @@ pub struct FallbackProvider {
     chain: Vec<FallbackEntry>,
     cooldown: Arc<CooldownTracker>,
     name: String,
+    /// 链最近一次真实失败（BUG-20261230-013）。全冷却跳过路径的回退值：
+    /// 此前零尝试时返回合成 `Unknown{"all providers in fallback chain
+    /// exhausted"}`——非 retriable 且不在任何恢复环词表，agent loop 全部
+    /// 恢复环（限流/瞬态/网络等待）都不接、直接终局，与本文件头注「429
+    /// 限流重试仍由 nemesis-agent loop 的独立重试环承担」违约，且文案
+    /// 撒谎（exhausted 暗示已尝试，实际零尝试）。存链的真实失败（冷却
+    /// 正是它记账的），全跳过时原样返回：分类/可重试语义与真实根因都
+    /// 保住，恢复环接手后按梯子重试，冷却到期自然恢复。仅在链上无任何
+    /// 失败史（共享 tracker 预标记等测试/边缘形态）才落合成兜底。
+    last_chain_error: parking_lot::Mutex<Option<FailoverError>>,
 }
 
 /// 一级 fallback 的装配输入（扩展计划）：config 无关——调用方（启动
@@ -189,6 +199,7 @@ impl FallbackProvider {
             chain,
             cooldown: Arc::new(CooldownTracker::new()),
             name: name.to_string(),
+            last_chain_error: parking_lot::Mutex::new(None),
         }
     }
 
@@ -202,6 +213,7 @@ impl FallbackProvider {
             chain,
             cooldown,
             name: name.to_string(),
+            last_chain_error: parking_lot::Mutex::new(None),
         }
     }
 
@@ -565,6 +577,10 @@ impl LLMProvider for FallbackProvider {
                         self.cooldown
                             .mark_failure(&cooldown_k, reason, err.retry_after_hint());
                     }
+                    // 链失败史记账（BUG-20261230-013）：全冷却跳过路径的
+                    // 回退值。retriable/终态都记——终态失败同样让级进冷却，
+                    // 冷却窗口内的全跳过请求同样需要一个可分类的错误。
+                    *self.last_chain_error.lock() = Some(err.clone());
 
                     // Classify the error for additional context
                     let error_msg = format!("{}", err);
@@ -590,10 +606,20 @@ impl LLMProvider for FallbackProvider {
         }
 
         // All providers exhausted
-        Err(last_error.unwrap_or_else(|| FailoverError::Unknown {
+        if let Some(e) = last_error {
+            return Err(e);
+        }
+        // 全冷却跳过（零尝试）路径（BUG-20261230-013）：优先返回链的真实
+        // 失败（冷却正是它记账的），分类/可重试语义与真实根因都保住——
+        // agent loop 恢复环接手、冷却到期自然恢复；仅链上无任何失败史
+        // （共享 tracker 预标记等边缘形态）才落合成兜底。
+        if let Some(e) = self.last_chain_error.lock().clone() {
+            return Err(e);
+        }
+        Err(FailoverError::Unknown {
             provider: self.name.clone(),
             message: "all providers in fallback chain exhausted".to_string(),
-        }))
+        })
     }
 
     fn stream_preferred(&self, model: &str) -> bool {
