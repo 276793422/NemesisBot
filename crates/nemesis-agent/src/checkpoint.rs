@@ -865,29 +865,30 @@ impl CheckpointStore {
         // false = 不往工作区写.git gitlink（绝不碰用户真实.git）。
         let mut opts = git2::RepositoryInitOptions::new();
         opts.bare(true).mkpath(true);
-        let repo = git2::Repository::init_opts(shadow, &opts).map_err(|e| e.to_string())?;
+        let mut repo = git2::Repository::init_opts(shadow, &opts).map_err(|e| e.to_string())?;
         repo.set_workdir(root, false).map_err(|e| e.to_string())?;
-        Self::ensure_workdir(&repo, root)?;
+        Self::ensure_workdir(&mut repo, root)?;
         Ok(repo)
     }
 
     #[cfg(feature = "checkpoint-git")]
     fn open_shadow(shadow: &Path, root: &Path) -> Result<git2::Repository, String> {
-        let repo = git2::Repository::open_ext(
+        let mut repo = git2::Repository::open_ext(
             shadow,
             git2::RepositoryOpenFlags::NO_SEARCH,
             Vec::<&std::ffi::OsStr>::new(),
         )
         .map_err(|e| e.to_string())?;
         // 双保险：config 里的 core.worktree 可能漂（目录搬移），打开时钉回。
-        Self::ensure_workdir(&repo, root)?;
+        Self::ensure_workdir(&mut repo, root)?;
         Ok(repo)
     }
 
     /// 确保 repo 的 workdir 解析到工作区（init 的 workdir_path / 老库的
-    /// config 都只是尽力而为，这里统一钉死）。
+    /// config 都只是尽力而为，这里统一钉死）。git2 0.22 起 `set_workdir`
+    /// 需 `&mut self`（BUG-20261230-023），故按可变借用收 repo。
     #[cfg(feature = "checkpoint-git")]
-    fn ensure_workdir(repo: &git2::Repository, root: &Path) -> Result<(), String> {
+    fn ensure_workdir(repo: &mut git2::Repository, root: &Path) -> Result<(), String> {
         let ok = repo.workdir().is_some_and(|w| w.starts_with(root));
         if !ok {
             repo.set_workdir(root, false).map_err(|e| e.to_string())?;
@@ -1389,8 +1390,20 @@ impl CheckpointStore {
         if !to_checkout.is_empty() {
             let mut cb = git2::build::CheckoutBuilder::new();
             cb.force().update_index(false);
-            for p in &to_checkout {
-                cb.path(p.as_str());
+            // git2 0.22 起 path() 返回 Result（路径含 NUL 即错）。delta 路径
+            // 取自 tree 对象，正常不可达；万一出错：剔除该路径并记失败
+            //（剔空则整批不 checkout——空 pathspec = 整树 checkout，越权）。
+            let mut bad_paths = Vec::new();
+            to_checkout.retain(|p| match cb.path(p.as_str()) {
+                Ok(_) => true,
+                Err(e) => {
+                    bad_paths.push((p.clone(), format!("checkout path 选项无效: {e}")));
+                    false
+                }
+            });
+            report.failures.extend(bad_paths);
+            if to_checkout.is_empty() {
+                return report;
             }
             match repo.checkout_tree(target_tree.as_object(), Some(&mut cb)) {
                 Ok(()) => report.written = to_checkout,

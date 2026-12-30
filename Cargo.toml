@@ -178,7 +178,10 @@ tokio-tungstenite = "0.26"
 # D2 (devtool-upgrade): checkpoint git 影子库——只做本地 repo/index/checkout/diff，
 # 无传输需求（ssh/https 全关 = 不引 openssl），libgit2 源码捆绑编译。
 # 0.21：修 RUSTSEC-2026-0183/0184（git2 unsound，0.21.0 起修复；cargo-deny 闸）
-git2 = { version = "0.21", default-features = false }
+# 0.22（BUG-20261230-023）：修 RUSTSEC-2026-0706（DiffBinaryFile::data() UB）+
+# libgit2-sys 0.19（libgit2 2.0，顺带修 RUSTSEC-2026-0731）。破坏面已随迁：
+# set_workdir/ProxyOptions::url 等改 &mut / Result 签名。
+git2 = { version = "0.22", default-features = false }
 
 # T2（内部专项总计划 L1 codemode）：code_run 工具的 QuickJS 引擎（同步 API，
 # 每次调用独立 runtime；interrupt handler + memory limit 资源闸）。

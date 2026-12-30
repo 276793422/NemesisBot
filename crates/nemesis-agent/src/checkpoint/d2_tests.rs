@@ -111,7 +111,7 @@ fn add_all_glob_pathspec_with_callback_is_safe() {
     let shadow = dir.path().join("shadow.git");
     let mut opts = git2::RepositoryInitOptions::new();
     opts.bare(true).mkpath(true);
-    let repo = git2::Repository::init_opts(&shadow, &opts).unwrap();
+    let mut repo = git2::Repository::init_opts(&shadow, &opts).unwrap();
     repo.set_workdir(&root, false).unwrap();
 
     std::fs::write(root.join("tracked.txt"), "v1").unwrap();

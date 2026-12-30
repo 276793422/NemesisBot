@@ -312,7 +312,7 @@ pub fn clone_repo(
     fo.remote_callbacks(callbacks);
     fo.download_tags(git2::AutotagOption::None);
     let mut px = git2::ProxyOptions::new();
-    apply_proxy(&mut px, proxy);
+    apply_proxy(&mut px, proxy)?;
     fo.proxy_options(px);
     let mut builder = git2::build::RepoBuilder::new();
     builder.fetch_options(fo);
@@ -366,7 +366,7 @@ pub fn push_branch(
     let mut po = git2::PushOptions::new();
     po.remote_callbacks(callbacks);
     let mut px = git2::ProxyOptions::new();
-    apply_proxy(&mut px, proxy);
+    apply_proxy(&mut px, proxy)?;
     po.proxy_options(px);
     let mut remote_obj = repo
         .find_remote(remote)
@@ -422,15 +422,20 @@ fn tls_hint(e: String) -> String {
 /// - `Some("")` = auto（读 http.proxy 配置 / 环境探测）；
 /// - `Some(url)` = 钉死指定代理（如 `socks5h://host:port`——DNS 解析移交
 ///   代理侧，本机对目标域名不可解析是代理存在的理由）。
-fn apply_proxy(opts: &mut git2::ProxyOptions, proxy: Option<&str>) {
+///
+/// git2 0.22 起 `ProxyOptions::url` 返回 `Result`（URL 含 NUL 字节即错，
+/// BUG-20261230-023）——非法代理地址在此显式报错而非静默丢弃。
+fn apply_proxy(opts: &mut git2::ProxyOptions, proxy: Option<&str>) -> Result<(), String> {
     match proxy {
-        None => {}
+        None => Ok(()),
         Some("") => {
             opts.auto();
+            Ok(())
         }
-        Some(url) => {
-            opts.url(url);
-        }
+        Some(url) => opts
+            .url(url)
+            .map(|_| ())
+            .map_err(|e| format!("代理地址非法（含 NUL 字节）: {e}")),
     }
 }
 
@@ -482,7 +487,7 @@ fn init_fetch_checkout(
     fo.remote_callbacks(callbacks);
     fo.download_tags(git2::AutotagOption::None);
     let mut px = git2::ProxyOptions::new();
-    apply_proxy(&mut px, proxy);
+    apply_proxy(&mut px, proxy)?;
     fo.proxy_options(px);
     let mut remote = repo
         .remote("origin", url)
@@ -684,7 +689,7 @@ pub fn sync_repo_remote(
     fo.remote_callbacks(callbacks);
     fo.download_tags(git2::AutotagOption::None);
     let mut px = git2::ProxyOptions::new();
-    apply_proxy(&mut px, proxy);
+    apply_proxy(&mut px, proxy)?;
     fo.proxy_options(px);
     {
         // 步骤 url 是单一意图表达（确定性承诺：目录内容 = 该 url 远端最新）

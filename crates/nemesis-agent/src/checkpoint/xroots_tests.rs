@@ -1062,7 +1062,7 @@ async fn xroot_ancestor_extra_root_skips_main_root() {
     // 回 workdir 清 bare 标志（内存态，不落盘）。
     let mut reached = Vec::new();
     {
-        let repo = git2::Repository::open(&shadow).unwrap();
+        let mut repo = git2::Repository::open(&shadow).unwrap();
         repo.set_workdir(&work, false).unwrap();
         let mut index = repo.index().unwrap();
         index
