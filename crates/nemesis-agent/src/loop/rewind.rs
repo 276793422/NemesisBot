@@ -412,8 +412,15 @@ impl AgentLoop {
             .position(crate::chat_log::is_user_turn_boundary)
             .map(|p| p + message_index + 1)
             .unwrap_or(rows.len());
-        self.rewind_from_cut(session_key, &rows, cut, message_index, force)
-            .await
+        self.rewind_from_cut(
+            session_key,
+            &rows,
+            cut,
+            message_index,
+            force,
+            "rewind_to_message",
+        )
+        .await
     }
 
     /// 行动代理撤销一等动词后端：回退**最后一个用户轮**。
@@ -453,7 +460,7 @@ impl AgentLoop {
             .rposition(crate::chat_log::is_user_turn_boundary)
             .ok_or_else(|| "会话没有可撤销的轮次".to_string())?;
         // 回执/谱系引用的下标 = cut 本身（被撤销轮的 user 行原下标）。
-        self.rewind_from_cut(session_key, &rows, cut, cut, false)
+        self.rewind_from_cut(session_key, &rows, cut, cut, false, "rewind_last_turn")
             .await
     }
 
@@ -543,14 +550,23 @@ impl AgentLoop {
                 message_index
             ));
         }
-        self.rewind_from_cut(session_key, &rows, message_index, message_index, force)
-            .await
+        self.rewind_from_cut(
+            session_key,
+            &rows,
+            message_index,
+            message_index,
+            force,
+            "rewind_before_message",
+        )
+        .await
     }
 
-    /// rewind 共享机体（`rewind_to_message` / `rewind_last_turn` 两入口的
-    /// 统一定义）：`rows` 是全量行快照、`cut` 是保留/截断分界（
-    /// `rows[..cut]` 保留、`rows[cut..]` 移除）、`report_index` 是回执与
-    /// 回退谱系引用的消息下标。调用方负责 busy 检查与边界检查。
+    /// rewind 共享机体（`rewind_to_message` / `rewind_last_turn` /
+    /// `rewind_before_message` 三入口的统一定义）：`rows` 是全量行快照、
+    /// `cut` 是保留/截断分界（`rows[..cut]` 保留、`rows[cut..]` 移除）、
+    /// `report_index` 是回执与回退谱系引用的消息下标、`entry` 是真实入口
+    /// 名（审计链 tool_name 用——三入口共享机体，硬编码单入口名对另两
+    /// 入口失真）。调用方负责 busy 检查与边界检查。
     async fn rewind_from_cut(
         &self,
         session_key: &str,
@@ -558,6 +574,7 @@ impl AgentLoop {
         cut: usize,
         report_index: usize,
         force: bool,
+        entry: &'static str,
     ) -> Result<serde_json::Value, String> {
         // jsonl 重写窗口契约：调用方必须在行快照读取**之前**登记
         // （`history_rewrite_begin`）——本函数以调用方读到的快照整文件
@@ -984,29 +1001,60 @@ impl AgentLoop {
             post_tree = cp.latest_tree_hex_scoped(Some(session_key));
         }
 
-        // force 强过的强恢复动作落审计链台账——跳过冲突
-        // 预检覆盖外部修改是高影响操作，warn! 日志轮转即失，Merkle
-        // append-only 审计链才是「留痕」的诚实形态。截断成功后记账（文件
-        // 恢复 + 截断都已生效，不为未发生的恢复记账）；审计链未启用（默认
-        // 关）= None，保留上方 warn 兜底可见性。
-        if forced {
-            #[cfg(feature = "security")]
-            if let Some(plugin) = self.security.security_plugin.as_ref() {
-                let recorded = plugin.append_direct_audit_event(
-                    "session.rewind",
-                    "rewind_to_message",
-                    "user",
-                    "wsapi",
-                    &format!("{session_key}#idx={report_index}"),
-                    "forced",
-                    &format!(
-                        "rewind force 覆盖 {} 个外部修改冲突 + {} 个其他会话波及路径（restore_turn={restore_turn:?}）",
-                        report.conflicts.len(),
-                        report.other_session_paths.len()
-                    ),
-                );
-                if recorded.is_none() {
+        // 移除计数（单一来源，审计/注记/回执/谱系四处消费）：只数真实
+        // 消息行——被移除集合里混着的旧注记行（上一次回退/撤销自己落的
+        // note_kind=rewind 行）是记账不是对话，算进去会把「撤掉 N 条」
+        // 灌水。文件面 = 有任何恢复/删除/失败事实。
+        let rewind_removed_rows = rows[cut..]
+            .iter()
+            .filter(|r| !crate::chat_log::row_is_rewind_note(r))
+            .count();
+        let rewind_file_effect =
+            !written.is_empty() || !deleted.is_empty() || !restore_failures.is_empty();
+        let rewind_has_effect = rewind_removed_rows > 0 || rewind_file_effect;
+
+        // 审计链记账（2026-12-31 扩面：此前只记 force 强过冲突预检的
+        // 回退）——所有提交成功的回退都落 Merkle 台账。回退本身是恢复/
+        // 删除工作区文件的强操作，tracing 日志轮转即失，Merkle append-only
+        // 审计链才是「留痕」的诚实形态。截断成功后记账（文件恢复 + 截断
+        // 都已生效，不为未发生的恢复记账）；审计链未启用（默认关）= None
+        // ：force 分支保留 warn 兜底（强制覆盖是高影响必须可见），常规
+        // 分支 debug 兜底（下方 info! + 会话注记行已承载可见性）。
+        // 纯 no-op 回退（零消息移除零文件面）不记账——无事实可记（与
+        // 注记行同守卫；forced 必然有移除——冲突预检以移除区间内的
+        // checkpoint turn 为前提，turn 标记行是真实消息行）。
+        // 计数/理由用真实消息行数；tool_name 用真实入口名（`entry`）。
+        #[cfg(feature = "security")]
+        if rewind_has_effect && let Some(plugin) = self.security.security_plugin.as_ref() {
+            let decision = if forced { "forced" } else { "applied" };
+            let mut reason = format!(
+                "rewind 提交：撤掉 {} 行；文件回滚 写 {} 删 {} 失败 {}（restore_turn={restore_turn:?}）",
+                rewind_removed_rows,
+                written.len(),
+                deleted.len(),
+                restore_failures.len()
+            );
+            if forced {
+                reason.push_str(&format!(
+                    "；force 覆盖 {} 个外部修改冲突 + {} 个其他会话波及路径",
+                    report.conflicts.len(),
+                    report.other_session_paths.len()
+                ));
+            }
+            let recorded = plugin.append_direct_audit_event(
+                "session.rewind",
+                entry,
+                "user",
+                "wsapi",
+                &format!("{session_key}#idx={report_index}"),
+                decision,
+                &reason,
+            );
+            if recorded.is_none() {
+                if forced {
                     warn!("[AgentLoop] rewind force 审计链未启用，仅日志留痕");
+                } else {
+                    debug!("[AgentLoop] rewind 审计链未启用（默认关），已落会话注记行与日志");
                 }
             }
         }
@@ -1034,13 +1082,57 @@ impl AgentLoop {
         // undo 栈前做——`removed` 下方要被 move 进栈条目。
         if !removed.is_empty() {
             let dropped_turns = crate::session_fork::row_user_turn_count(&removed);
+            // dropped_rows 用真实消息行数（单一来源）——前端谱系显示
+            // 「弃 N 轮 / M 行」，M 灌上旧注记行会把「行」数说谎。
             crate::chat_log::write_session_rewind(
                 session_key,
                 report_index,
-                rows.len() - cut,
+                rewind_removed_rows,
                 dropped_turns,
             );
             crate::chat_log::clear_session_branch_summary(session_key);
+        }
+
+        // 回退注记行（2026-12-31 toast 持久对位面，用户裁决方案 A）：截断
+        // 提交成功后往 jsonl 追加 system 行 note_kind=rewind——撤掉多少、
+        // 文件回滚写删逐文件明细、失败项、强制标志，落会话账持久可查
+        // （toast 一闪即逝；前端 rewindToTurnStart 成功臂 resyncFromLog
+        // 整视图重拉自然带上，刷新/重开一致）。追加发生在整文件重写之后，
+        // 本函数内不再有重写，无「写了被吞」面；redo 守卫/回写按
+        // row_is_rewind_note 过滤（撤销回退 = 注记随回退区间一并消失，
+        // 且不触发陈旧性守卫——它不是新对话消息）。纯 no-op 回退（零截断
+        // 零文件面）不写——无事实可记。计数单一来源见上方审计块之前的
+        // `rewind_removed_rows`（只数真实消息行）。
+        if rewind_has_effect {
+            let mut note = format!(
+                "已回退：撤掉 {rewind_removed_rows} 条消息；文件回滚：写 {} / 删 {}",
+                written.len(),
+                deleted.len()
+            );
+            for p in &written {
+                note.push_str(&format!("\n· 恢复 {p}"));
+            }
+            for p in &deleted {
+                note.push_str(&format!("\n· 删除 {p}"));
+            }
+            for (p, e) in &restore_failures {
+                note.push_str(&format!("\n· ⚠ 未恢复 {p}：{e}"));
+            }
+            if rewind_removed_rows == 0
+                && let Some(fn_note) = file_note.as_deref()
+            {
+                note.push_str(&format!("\n· {fn_note}"));
+            }
+            if forced {
+                note.push_str("\n（强制覆盖冲突预检）");
+            }
+            crate::chat_log::append_rewind_note(session_key, &note);
+            info!(
+                "[AgentLoop] rewind 完成: session={session_key} idx={report_index} 撤掉 {rewind_removed_rows} 行; 文件回滚 写 {} 删 {} 失败 {}; file_restore={file_restore}; forced={forced}",
+                written.len(),
+                deleted.len(),
+                restore_failures.len()
+            );
         }
 
         // 4) 压 undo 栈（截断成功后才压——失败路径不留脏条目）。
@@ -1080,6 +1172,10 @@ impl AgentLoop {
             "message_index": report_index,
             "kept_count": cut,
             "removed_count": rows.len() - cut,
+            // 真实消息行数（过滤旧注记行；removed_count 保持 raw 是 wire
+            // 契约不动——additive 字段给 toast/维护尾巴用，raw 灌水形态
+            // 见注记行批次：回退→重问→再回退常见流中移除集合混旧注记）。
+            "removed_messages": rewind_removed_rows,
             "restore_turn": restore_turn,
             "file_restore": file_restore,
             "file_restore_note": file_note,
@@ -1195,7 +1291,13 @@ impl AgentLoop {
         let mut popped = PoppedRedoEntry::pop(self, session_key)
             .ok_or_else(|| "没有可重做的回退（先执行一次消息级回退）".to_string())?;
 
-        // 守卫 1：会话行数未变（undo 后没发过新消息）。
+        // 守卫 1：会话行数未变（undo 后没发过新消息）。回退注记行豁免
+        // （2026-12-31 回退注记持久面批）：undo 后 jsonl 尾部可能只有本
+        // 次回退自身的注记行（note_kind=rewind）——它不是新对话消息，按
+        // 过滤口径比对（保留区间原样 + 尾部注记行剔除后，行数/指纹均须
+        // 与 undo 时刻一致）。注记恒追加在尾，保留区间内的注记行是更早
+        // 历史的组成部分，两侧口径同含（push 侧指纹取 rows[..cut] 原样，
+        // 与此一致）。
         // 全量读同步阻塞 IO 直跑 tokio worker（非热路径
         // 不改变占住 worker 的机制），spawn_blocking 移出。
         let (rows, _total, _, _) = {
@@ -1206,7 +1308,15 @@ impl AgentLoop {
             .await
             .map_err(|e| format!("redo task join failed: {e}"))?
         };
-        if rows.len() != popped.entry().kept_count {
+        let kept_expected = popped.entry().kept_count;
+        let mut live_rows: Vec<serde_json::Value> =
+            rows.iter().take(kept_expected).cloned().collect();
+        for r in rows.iter().skip(kept_expected) {
+            if !crate::chat_log::row_is_rewind_note(r) {
+                live_rows.push(r.clone());
+            }
+        }
+        if live_rows.len() != kept_expected {
             let e = popped.consume(); // 陈旧作废（行数已变——回栈也永不可重做）
             return Err(format!(
                 "回退后产生了新消息，redo 已失效（期望 {} 行，实际 {} 行）",
@@ -1217,7 +1327,9 @@ impl AgentLoop {
         // 守卫 1b：行身份指纹——行数相同但内容已变
         // （clear 后重填到 kept_count 行等）也判陈旧。旧守卫只查行数，
         // 同数重填会放行并把 removed_rows verbatim 回填进无关对话。
-        if kept_rows_fingerprint(&rows) != popped.entry().kept_rows_hash {
+        // 口径 = 上方过滤后的 live_rows（与 push 侧 rows[..cut] 原样指纹
+        // 同含保留区间内的历史注记行）。
+        if kept_rows_fingerprint(&live_rows) != popped.entry().kept_rows_hash {
             popped.consume(); // 陈旧作废（内容已变——回栈也永不可重做）
             return Err("回退后会话内容已变化，redo 已失效（行数未变但内容不同）".to_string());
         }
@@ -1512,8 +1624,10 @@ impl AgentLoop {
             }
         }
 
-        // 2) 行回填（verbatim——原时间戳/标记原样回来）。
-        let mut all = rows;
+        // 2) 行回填（verbatim——原时间戳/标记原样回来）。用守卫同源的
+        // 过滤口径 live_rows——尾部注记行（本次撤销回退要抹掉的那条
+        // 「已回退…」注记）不回写，保留区间内的历史注记行原样保留。
+        let mut all = live_rows;
         all.extend(popped.entry().removed_rows.iter().cloned());
         let expected = all.len();
         let n = crate::chat_log::truncate_chat_log_rows(session_key, &all);
@@ -1585,29 +1699,77 @@ impl AgentLoop {
             );
         }
 
-        // 对称：redo force 强过的强恢复动作同 rewind
-        // 落审计链台账——覆盖 undo→redo 窗口内的外部漂移是高影响操作，
-        // warn! 日志轮转即失，Merkle append-only 审计链才是「留痕」的诚实
-        // 形态。回填写入成功后记账（文件恢复 + 回填都已生效，不为未发生的
-        // 恢复记账）；审计链未启用（默认关）= None，保留上方 warn 兜底可见性。
+        // 重做注记行 + 审计链扩面（2026-12-31，对称 rewind 批）：回填
+        // 写入成功后——①往 jsonl 追加 note_kind=rewind 注记（文本区分
+        // 「已撤销回退」），随后续 rewind 截断自然消亡（它在被恢复区间
+        // 之后；本函数内不再有重写，无「写了被吞」面）；②所有提交成功
+        // 的 redo 落 Merkle 审计链（此前只记 force 强过漂移预检的 redo
+        // ——覆盖 undo→redo 窗口内的外部漂移是高影响操作，tracing 日志
+        // 轮转即失，审计链才是「留痕」的诚实形态）。审计链未启用（默认
+        // 关）= None：force 分支保留 warn 兜底，常规分支 debug 兜底（
+        // 下方 info! + 会话注记行已承载可见性）。
+        // 计数只数真实消息行（与 rewind 注记同口径）：removed_rows 里
+        // VERBATIM 回填的旧注记行是记账不是对话，不灌水。
+        let redo_restored_rows = entry
+            .removed_rows
+            .iter()
+            .filter(|r| !crate::chat_log::row_is_rewind_note(r))
+            .count();
+        let mut note = format!(
+            "已撤销回退：恢复 {redo_restored_rows} 条消息；文件回滚：写 {} / 删 {}",
+            written.len(),
+            deleted.len()
+        );
+        for p in &written {
+            note.push_str(&format!("\n· 恢复 {p}"));
+        }
+        for p in &deleted {
+            note.push_str(&format!("\n· 删除 {p}"));
+        }
+        for (p, e) in &restore_failures {
+            note.push_str(&format!("\n· ⚠ 未恢复 {p}：{e}"));
+        }
         if forced {
-            #[cfg(feature = "security")]
-            if let Some(plugin) = self.security.security_plugin.as_ref() {
-                let recorded = plugin.append_direct_audit_event(
-                    "session.redo",
-                    "redo_rewind",
-                    "user",
-                    "wsapi",
-                    &format!("{session_key}#restored={}", entry.removed_rows.len()),
-                    "forced",
-                    &format!(
-                        "redo force 覆盖 {} 个回退窗口内外部漂移路径（forward_tree={:?}）",
-                        drifted.len(),
-                        entry.forward_tree
-                    ),
-                );
-                if recorded.is_none() {
+            note.push_str("\n（强制覆盖冲突预检）");
+        }
+        crate::chat_log::append_rewind_note(session_key, &note);
+        info!(
+            "[AgentLoop] redo 完成: session={session_key} 恢复 {redo_restored_rows} 行; 文件回滚 写 {} 删 {} 失败 {}; forced={forced}",
+            written.len(),
+            deleted.len(),
+            restore_failures.len()
+        );
+        #[cfg(feature = "security")]
+        if let Some(plugin) = self.security.security_plugin.as_ref() {
+            let decision = if forced { "forced" } else { "applied" };
+            let mut reason = format!(
+                "redo 提交：恢复 {} 行；文件回滚 写 {} 删 {} 失败 {}（forward_tree={:?}）",
+                redo_restored_rows,
+                written.len(),
+                deleted.len(),
+                restore_failures.len(),
+                entry.forward_tree
+            );
+            if forced {
+                reason.push_str(&format!(
+                    "；force 覆盖 {} 个回退窗口内外部漂移路径",
+                    drifted.len()
+                ));
+            }
+            let recorded = plugin.append_direct_audit_event(
+                "session.redo",
+                "redo_rewind",
+                "user",
+                "wsapi",
+                &format!("{session_key}#restored={redo_restored_rows}"),
+                decision,
+                &reason,
+            );
+            if recorded.is_none() {
+                if forced {
                     warn!("[AgentLoop] redo force 审计链未启用，仅日志留痕");
+                } else {
+                    debug!("[AgentLoop] redo 审计链未启用（默认关），已落会话注记行与日志");
                 }
             }
         }
@@ -1620,6 +1782,9 @@ impl AgentLoop {
         Ok(serde_json::json!({
             "session_key": session_key,
             "restored_count": entry.removed_rows.len(),
+            // 真实消息行数（过滤旧注记行；restored_count 保持 raw 是 wire
+            // 契约不动——additive 字段给 toast 用，同 removed_messages）。
+            "restored_messages": redo_restored_rows,
             "kept_count": entry.kept_count,
             "restore_turn": entry.restore_turn,
             "file_restore": file_restore,

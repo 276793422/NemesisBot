@@ -182,7 +182,10 @@ async fn handle_maintenance_undo_rewinds_last_turn() {
     assert!(reply.contains("只截断对话不回滚文件"), "got: {reply}");
 
     let (rows, total, _, _) = crate::chat_log::read_chat_log(&key, 10, None);
-    assert_eq!(total, 0, "上一轮（user+assistant）整轮截掉: {rows:?}");
+    assert_eq!(
+        total, 1,
+        "上一轮（user+assistant）整轮截掉，只剩回退注记行: {rows:?}"
+    );
 
     crate::chat_log::delete_chat_log(&key);
 }

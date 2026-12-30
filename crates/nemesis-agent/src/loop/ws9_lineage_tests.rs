@@ -137,7 +137,7 @@ async fn ws9_rewind_writes_last_rewind_meta() {
     // no-op 回退（末尾 assistant 行）：removed 0 = 无谱系事实。
     ws9_seed_turns(&key, 1);
     let (rows, total, _, _) = crate::chat_log::read_chat_log(&key, 100, None);
-    assert_eq!(total, 4);
+    assert_eq!(total, 5, "kept 2 + 回退注记行 + 新 2 行");
     let _ = rows;
     let out = al
         .rewind_to_message(&key, total - 1, false, None)

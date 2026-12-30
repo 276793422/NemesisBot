@@ -60,10 +60,173 @@ fn e3_redo_cancelled_unwind_keeps_entry_retryable() {
             1,
             "R7: aborted redo 把条目还栈（removed_rows 唯一副本不丢）"
         );
-        // 条目还在 → 重做成功：行回填恢复 4 行。
+        // 条目还在 → 重做成功：行回填恢复 4 行（+ redo 自身注记行）。
         let retry = al.redo_rewind(&key).await.unwrap();
         println!("E3 R7 cancelled redo retry={retry}");
-        assert_eq!(read_chat_log(&key, 100, None).1, 4, "redo 完成：行回填");
+        assert_eq!(
+            read_chat_log(&key, 100, None).1,
+            5,
+            "redo 完成：行回填 + 注记"
+        );
+        delete_chat_log(&key);
+    });
+}
+
+/// 回退注记行回归锁（2026-12-31 回退注记持久面批）：rewind 提交成功后落
+/// note_kind=rewind 注记行（toast 一闪即逝的持久对位面）——①注记行内容
+/// 带回退事实（撤掉条数）；②redo 守卫按过滤口径比对（注记行不算新消息，
+/// 撤销回退照常可用——旧行数守卫会把注记行判「产生了新消息」永久作废
+/// 条目）；③redo 成功后原 rewind 注记行消失、redo 自身落对称的「已撤销
+/// 回退」注记行，恢复行 VERBATIM 回来。
+#[test]
+fn e3_rewind_note_row_exempt_from_redo_guard_and_dropped_on_redo() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (al, key, _dir) = stage_two_turns("e3-rewind-note").await;
+        assert_eq!(read_chat_log(&key, 100, None).1, 4, "场景设定：两轮 4 行");
+
+        let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+        assert_eq!(out["redoable"], true, "{out}");
+
+        // 回退后：kept 行 + 恰 1 条注记行；注记行带 note_kind=rewind 且
+        // 内容带回退事实。
+        let kept = out["kept_count"].as_u64().unwrap() as usize;
+        let (rows, total, _, _) = read_chat_log(&key, 100, None);
+        assert_eq!(total, kept + 1, "回退应恰好落一条注记行：total={total}");
+        let note = rows.last().unwrap();
+        assert!(
+            crate::chat_log::row_is_rewind_note(note),
+            "尾行必须是 rewind 注记行：{note}"
+        );
+        let note_text = note["content"].as_str().unwrap();
+        assert!(
+            note_text.contains("已回退：撤掉"),
+            "注记内容带撤掉事实：{note_text}"
+        );
+
+        // 注记行在场 → redo 照常可用（守卫过滤口径），成功后：4 行回填 +
+        // redo 自身的「已撤销回退」注记行（redo 与 rewind 对称落注记）；
+        // 原 rewind 注记行不回填（不留撒谎的「已回退」注记）。
+        let redo = al.redo_rewind(&key).await.unwrap();
+        assert_eq!(redo["restored_count"], out["removed_count"], "{redo}");
+        let (rows2, total2, _, _) = read_chat_log(&key, 100, None);
+        assert_eq!(total2, 5, "redo 回填 4 行 + 1 条 redo 注记行");
+        assert_eq!(
+            rows2[3]["content"].as_str(),
+            Some("turn 2 a"),
+            "恢复行 VERBATIM 回来"
+        );
+        let redo_note = rows2.last().unwrap();
+        assert!(
+            crate::chat_log::row_is_rewind_note(redo_note),
+            "redo 注记行带 note_kind=rewind：{redo_note}"
+        );
+        assert!(
+            redo_note["content"]
+                .as_str()
+                .unwrap()
+                .contains("已撤销回退"),
+            "redo 注记带恢复事实：{redo_note}"
+        );
+        assert!(
+            rows2.iter().all(|r| {
+                r["content"]
+                    .as_str()
+                    .map(|c| !c.contains("已回退：撤掉"))
+                    .unwrap_or(true)
+            }),
+            "原 rewind 注记行随撤销消失"
+        );
+        delete_chat_log(&key);
+    });
+}
+
+/// 回退注记行不豁免真实新消息（2026-12-31 批对偶面）：undo 后注记行之外
+/// 又来了真对话行 → redo 仍诚实拒绝（过滤口径只豁免注记，不放水）。
+#[test]
+fn e3_rewind_note_filter_still_blocks_real_new_rows() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (al, key, _dir) = stage_two_turns("e3-rewind-note-real").await;
+        al.rewind_to_message(&key, 0, false, None).await.unwrap();
+        // 注记行（回退自身落的）+ 一条真实新消息。
+        crate::chat_log::append_chat_log(&key, "user", "undo 后的新消息");
+        let err = al.redo_rewind(&key).await.unwrap_err();
+        assert!(
+            err.contains("redo 已失效"),
+            "真实新消息必须照旧判陈旧：{err}"
+        );
+        delete_chat_log(&key);
+    });
+}
+
+/// 注记行不灌水计数（2026-12-31 批口径钉）：回退后的撤销最后一轮，移除
+/// 集合里混着旧注记行——raw 行数比真实消息多 1，注记与恢复计数都只数
+/// 真实消息行，不把记账行当消息；回执字段保持 raw 不动（wire 契约）。
+#[test]
+fn e3_rewind_note_count_excludes_note_rows() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (al, key, _dir) = stage_two_turns("e3-rewind-note-count").await;
+        let out1 = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+        let kept = out1["kept_count"].as_u64().unwrap() as usize;
+        let (rows, total, _, _) = read_chat_log(&key, 100, None);
+        assert_eq!(total, kept + 1, "第一次回退：kept 行 + 1 条注记");
+        assert!(crate::chat_log::row_is_rewind_note(rows.last().unwrap()));
+
+        // 第二次操作走撤销最后一轮：移除集合 = [kept 行…, 旧注记行]——
+        // raw 行数比真实消息多 1（记账行），注记/恢复计数都必须只数真实
+        // 消息行。
+        let out2 = al.undo_last_turn(&key).await.unwrap();
+        assert_eq!(out2["kept_count"], 0, "{out2}");
+        let removed_raw = out2["removed_count"].as_u64().unwrap() as usize;
+        assert_eq!(
+            removed_raw,
+            kept + 1,
+            "raw 移除数含旧注记行（kept 行 + 注记）"
+        );
+        let (rows, total, _, _) = read_chat_log(&key, 100, None);
+        assert_eq!(total, 1, "undo 落 1 条新注记");
+        let c = rows.last().unwrap()["content"].as_str().unwrap();
+        assert!(
+            c.contains(&format!("撤掉 {kept} 条消息")),
+            "注记计数不含旧注记行（raw={removed_raw}）：{c}"
+        );
+
+        // redo 照常可用：回填 [kept 行…, note1]（VERBATIM，含旧注记），
+        // 再落 redo 注记——恢复计数不含旧注记行。
+        let redo = al.redo_rewind(&key).await.unwrap();
+        assert_eq!(
+            redo["restored_count"], removed_raw,
+            "回执 restored_count 保持 raw"
+        );
+        let (rows2, total2, _, _) = read_chat_log(&key, 100, None);
+        assert_eq!(
+            total2,
+            removed_raw + 1,
+            "旧注记行 VERBATIM 回填 + redo 注记"
+        );
+        assert!(crate::chat_log::row_is_rewind_note(&rows2[kept]));
+        let redo_note = rows2.last().unwrap();
+        assert!(
+            redo_note["content"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("恢复 {kept} 条消息")),
+            "恢复计数不含旧注记行：{redo_note}"
+        );
         delete_chat_log(&key);
     });
 }
@@ -140,7 +303,7 @@ async fn review_nov02_original_rewind_commit_failure_keeps_checkpoint() {
         std::fs::read_to_string(dir.path().join("ws/code.txt")).unwrap(),
         "v2"
     );
-    assert_eq!(read_chat_log(&key, 100, None).1, 2);
+    assert_eq!(read_chat_log(&key, 100, None).1, 3, "kept 2 + 回退注记行");
     delete_chat_log(&key);
 }
 
@@ -175,7 +338,7 @@ async fn review_nov02_redo_file_failure_blocks_and_retains_retry_entry() {
         "失败清单非空: {result}"
     );
     assert_eq!(file, "v2", "文件保持回退态，未半途推进");
-    assert_eq!(rows, 2, "行回填未做（零推进）");
+    assert_eq!(rows, 3, "行回填未做（零推进）：kept 2 + 回退注记行");
     drop(lock);
     let retry = al.redo_rewind(&key).await.unwrap();
     println!("REVIEW redo_retry={retry}");
@@ -185,7 +348,11 @@ async fn review_nov02_redo_file_failure_blocks_and_retains_retry_entry() {
         "v3",
         "重试完成前向恢复"
     );
-    assert_eq!(read_chat_log(&key, 100, None).1, 4, "重试完成行回填");
+    assert_eq!(
+        read_chat_log(&key, 100, None).1,
+        5,
+        "重试完成行回填（+ redo 注记行）"
+    );
     delete_chat_log(&key);
 }
 
@@ -258,7 +425,11 @@ async fn review_nov02_redo_partial_restore_blocks_and_retry_exempts_self_drift()
         "code 已恢复到前向态"
     );
     assert!(side.exists(), "side 删除失败保持原状");
-    assert_eq!(read_chat_log(&key, 100, None).1, 2, "行回填未做（零推进）");
+    assert_eq!(
+        read_chat_log(&key, 100, None).1,
+        3,
+        "行回填未做（零推进）：kept 2 + 回退注记行"
+    );
     drop(lock);
 
     // 重试：冲突预检豁免 code.txt 的自恢复面（盘面上它是本操作自己写的
@@ -268,7 +439,7 @@ async fn review_nov02_redo_partial_restore_blocks_and_retry_exempts_self_drift()
     assert_eq!(retry["file_restore"], "applied", "{retry}");
     assert_eq!(std::fs::read_to_string(&code).unwrap(), "v3");
     assert!(!side.exists(), "重试完成 side 删除");
-    assert_eq!(read_chat_log(&key, 100, None).1, 4);
+    assert_eq!(read_chat_log(&key, 100, None).1, 5, "+ redo 注记行");
     delete_chat_log(&key);
 }
 
@@ -484,7 +655,7 @@ async fn e3_redo_json_carrier_restores_files_forward() {
     );
     assert_eq!(out["restored_files"]["written"][0], "code.txt", "{out}");
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 4, "行回填照常");
+    assert_eq!(total, 5, "行回填照常（+ redo 注记行）");
 
     delete_chat_log(&key);
 }
@@ -592,7 +763,7 @@ async fn e3_redo_json_carrier_drift_blocked_then_force_applies() {
         "force 前向覆盖到 undo 时刻实况"
     );
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 4, "行回填照常");
+    assert_eq!(total, 5, "行回填照常（+ redo 注记行）");
 
     delete_chat_log(&key);
 }
@@ -615,7 +786,7 @@ async fn e3_rewind_truncates_turn_aligned_and_restores_files() {
     );
 
     let (rows, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 2);
+    assert_eq!(total, 3, "kept 2 + 回退注记行");
     assert_eq!(rows[0]["content"], "turn 1 q");
     assert_eq!(rows[1]["content"], "turn 1 a");
 
@@ -678,7 +849,7 @@ async fn rewind_restore_failure_blocks_without_discarding_history() {
     assert_eq!(out["file_restore"], "applied", "{out}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "v2");
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 2, "重试后截断生效");
+    assert_eq!(total, 3, "重试后截断生效（kept 2 + 回退注记行）");
 
     delete_chat_log(&key);
 }
@@ -699,7 +870,7 @@ async fn e3_redo_restores_rows_and_honestly_skips_files() {
     assert!(out["file_restore_note"].is_string());
 
     let (rows, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 4, "行回填");
+    assert_eq!(total, 5, "行回填（+ redo 注记行）");
     // VERBATIM：时间戳与 checkpoint_turn 标记原样回来。
     assert_eq!(rows[0]["timestamp"], before[0]["timestamp"]);
     assert_eq!(rows[2]["checkpoint_turn"], serde_json::Value::from(2));
@@ -722,9 +893,9 @@ async fn e3_redo_rejects_after_new_activity() {
 
     let err = al.redo_rewind(&key).await.unwrap_err();
     assert!(err.contains("失效"), "{err}");
-    // 行数没被 redo 动过（截断态保持）。
+    // 行数没被 redo 动过（截断态保持：kept 2 + 注记 1 + 新消息 1）。
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 3);
+    assert_eq!(total, 4);
 
     delete_chat_log(&key);
 }
@@ -783,16 +954,16 @@ async fn redo_writeback_failure_restores_undo_entry_for_retry() {
     // 写回失败：诚实报错（不是 Ok 假成功）。
     let err = al.redo_rewind(&key).await.unwrap_err();
     assert!(err.contains("写回失败"), "{err}");
-    // jsonl 保留回退态（0 行写入，没有半截回填）。
+    // jsonl 保留回退态（0 行写入，没有半截回填；kept 2 + 回退注记行）。
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 2, "写回失败 = 会话保持回退态");
+    assert_eq!(total, 3, "写回失败 = 会话保持回退态");
 
     // 解锁重试：成功 = undo 条目仍在栈中（修复前这里「没有可重做」）。
     drop(lock);
     let out = al.redo_rewind(&key).await.unwrap();
     assert_eq!(out["restored_count"], 2, "{out}");
     let (rows, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 4, "重试回填生效");
+    assert_eq!(total, 5, "重试回填生效（+ redo 注记行）");
     assert_eq!(rows[2]["content"], "turn 2 q");
 
     delete_chat_log(&key);
@@ -854,7 +1025,7 @@ async fn e3_undo_last_turn_removes_last_turn_and_restores_files() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "v2");
 
     let (rows, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 2);
+    assert_eq!(total, 3, "kept 2 + 回退注记行");
     assert_eq!(rows[0]["content"], "turn 1 q");
     assert_eq!(rows[1]["content"], "turn 1 a");
 
@@ -875,10 +1046,10 @@ async fn e3_undo_last_turn_single_turn_cut_to_zero_and_redo() {
     // 第二笔：剩 turn 1 → cut=0 截到空，redoable 恒 true（removed 永不空）。
     let out = al.rewind_last_turn(&key).await.unwrap();
     assert_eq!(out["kept_count"], 0, "{out}");
-    assert_eq!(out["removed_count"], 2);
+    assert_eq!(out["removed_count"], 3, "raw 含第一笔回退注记行: {out}");
     assert_eq!(out["redoable"], true);
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 0, "会话截到空");
+    assert_eq!(total, 1, "会话截到空 + 本次回退注记行");
 
     // 空/无 user 行会话：诚实拒绝。
     let err = al.rewind_last_turn(&key).await.unwrap_err();
@@ -886,9 +1057,9 @@ async fn e3_undo_last_turn_single_turn_cut_to_zero_and_redo() {
 
     // redo LIFO：先回 turn 1（最后一笔 undo 的行）。
     let out = al.redo_rewind(&key).await.unwrap();
-    assert_eq!(out["restored_count"], 2, "{out}");
+    assert_eq!(out["restored_count"], 3, "raw 含随截移除的旧注记行: {out}");
     let (rows, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 2);
+    assert_eq!(total, 4, "3 行回填 + redo 注记行");
     assert_eq!(rows[0]["content"], "turn 1 q");
 
     delete_chat_log(&key);
@@ -998,7 +1169,7 @@ async fn e3_git_redo_restores_to_live_tree_including_last_turn() {
         "redo 恢复到实时树（含最后 turn 变更）， redo 后文件与对话一致: {out}"
     );
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 4, "行回填");
+    assert_eq!(total, 5, "行回填 + redo 注记行");
 
     delete_chat_log(&key);
 }
@@ -1111,7 +1282,7 @@ async fn e3_git_redo_of_unanchored_undo_never_touches_files() {
         "Added 路径不被 redo 物理删除: {out}"
     );
     let (_, total, _, _) = read_chat_log(&key_a, 100, None);
-    assert_eq!(total, 4, "对话行 verbatim 回填");
+    assert_eq!(total, 5, "对话行 verbatim 回填 + redo 注记行");
 
     delete_chat_log(&key_a);
     delete_chat_log(&key_b);
@@ -1194,7 +1365,7 @@ async fn r71_git_redo_not_blocked_by_other_session_turns() {
     assert_eq!(out["restored_count"], 2, "{out}");
     assert_eq!(out["file_restore"], "applied", "{out}");
     let (_, total, _, _) = read_chat_log(&key_a, 100, None);
-    assert_eq!(total, 4, "A 的行回填");
+    assert_eq!(total, 5, "A 的行回填 + redo 注记行");
     assert_eq!(
         std::fs::read_to_string(root.join("code.txt")).unwrap(),
         "v3",
@@ -1235,12 +1406,12 @@ async fn r71_git_redo_still_rejects_after_genuinely_new_turn() {
     // 条目保留：行保持截断态 + force 显式强过后 redo 仍可达（前向恢复到
     // undo 时刻实时树）。
     let (_, total, _, _) = read_chat_log(&key_a, 100, None);
-    assert_eq!(total, 2, "行保持截断态");
+    assert_eq!(total, 3, "行保持截断态 + 回退注记行");
     let out = al.redo_rewind_with_force(&key_a, true).await.unwrap();
     assert_eq!(out["restored_count"], 2, "{out}");
     assert_eq!(out["forced"], true, "{out}");
     let (_, total, _, _) = read_chat_log(&key_a, 100, None);
-    assert_eq!(total, 4, "force 强过后行回填");
+    assert_eq!(total, 5, "force 强过后行回填 + redo 注记行");
 
     delete_chat_log(&key_a);
     delete_chat_log(&key_b);
@@ -1297,7 +1468,7 @@ async fn e3_rewind_before_last_turn_drops_reply_keeps_question() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "v2");
 
     let (rows, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 2);
+    assert_eq!(total, 3, "kept 2 + 回退注记行");
     assert_eq!(rows[0]["content"], "turn 1 q");
     assert_eq!(rows[1]["content"], "turn 1 a");
 
@@ -1327,7 +1498,7 @@ async fn e3_rewind_before_mid_conversation_drops_question_and_later_turns() {
     );
 
     let (rows, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 2);
+    assert_eq!(total, 3, "kept 2 + 回退注记行");
     assert_eq!(rows[1]["content"], "turn 1 a");
 
     delete_chat_log(&key);
@@ -1352,13 +1523,13 @@ async fn e3_rewind_before_cut_zero_clears_all_and_redo_roundtrips() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "v1");
 
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 0, "会话截到空");
+    assert_eq!(total, 1, "会话截到空 + 回退注记行");
 
     // redo：空会话行数守卫（0 == kept_count）通过，整段回填。
     let out = al.redo_rewind(&key).await.unwrap();
     assert_eq!(out["restored_count"], 4, "{out}");
     let (rows, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 4);
+    assert_eq!(total, 5, "4 行回填 + redo 注记行");
     assert_eq!(rows[0]["content"], "turn 1 q");
     assert_eq!(rows[3]["content"], "turn 2 a");
 
@@ -1594,7 +1765,7 @@ async fn e3_rewind_last_turn_skips_steer_rows() {
     );
 
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 2, "turn 1 完整保留");
+    assert_eq!(total, 3, "turn 1 完整保留 + 回退注记行");
     delete_chat_log(&key);
 }
 
@@ -1648,7 +1819,7 @@ async fn e3_rewind_to_message_keeps_whole_steered_turn() {
     );
 
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 4);
+    assert_eq!(total, 5, "kept 4 + 回退注记行");
     delete_chat_log(&key);
 }
 
@@ -1703,7 +1874,7 @@ async fn e3_git_redo_conflict_blocks_external_drift_then_force_overrides() {
         "blocked 零副作用：外部改动不被碾掉"
     );
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 2, "blocked 不回填行");
+    assert_eq!(total, 3, "blocked 不回填行（截断态 2 行 + 回退注记行）");
 
     // 条目还栈回归锁：再次无 force 仍 blocked（不是「没有可重做的回退」）。
     let out = al.redo_rewind(&key).await.unwrap();
@@ -1723,7 +1894,7 @@ async fn e3_git_redo_conflict_blocks_external_drift_then_force_overrides() {
         "强过后覆盖外部改动"
     );
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 4, "force redo 行回填");
+    assert_eq!(total, 5, "force redo 行回填（4 行 + redo 注记行）");
 
     delete_chat_log(&key);
 }
@@ -1744,7 +1915,7 @@ async fn e3_git_redo_without_drift_reports_not_forced() {
     assert_eq!(out["drifted_paths"].as_array().unwrap().len(), 0);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "v3");
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 4);
+    assert_eq!(total, 5, "行回填 4 + redo 注记行");
 
     delete_chat_log(&key);
 }
@@ -1767,14 +1938,17 @@ async fn e3_json_redo_conflict_scan_unavailable_honest_skip() {
     assert_eq!(out["forced"], false, "{out}");
     assert_eq!(out["drifted_paths"].as_array().unwrap().len(), 0);
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 4, "JSON 形态行回填照常");
+    assert_eq!(total, 5, "JSON 形态行回填照常（+ redo 注记行）");
 }
 
 /// 对称：force redo 覆盖外部漂移与 force rewind 是
 /// 同级高影响强恢复动作，必须同款落 Merkle append-only 审计链——旧行为只
 /// 有 tracing warn（轮转即失，不算留痕），docstring 声称「审计留痕」实为
-/// 谎报。修复后链上落一条 session.redo/forced 事件（operation/decision/
-/// target 可回读，链校验通过）；无漂移直通的 redo 不产生假账。
+/// 谎报。2026-12-31 扩面后**所有提交成功的 rewind/redo 都落账**（此前只
+/// 记 force 强过），decision 区分 applied/forced：本测试全序列 = rewind
+/// applied → redo forced → rewind applied（BUG-20261112-110 skipped 臂，
+/// 行截断照常提交照常落账）→ redo applied，共 4 条；纯 no-op 回退（零移
+/// 除零文件面）不记账。
 #[cfg(feature = "security")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e3_redo_force_records_audit_chain_event() {
@@ -1797,7 +1971,7 @@ async fn e3_redo_force_records_audit_chain_event() {
     let al = al_mut;
     let chain = plugin.audit_chain().unwrap();
 
-    // rewind（无冲突不记账）→ 外部漂移 → force redo 强过 → 台账一条事件。
+    // rewind（applied，扩面后也记账）→ 外部漂移 → force redo 强过（forced）。
     let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
     assert_eq!(out["file_restore"], "applied", "{out}");
     std::fs::write(&file, "external").unwrap();
@@ -1805,10 +1979,27 @@ async fn e3_redo_force_records_audit_chain_event() {
     assert_eq!(out["forced"], true, "{out}");
     assert_eq!(out["restored_count"], 2, "{out}");
 
+    // 事件 0：rewind applied（tool_name=真实入口名）。
     let ev = chain
         .get_event(0)
         .expect("read")
-        .expect("force redo 覆盖外部漂移必须在审计链落一条事件");
+        .expect("提交成功的 rewind 必须在审计链落一条 applied 事件");
+    assert_eq!(ev.operation, "session.rewind");
+    assert_eq!(ev.tool_name, "rewind_to_message");
+    assert_eq!(ev.decision, "applied");
+    assert_eq!(ev.user, "user");
+    assert!(ev.target.contains(&key), "target 应含会话键: {}", ev.target);
+    assert!(
+        ev.reason.contains("rewind 提交：撤掉 2 行"),
+        "reason 应含真实消息行数计数: {}",
+        ev.reason
+    );
+
+    // 事件 1：force redo（forced，reason 含漂移面描述）。
+    let ev = chain
+        .get_event(1)
+        .expect("read")
+        .expect("force redo 覆盖外部漂移必须在审计链落一条 forced 事件");
     assert_eq!(ev.operation, "session.redo");
     assert_eq!(ev.tool_name, "redo_rewind");
     assert_eq!(ev.decision, "forced");
@@ -1819,9 +2010,8 @@ async fn e3_redo_force_records_audit_chain_event() {
         "reason 应含漂移面描述: {}",
         ev.reason
     );
-    assert!(chain.verify_range(0, 0).unwrap(), "链校验");
+    assert!(chain.verify_range(0, 1).unwrap(), "链校验");
 
-    // 无漂移直通的 redo（再撤再重做）不产生假账（链仍只有 1 条）。
     // BUG-20261112-110：第二次 rewind 落在 redo 过的区间——checkpoint 条目
     // 已随第一次 rewind 退役且 redo 不重建索引，文件恢复诚实 skipped（旧行为
     // 静默 no-op 却盖 applied 戳）；行截断与 redoable 照常。
@@ -1834,9 +2024,25 @@ async fn e3_redo_force_records_audit_chain_event() {
             .contains("退役"),
         "{out}"
     );
+
+    // 无漂移直通的 redo：applied 记账（扩面后提交成功即落账，decision 区
+    // 分——不是「无 force 不记账」的旧口径）。
     let out = al.redo_rewind(&key).await.unwrap();
     assert_eq!(out["forced"], false, "{out}");
-    assert_eq!(chain.total_event_count(), 1, "无漂移不得记账");
+    assert_eq!(chain.total_event_count(), 4, "全序列 4 条事件");
+    let ev = chain
+        .get_event(2)
+        .expect("read")
+        .expect("skipped 臂 rewind 行截断照常提交，applied 落账");
+    assert_eq!(ev.operation, "session.rewind");
+    assert_eq!(ev.decision, "applied");
+    let ev = chain
+        .get_event(3)
+        .expect("read")
+        .expect("redo applied 落账");
+    assert_eq!(ev.operation, "session.redo");
+    assert_eq!(ev.decision, "applied");
+    assert!(chain.verify_range(0, 3).unwrap(), "全链校验");
 
     delete_chat_log(&key);
 }
@@ -1975,7 +2181,10 @@ async fn gc_enabled_rewind_forward_tree_survives_inline_gc_for_redo() {
         "redo 恢复到实时树（含最后 turn 变更）"
     );
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 6, "行回填（保留 4 + 回填 2 = 原始全长）");
+    assert_eq!(
+        total, 7,
+        "行回填（保留 4 + 回填 2 + redo 注记行 = 原始全长 +1）"
+    );
 
     delete_chat_log(&key);
 }
@@ -2033,7 +2242,7 @@ async fn gc040_redo_pop_window_trees_survive_gc_between_pop_and_restore() {
         "redo 前向恢复到 undo 时刻实时树"
     );
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 6, "行回填（保留 4 + 回填 2）");
+    assert_eq!(total, 7, "行回填（保留 4 + 回填 2 + redo 注记行）");
 
     delete_chat_log(&key);
 }
@@ -2104,8 +2313,8 @@ async fn rewind_anchor_relocates_drifted_index() {
     assert_eq!(anchored["kept_count"].as_u64().unwrap(), 2);
     assert_eq!(
         read_chat_log(&key, usize::MAX, None).1,
-        2,
-        "turn 2 起全移除后剩 turn 1 两行"
+        3,
+        "turn 2 起全移除后剩 turn 1 两行 + 回退注记行"
     );
 
     // 不带锚 + 漂移 index=3：行 3 是 assistant（"turn 2 a"）→ role 校验
@@ -2158,8 +2367,8 @@ async fn redo_backfill_records_ledger_append() {
     let s1 = verify();
     assert_eq!(
         (s1.events, s1.appends, s1.truncates, s1.rows_total),
-        (5, 4, 1, 6),
-        "truncate 带被删 2 行全文入账: {s1:?}"
+        (6, 5, 1, 7),
+        "truncate 带被删 2 行全文入账 + 回退注记行 append: {s1:?}"
     );
 
     let redo = al.redo_rewind(&key).await.unwrap();
@@ -2167,23 +2376,32 @@ async fn redo_backfill_records_ledger_append() {
     let s2 = verify();
     assert_eq!(
         (s2.events, s2.appends, s2.truncates, s2.rows_total),
-        (6, 5, 1, 8),
-        "redo 回填补 1 条 append 事件（2 行 sha-only）: {s2:?}"
+        (9, 7, 2, 11),
+        "redo 三事件：rewrite（摘尾部回退注记行，1 行全文）+ 回填补 1 条 \
+         append（2 行 sha-only）+ redo 注记行 append（1 行）: {s2:?}"
     );
 
-    // 末事件形态：op=append、2 行、不带全文（行已回 chat_log 本体）。
+    // 末两事件形态：倒数第二 = op=append、2 行、不带全文（行已回 chat_log
+    // 本体）；末 = redo 注记行 append（1 行 sha-only）。
     let path = crate::event_ledger::ledger_path(&key);
     let raw = std::fs::read_to_string(&path).unwrap();
-    let last: serde_json::Value = raw.lines().last().unwrap().parse().unwrap();
-    assert_eq!(last["op"], "append");
-    assert_eq!(last["rows"].as_array().unwrap().len(), 2);
-    assert!(last["rows"][0].get("content").is_none(), "sha-only: {last}");
+    let lines: Vec<&str> = raw.lines().collect();
+    let backfill: serde_json::Value = lines[lines.len() - 2].parse().unwrap();
+    assert_eq!(backfill["op"], "append");
+    assert_eq!(backfill["rows"].as_array().unwrap().len(), 2);
     assert!(
-        !last["rows"][0]["content_sha256"]
+        backfill["rows"][0].get("content").is_none(),
+        "sha-only: {backfill}"
+    );
+    assert!(
+        !backfill["rows"][0]["content_sha256"]
             .as_str()
             .unwrap()
             .is_empty()
     );
+    let last: serde_json::Value = lines.last().unwrap().parse().unwrap();
+    assert_eq!(last["op"], "append");
+    assert_eq!(last["rows"].as_array().unwrap().len(), 1, "redo 注记行");
     delete_chat_log(&key);
 }
 
@@ -2242,13 +2460,17 @@ async fn e3_rewind_partial_retired_window_honest_partial_receipt() {
     assert_eq!(r1["file_restore"], "applied", "首回退全量恢复: {r1}");
     assert_eq!(std::fs::read_to_string(&a_abs).unwrap(), "v1");
     assert_eq!(std::fs::read_to_string(&b_abs).unwrap(), "v1");
-    assert_eq!(read_chat_log(&key, 100, None).1, 4);
+    assert_eq!(
+        read_chat_log(&key, 100, None).1,
+        5,
+        "截 T3 后 4 行 + 回退注记行"
+    );
     // redo：行回填 + 前向恢复 a=v2（封印仍退役）。
     let rd1 = al.redo_rewind(&key).await.unwrap();
     assert_eq!(rd1["file_restore"], "applied", "{rd1}");
     assert_eq!(std::fs::read_to_string(&a_abs).unwrap(), "v2");
     assert_eq!(std::fs::read_to_string(&b_abs).unwrap(), "v1");
-    assert_eq!(read_chat_log(&key, 100, None).1, 6);
+    assert_eq!(read_chat_log(&key, 100, None).1, 7, "回填 2 + redo 注记行");
 
     // R2：截 T2+T3（index 1）——窗口内 T2 条目存活、T3 封印已退役：b 回滚、
     // a 无基线。修复前「applied」谎称全量（a 留 v2）；修复后 partial 点名。
@@ -2273,13 +2495,21 @@ async fn e3_rewind_partial_retired_window_honest_partial_receipt() {
         "a 无基线不可回滚（保持 redo 后实况，诚实不谎称已恢复）"
     );
     assert!(!b_abs.exists(), "b 有存活条目照常回滚");
-    assert_eq!(read_chat_log(&key, 100, None).1, 2, "截断照常生效");
+    assert_eq!(
+        read_chat_log(&key, 100, None).1,
+        3,
+        "截断照常生效（保留 2 行 + 回退注记行）"
+    );
 
     // 二次 redo：整窗前向恢复（含退役路径 a）——undo 载体不受退役影响。
     let rd2 = al.redo_rewind(&key).await.unwrap();
     assert_eq!(rd2["file_restore"], "applied", "{rd2}");
     assert_eq!(std::fs::read_to_string(&a_abs).unwrap(), "v2");
     assert_eq!(std::fs::read_to_string(&b_abs).unwrap(), "v1");
-    assert_eq!(read_chat_log(&key, 100, None).1, 6);
+    assert_eq!(
+        read_chat_log(&key, 100, None).1,
+        8,
+        "保留 2 + 回填 5（4 行 + rd1 注记行 verbatim）+ redo 注记行"
+    );
     delete_chat_log(&key);
 }

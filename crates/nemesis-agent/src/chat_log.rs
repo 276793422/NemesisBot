@@ -420,6 +420,42 @@ pub fn append_mid_reply_note(session_key: &str, content: &str) {
     );
 }
 
+/// 回退/重做注记追加入口（2026-12-31 回退注记持久面批）：system 行 +
+/// `"note_kind": "rewind"` 标记。rewind/redo 机体在截断/回填提交成功后
+/// 落盘——toast 一闪即逝的持久对位面（用户裁决方案 A）：撤掉/恢复多少
+/// 消息、文件回滚写删明细、失败项、强制标志，随历史重载/回退后
+/// resyncFromLog/撤销回退后 resyncFromLog 三路自然到场，刷新一致。追加
+/// 恒发生在该函数内重写完成之后（不再有后续整文件重写，无「写了被吞」
+/// 面）；redo 机体按 [`row_is_rewind_note`] 过滤口径比对与回写——撤销
+/// 回退时本行随回退区间一并消失，且不触发 redo 陈旧性守卫（它不是新
+/// 对话消息）。
+pub fn append_rewind_note(session_key: &str, content: &str) {
+    write_chat_entry(
+        session_key,
+        "system",
+        content,
+        None,
+        None,
+        None,
+        &[],
+        &[],
+        &[],
+        None,
+        None,
+        false,
+        None,
+        None,
+        Some("rewind"),
+        None,
+    );
+}
+
+/// 该 jsonl 行是否为回退注记行（`note_kind=rewind`）。redo 机体守卫/回写
+/// 的过滤口径单点（读侧宽容：缺键/非串 = false）。
+pub fn row_is_rewind_note(entry: &serde_json::Value) -> bool {
+    entry.get("note_kind").and_then(|v| v.as_str()) == Some("rewind")
+}
+
 /// Write core shared by all append variants (single source of truth for the
 /// jsonl entry shape). `images` non-empty → extra `"images"` array field.
 /// `file_changes` non-empty → extra `"file_changes"` array field.

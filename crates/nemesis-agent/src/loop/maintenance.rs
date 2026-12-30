@@ -136,7 +136,13 @@ impl AgentLoop {
             },
             SessionMaintenance::Undo => match self.rewind_last_turn(session_key).await {
                 Ok(v) => {
-                    let removed = v["removed_count"].as_u64().unwrap_or(0);
+                    // 真实消息行数（removed_messages）优先——raw
+                    // removed_count 在「回退→重问→再回退」常见流里混着旧
+                    // 注记行会灌水；老后端无此字段时回落 raw（wire 兼容）。
+                    let removed = v["removed_messages"]
+                        .as_u64()
+                        .or_else(|| v["removed_count"].as_u64())
+                        .unwrap_or(0);
                     let mut s = format!("✓ 已撤销上一轮：移除 {removed} 条消息");
                     match v["file_restore"].as_str() {
                         Some("applied") => {

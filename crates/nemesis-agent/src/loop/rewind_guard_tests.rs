@@ -196,7 +196,7 @@ async fn r840_rewind_force_overrides_idle_period_external_file() {
     assert!(!ws.join("external.txt").exists(), "force 强过后删除生效");
     assert_eq!(std::fs::read_to_string(ws.join("code.txt")).unwrap(), "v2");
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 2, "截断正常推进");
+    assert_eq!(total, 3, "截断正常推进（2 行 + 回退注记行）");
 
     delete_chat_log(&key);
 }
@@ -224,7 +224,7 @@ async fn r840_redo_forward_restore_total_failure_blocks_and_retains_entry() {
     assert_eq!(out["reason"], "restore_failed");
     assert_eq!(out["file_restore"], "failed", "{out}");
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 2, "行回填未做（零推进）");
+    assert_eq!(total, 3, "行回填未做（零推进；截断态 2 + 回退注记行）");
     assert_eq!(
         std::fs::read_to_string(ws.join("code.txt")).unwrap(),
         "v2",
@@ -346,7 +346,7 @@ async fn r840_redo_survives_other_session_zero_disk_change_begin() {
     assert_eq!(out["restored_count"], 2, "{out}");
     assert_eq!(out["file_restore"], "applied", "{out}");
     let (_, total, _, _) = read_chat_log(&key_a, 100, None);
-    assert_eq!(total, 4, "行回填");
+    assert_eq!(total, 5, "行回填（4 + redo 注记行）");
     assert_eq!(
         std::fs::read_to_string(root.join("code.txt")).unwrap(),
         "v3",
@@ -467,7 +467,7 @@ async fn r840_rewind_after_redo_honest_skipped_receipt() {
     );
     // 对话截断照常生效（2b 截断与文件恢复解耦）。
     let rows = crate::chat_log::read_chat_log(&key, usize::MAX, None).1;
-    assert_eq!(rows, 2, "第二次 rewind 行截断照常");
+    assert_eq!(rows, 3, "第二次 rewind 行截断照常（保留 2 + 回退注记行）");
 }
 
 // BUG-20261112-122 回归锁：gc 在途保护集引用计数语义。
@@ -624,12 +624,13 @@ async fn r882_rewind_redo_earlier_window_no_false_conflict() {
     );
     assert_eq!(std::fs::read_to_string(ws.join("code.txt")).unwrap(), "v1");
 
-    // 4) 闭环：redo-2 消费第 3 步的 undo 条目——盘面回 v3、行数回 4。
+    // 4) 闭环：redo-2 消费第 3 步的 undo 条目——盘面回 v3、行数回 6
+    //    （4 行对话 + 第 3 步回退注记行 verbatim 回填 + redo-2 注记行）。
     let out = al.redo_rewind(&key).await.unwrap();
     assert_ne!(out["blocked"], true, "{out}");
     assert_eq!(std::fs::read_to_string(ws.join("code.txt")).unwrap(), "v3");
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 4, "redo-2 必须把 4 行对话原样回填");
+    assert_eq!(total, 6, "redo-2 必须把 4 行对话原样回填");
 
     delete_chat_log(&key);
 }
@@ -663,7 +664,7 @@ async fn r882_rewind_redo_earlier_window_json_form() {
     assert_ne!(out["blocked"], true, "{out}");
     assert_eq!(std::fs::read_to_string(ws.join("code.txt")).unwrap(), "v3");
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 4);
+    assert_eq!(total, 6, "4 行对话 + 步骤 3 注记行回填 + redo 注记行");
 
     delete_chat_log(&key);
 }
@@ -708,7 +709,7 @@ async fn r882_voucher_does_not_mask_real_external_drift() {
         "被拒回退不得动盘面"
     );
     let (_, total, _, _) = read_chat_log(&key, 100, None);
-    assert_eq!(total, 4);
+    assert_eq!(total, 5, "4 行对话 + redo 注记行（被拒回退零副作用）");
 
     delete_chat_log(&key);
 }

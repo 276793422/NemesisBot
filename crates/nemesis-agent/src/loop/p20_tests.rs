@@ -190,7 +190,11 @@ async fn p20_rewind_force_overrides_and_redo_roundtrip_works() {
     // 诚实语义：redo 恢复的是 undo 时刻实况，不是理想态）。
     let out = al.redo_rewind(&key).await.unwrap();
     assert_eq!(out["restored_count"], 2, "{out}");
-    assert_eq!(read_chat_log(&key, 100, None).1, 4, "行回填");
+    assert_eq!(
+        read_chat_log(&key, 100, None).1,
+        5,
+        "行回填（4 + redo 注记行）"
+    );
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
         "v4-external",

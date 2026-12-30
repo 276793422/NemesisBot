@@ -281,6 +281,8 @@ function routeRequest(body0) {
   if (text.includes('E2E_WF_GEN')) return 'wf_create'
   // 幻影通告复现阶段 1（新 turn，marker 在场）：background_start 起短命任务。
   if (text.includes('E2E_PHANTOM_BG')) return 'phantom_bg'
+  // write_file 工具臂（2026-12-30 rewind toast e2e）：真实文件写轮。
+  if (text.includes('E2E_TOOL_WRITE')) return 'write_tool'
   if (text.includes('E2E_TOOL_EXEC')) return 'exec_tool'
   // message 中途回复首臂（2026-12-07 接线批）：EMPTY 判先（子串包含）。
   if (text.includes('E2E_TOOL_MESSAGE_EMPTY')) return 'message_tool'
@@ -375,6 +377,38 @@ function messagePayload(route, body) {
         },
       ],
       usage: { prompt_tokens: 800, completion_tokens: 60, total_tokens: 860 },
+    }
+  }
+  // write_file 工具臂（2026-12-30 rewind toast e2e）：真实文件写轮——
+  // checkpoint 声明面 + JSON 快照全链路，供回退逐文件计数断言
+  // （「文件回滚：写 X / 删 Y」）。工具结果回来 → 通用 final 直答。
+  if (route === 'write_tool') {
+    return {
+      ...base,
+      choices: [
+        {
+          index: 0,
+          message: {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+              {
+                id: 'call_mock_write_file',
+                type: 'function',
+                function: {
+                  name: 'write_file',
+                  arguments: JSON.stringify({
+                    path: 'e2e-rewind-target.txt',
+                    content: 'E2E_REWIND_TOAST_TARGET：回退逐文件计数验证目标文件。\n',
+                  }),
+                },
+              },
+            ],
+          },
+          finish_reason: 'tool_calls',
+        },
+      ],
+      usage: { prompt_tokens: 300, completion_tokens: 40, total_tokens: 340 },
     }
   }
   // 回显臂（markdown-link-boundary e2e）：marker 之后的内容原样回显。

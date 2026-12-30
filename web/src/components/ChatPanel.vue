@@ -901,6 +901,16 @@ function isMidReplyNote(msg: ChatMessage): boolean {
   return msg.noteKind === 'mid_reply'
 }
 
+/** 回退注记条谓词（2026-12-31 toast 持久对位面批）：rewind/redo 机体提交
+ *  成功后后端落盘 note_kind=rewind system 行——撤掉/恢复多少消息、文件
+ *  回滚写删逐文件明细、失败项、强制标志。历史行/回退后 resyncFromLog/
+ *  撤销回退后 resyncFromLog 三路同源（后端落盘 → 读侧映射 noteKind 直通，
+ *  无实时帧）。常显细条不折叠——它就是给「回退动了什么」的长久可见面。
+ *  撤销回退时后端 redo 机体把本行随回退区间一并截掉（守卫注记过滤口径）。 */
+function isRewindNote(msg: ChatMessage): boolean {
+  return msg.noteKind === 'rewind'
+}
+
 // --- 系统通知条（2026-11-16 系统注入消息渲染成用户气泡 BUG）-------------
 // role=user 的内部注入行渲染为折叠单行通知条而非用户气泡——通知轮是真实
 // 轮次（agent 会回复），行照常占行号锚/可 rewind，只是展示形态区分于真人
@@ -970,7 +980,7 @@ function systemNoticeFamily(msg: ChatMessage): 'instruction' | 'notice' {
  *  细条（头像没出现 = 还在跑；头像出现 = 答案到了），与 live 占位行（无
  *  头像）同一语义。 */
 function isProcessRow(msg: ChatMessage): boolean {
-  return isCompactNote(msg) || isRateLimitNote(msg) || isBusyReceiptNote(msg) || isSteerInjectNote(msg) || isBgNoticeNote(msg) || isMidReplyNote(msg) || isSystemNotice(msg)
+  return isCompactNote(msg) || isRateLimitNote(msg) || isBusyReceiptNote(msg) || isSteerInjectNote(msg) || isBgNoticeNote(msg) || isMidReplyNote(msg) || isRewindNote(msg) || isSystemNotice(msg)
 }
 
 /** 压缩进行中（实时态）：驱动 context 进度条流光特效（2026-11-09 用户点名——
@@ -2213,7 +2223,11 @@ function resyncFromLog(): Promise<void> {
 }
 
 function rewindToastSummary(resp: any) {
-  const parts: string[] = [`撤掉 ${resp?.removed_count ?? 0} 条消息`]
+  // 真实消息行数优先（removed_messages=后端过滤旧回退注记行后的口径）；
+  // 老后端无此字段回落 raw removed_count（wire 兼容）。
+  const parts: string[] = [
+    `撤掉 ${resp?.removed_messages ?? resp?.removed_count ?? 0} 条消息`,
+  ]
   if (resp?.file_restore === 'applied') {
     // 文件清单在嵌套 restored_files 下（rewind/redo 同构），不是顶层
     // written/deleted——顶层读取恒 undefined → toast 恒显示「写 0 / 删 0」
@@ -2331,9 +2345,12 @@ async function rewindToTurnStart(msg: ChatMessage): Promise<RegenPlan | null> {
 }
 
 /** 非末轮回退确认：本轮之后还有行 = 其后对话一并移除（回退是前缀截断，
- *  中间轮点击任何回退按钮都会带走后面所有轮——把既有语义显式化）。 */
+ *  中间轮点击任何回退按钮都会带走后面所有轮——把既有语义显式化）。回退注
+ *  记行不算「对话」——回退后尾部的 system 注记行不得触发假确认。 */
 function confirmIfTurnsFollow(turnEnd: number): boolean {
-  const hasLater = chatStore.messages.some((m) => (m.rowIndex ?? -1) > turnEnd)
+  const hasLater = chatStore.messages.some(
+    (m) => (m.rowIndex ?? -1) > turnEnd && !isRewindNote(m),
+  )
   return !hasLater || window.confirm('该轮之后还有对话，将一并移除（文件改动回滚）。继续？')
 }
 
@@ -2384,7 +2401,10 @@ watch(effectiveSid, () => {
 })
 
 function redoToastSummary(resp: any) {
-  const parts: string[] = [`恢复 ${resp?.restored_count ?? 0} 条消息`]
+  // 真实消息行数优先（restored_messages=过滤旧注记行）；老后端回落 raw。
+  const parts: string[] = [
+    `恢复 ${resp?.restored_messages ?? resp?.restored_count ?? 0} 条消息`,
+  ]
   if (resp?.file_restore === 'applied') {
     parts.push(
       `文件前向：写 ${resp?.restored_files?.written?.length ?? 0} / 删 ${resp?.restored_files?.deleted?.length ?? 0}`,
@@ -4449,6 +4469,16 @@ onUnmounted(() => {
             <span class="compact-note-glyph" aria-hidden="true">🔔</span>
             <span class="compact-note-label">{{ compactNoteLabel(msg).replace(/^🔔\s*/, '') }}</span>
           </div>
+          <!-- 回退注记条（2026-12-31 toast 持久对位面）：rewind/redo 机体提交
+               成功后后端落盘 note_kind=rewind system 行，随历史重载/回退后
+               resync/撤销回退后 resync 三路自然到场，刷新一致。常显细条
+               （不折叠——折叠就失去「长久可见」的存在意义），多行文本原样
+               展示（恢复/删除明细逐行），左侧绿系竖条呼应回退成功 toast。
+               撤销回退时后端把本行随回退区间一并截掉。 -->
+          <div v-else-if="isRewindNote(msg)" class="rewind-note" :title="msg.content">
+            <span class="rewind-note-glyph" aria-hidden="true">↩</span>
+            <span class="rewind-note-text">{{ msg.content }}</span>
+          </div>
           <!-- 内部注入行通知条（2026-11-16 系统注入消息渲染成用户气泡 BUG；
                2026-11-21 msg_class A2 kind-aware）：role=user 的内部注入行
                （Notice 通告四族 + Instruction 指令四族 + 旧章兼容行）渲染
@@ -5894,6 +5924,36 @@ onUnmounted(() => {
 }
 .compact-note.busy-receipt-note:hover {
   filter: none;
+}
+
+/* 回退注记条（2026-12-31 toast 持久对位面）：note_kind=rewind system 行
+   常显细条——多行文本原样展示（恢复/删除明细逐行，white-space: pre-line），
+   左侧绿系竖条 + 绿底呼应回退成功 toast（这是成功回执的持久形态，不是
+   折叠过程徽标）。全文常显无展开交互；文本可选（用户要的就是能看的信息
+   面）。 */
+.rewind-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  max-width: min(720px, 100%);
+  margin: 2px 0;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border-left: 3px solid var(--success);
+  background: var(--success-bg);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  white-space: pre-line;
+  word-break: break-all;
+  user-select: text;
+}
+.rewind-note-glyph {
+  flex: none;
+  font-size: 12px;
+}
+.rewind-note-text {
+  min-width: 0;
 }
 
 /* ===== 内部注入行通知条（2026-11-16 系统注入消息渲染成用户气泡 BUG；

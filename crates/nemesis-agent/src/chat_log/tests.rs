@@ -87,6 +87,41 @@ fn test_is_projected_chat_row() {
     assert!(!is_projected_chat_row("system", "prompt"));
 }
 
+/// 回退注记行 round-trip + 谓词三态（2026-12-31 回退注记持久面批）：
+/// system 角色 + note_kind=rewind 标记；读侧谓词对注记行 true、普通行/缺键
+/// 行 false（宽容：缺键不炸）。
+#[test]
+fn test_append_rewind_note_round_trip() {
+    let key = "test:rewind-note:roundtrip";
+    delete_chat_log(key);
+
+    // 谓词三态：普通行 false。
+    append_chat_log(key, "user", "hello");
+    let (rows, total, _, _) = read_chat_log(key, 10, None);
+    assert_eq!(total, 1);
+    assert!(!row_is_rewind_note(&rows[0]));
+
+    // 注记行：system + note_kind=rewind，content 直通；谓词 true。
+    append_rewind_note(key, "已回退：撤掉 2 条消息；文件回滚：写 1 / 删 0");
+    let (rows, total, _, _) = read_chat_log(key, 10, None);
+    assert_eq!(total, 2);
+    let note = rows.last().unwrap();
+    assert!(row_is_rewind_note(note), "注记行谓词必须命中: {note}");
+    assert_eq!(note["role"].as_str(), Some("system"));
+    assert_eq!(
+        note["content"].as_str(),
+        Some("已回退：撤掉 2 条消息；文件回滚：写 1 / 删 0")
+    );
+    assert!(note.get("model").is_none());
+
+    // 构造缺 note_kind 键的行（旧格式宽容）：谓词 false 不炸。
+    append_chat_log(key, "system", "plain system row");
+    let (rows, _, _, _) = read_chat_log(key, 10, None);
+    assert!(!row_is_rewind_note(rows.last().unwrap()));
+
+    delete_chat_log(key);
+}
+
 // 2026-08-25: delete_chat_log must also remove the title meta sidecar
 // (orphan-file fix); clear_chat_log must KEEP it (title survives a clear).
 #[test]
