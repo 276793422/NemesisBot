@@ -5,7 +5,11 @@ fn read_security_raw_tolerates_bom_prefixed_config() {
     // BUG-20261221-028 回归锁：BOM 前缀 config.json 的显式
     // security.enabled=false 必须生效（裸读时代 → None → resolver 落默认
     // true = 安全组件被静默重开）。
-    let dir = tempfile::TempDir::new().unwrap();
+    // 夹具锚 target/tmp（BUG-20261231-002）：本文件同族的其余用例早已迁
+    // test_tempdir，此件是 12-21 补锁时的漏网裸 tempfile——CI Windows 宿主
+    // VM 清扫 %TEMP% 时 TempDir::new() 当场撞 Os code 3（19-12-30 CI
+    // shard 6 单红实证），弹性夹具同病同治。
+    let dir = test_tempdir();
     let path = dir.path().join("config.json");
     std::fs::write(
         &path,
