@@ -4,7 +4,12 @@ use super::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillsConfig {
-    #[serde(default)]
+    /// 技能子系统总开关（BUG-20261230-011 接线；默认 true 与出厂模板收敛，
+    /// 显式 false = 技能族不装配——消费走 [`crate::resolve_skills_enabled`]）。
+    // 注意字段级 serde 缺省必须命名函数：裸 `#[serde(default)]` 走
+    // bool::default()=false，会与手写 Default 臂分叉（defaults_consistency
+    // 一致性网钉死此合同）。
+    #[serde(default = "default_skills_enabled")]
     pub enabled: bool,
     /// Whether `skill_manage` writes require interactive approval (default false).
     #[serde(default)]
@@ -28,7 +33,11 @@ pub struct SkillsConfig {
 impl Default for SkillsConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            // BUG-20261230-011：enabled 从 false 翻 true（出厂模板
+            // config.default.json 写 true、Dashboard configSchema 暴露开关、
+            // 修复前零消费点；翻 true 后 serde 缺键臂与 Default 臂同源收敛，
+            // 同 BUG-20261221-029 GitHubSourceConfig 先例）。
+            enabled: true,
             manage_approval: false,
             allow_unsigned: default_skills_allow_unsigned(),
             install_approval: default_skills_install_approval(),
@@ -36,6 +45,10 @@ impl Default for SkillsConfig {
             min_age_policy: default_skills_min_age_policy(),
         }
     }
+}
+
+fn default_skills_enabled() -> bool {
+    true
 }
 
 fn default_skills_allow_unsigned() -> bool {

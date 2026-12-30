@@ -1647,8 +1647,31 @@ fn test_memory_flag_config_default() {
 
 #[test]
 fn test_skills_config_default() {
+    // BUG-20261230-011：出厂模板写 true、接线后缺省臂收敛 true（此前
+    // Default false 是幻影键时代的缺陷钉——键零消费点，钉的是缺陷不是契约）。
     let cfg = SkillsConfig::default();
+    assert!(cfg.enabled);
+    // serde 缺键臂与 Default 臂同源（BUG-20261221-029 双默认对齐纪律）。
+    let cfg: SkillsConfig = serde_json::from_str("{}").unwrap();
+    assert!(cfg.enabled);
+    let cfg: SkillsConfig = serde_json::from_str(r#"{"enabled": false}"#).unwrap();
     assert!(!cfg.enabled);
+}
+
+#[test]
+fn test_resolve_skills_enabled_tri_state() {
+    // BUG-20261230-011：resolver 三态 + 两臂同源（段缺席=Default 臂=true；
+    // 显式 false=唯一关断形态）。生产消费点一律走 resolver，不散读字段。
+    let cfg = Config::default();
+    assert!(resolve_skills_enabled(&cfg)); // 段缺席（Config 默认无 skills 段）
+    let cfg: Config = serde_json::from_str("{}").unwrap();
+    assert!(resolve_skills_enabled(&cfg)); // 全空 config
+    let cfg: Config = serde_json::from_str(r#"{"skills": {}}"#).unwrap();
+    assert!(resolve_skills_enabled(&cfg)); // 段在场键缺席 = serde 缺省臂
+    let cfg: Config = serde_json::from_str(r#"{"skills": {"enabled": true}}"#).unwrap();
+    assert!(resolve_skills_enabled(&cfg));
+    let cfg: Config = serde_json::from_str(r#"{"skills": {"enabled": false}}"#).unwrap();
+    assert!(!resolve_skills_enabled(&cfg)); // 显式 false
 }
 
 #[test]

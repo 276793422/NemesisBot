@@ -1463,71 +1463,88 @@ impl GatewayCtx {
             std::sync::Arc<nemesis_memory::manager::MemoryManager>,
         > = None;
 
-        let skills_loader_arc: Option<std::sync::Arc<nemesis_skills::loader::SkillsLoader>> = {
-            let workspace_str = home.join("workspace").to_string_lossy().to_string();
-            let global_skills_str = home
-                .join("workspace")
-                .join("skills")
-                .to_string_lossy()
-                .to_string();
-            let loader =
-                nemesis_skills::loader::SkillsLoader::new(&workspace_str, &global_skills_str, "");
-            // #56 处置联动：config 预置禁用清单播种（security.response.disable_skill
-            // 动作的持久真相源 agents.skills_disabled——重启后 loader 重建时恢复禁用态）。
-            loader.seed_disabled(&cfg.agents.skills_disabled);
-            info!(
-                "[Gateway] Skills loader created (workspace={}, global_skills={})",
-                workspace_str, global_skills_str
-            );
-            Some(std::sync::Arc::new(loader))
-        };
+        // BUG-20261230-011：skills.enabled 总闸接线（此前幻影键零消费点，
+        // Dashboard「启用技能系统」是坏闸）。false = 技能族不装配，
+        // 四个 skills 工具诚实缺席。
+        let skills_enabled = nemesis_config::resolve_skills_enabled(&cfg);
 
-        let skills_registry_arc: Option<std::sync::Arc<nemesis_skills::registry::RegistryManager>> = {
-            // 委托 nemesis-path 唯一拼接点。
-            let skills_config_path = nemesis_path::resolve_skills_config_path_in_workspace(
-                &common::workspace_path(&home),
-            );
-            if skills_config_path.exists() {
-                match nemesis_utils::fsutil::read_config_string(&skills_config_path) {
-                    Ok(content) => {
-                        match serde_json::from_str::<nemesis_skills::types::RegistryConfig>(
-                            &content,
-                        ) {
-                            Ok(reg_config) => {
-                                let rm = nemesis_skills::registry::RegistryManager::from_config(
-                                    reg_config,
-                                );
-                                info!(
-                                    "[Gateway] Skills registry loaded from {}",
-                                    skills_config_path.display()
-                                );
-                                Some(std::sync::Arc::new(rm))
-                            }
-                            Err(e) => {
-                                warn!(
-                                    "[Gateway] Failed to parse skills config: {} — skills search/install disabled",
-                                    e
-                                );
-                                None
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        warn!(
-                            "[Gateway] Failed to read skills config: {} — skills search/install disabled",
-                            e
-                        );
-                        None
-                    }
-                }
+        let skills_loader_arc: Option<std::sync::Arc<nemesis_skills::loader::SkillsLoader>> =
+            if skills_enabled {
+                let workspace_str = home.join("workspace").to_string_lossy().to_string();
+                let global_skills_str = home
+                    .join("workspace")
+                    .join("skills")
+                    .to_string_lossy()
+                    .to_string();
+                let loader = nemesis_skills::loader::SkillsLoader::new(
+                    &workspace_str,
+                    &global_skills_str,
+                    "",
+                );
+                // #56 处置联动：config 预置禁用清单播种（security.response.disable_skill
+                // 动作的持久真相源 agents.skills_disabled——重启后 loader 重建时恢复禁用态）。
+                loader.seed_disabled(&cfg.agents.skills_disabled);
+                info!(
+                    "[Gateway] Skills loader created (workspace={}, global_skills={})",
+                    workspace_str, global_skills_str
+                );
+                Some(std::sync::Arc::new(loader))
             } else {
                 info!(
-                    "[Gateway] No skills config found at {} — skills search/install disabled",
-                    skills_config_path.display()
+                    "[Gateway] Skills subsystem disabled (config.json: skills.enabled = false) — skills tools not registered"
                 );
                 None
-            }
-        };
+            };
+
+        let skills_registry_arc: Option<std::sync::Arc<nemesis_skills::registry::RegistryManager>> =
+            if skills_enabled {
+                // 委托 nemesis-path 唯一拼接点。
+                let skills_config_path = nemesis_path::resolve_skills_config_path_in_workspace(
+                    &common::workspace_path(&home),
+                );
+                if skills_config_path.exists() {
+                    match nemesis_utils::fsutil::read_config_string(&skills_config_path) {
+                        Ok(content) => {
+                            match serde_json::from_str::<nemesis_skills::types::RegistryConfig>(
+                                &content,
+                            ) {
+                                Ok(reg_config) => {
+                                    let rm = nemesis_skills::registry::RegistryManager::from_config(
+                                        reg_config,
+                                    );
+                                    info!(
+                                        "[Gateway] Skills registry loaded from {}",
+                                        skills_config_path.display()
+                                    );
+                                    Some(std::sync::Arc::new(rm))
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "[Gateway] Failed to parse skills config: {} — skills search/install disabled",
+                                        e
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            warn!(
+                                "[Gateway] Failed to read skills config: {} — skills search/install disabled",
+                                e
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    info!(
+                        "[Gateway] No skills config found at {} — skills search/install disabled",
+                        skills_config_path.display()
+                    );
+                    None
+                }
+            } else {
+                None
+            };
 
         // Create MemoryManager (still needed for web server injection).
         // Memory tool executor creation is now handled by the factory function.

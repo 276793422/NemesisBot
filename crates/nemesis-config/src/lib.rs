@@ -1161,6 +1161,22 @@ pub fn resolve_executor_enabled(cfg: Option<&serde_json::Value>) -> bool {
         .unwrap_or_else(|| resolve_security_level(cfg).executor_enabled_default())
 }
 
+/// 技能子系统总开关（`skills.enabled`；BUG-20261230-011 幻影键接线）。
+///
+/// 此前该键零消费点：出厂模板写 true、Dashboard configSchema 暴露
+/// 「启用技能系统」开关、typed 缺省 false、装配面恒建 loader——用户关掉
+/// 开关后技能系统照常运行（用户可见坏开关）。接线后语义：段缺席 =
+/// true（与 [`SkillsConfig::default`] 同源，缺键臂
+/// 与 Default 臂收敛同 BUG-20261221-029 先例）；显式 false = 技能族不装配
+/// （loader/registry 均 None，四个 skills 工具诚实缺席）。生产消费点一律
+/// 走本 resolver（漏斗纪律），不许散读 `cfg.skills..enabled`。
+pub fn resolve_skills_enabled(cfg: &Config) -> bool {
+    cfg.skills
+        .as_ref()
+        .map(|s| s.enabled)
+        .unwrap_or_else(|| SkillsConfig::default().enabled)
+}
+
 /// 安全主闸裁决（`security.enabled`；2026-12-02 off 档批新增，8 层管线+
 /// 审批+guardian 的总开关单一真相源）。
 ///

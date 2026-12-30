@@ -36,6 +36,49 @@ fn loader_always_present_even_without_onboard() {
 }
 
 #[test]
+fn skills_enabled_false_disables_whole_family() {
+    // BUG-20261230-011：显式 false = 技能族整体不装配（loader/registry 均
+    // None，四个 skills 工具诚实缺席）。registry 文件在场也必须 None——
+    // 证明闸在族漏斗本体短路，不是 registry 自身缺席。
+    let home = fresh_home("disabled");
+    let cfg_dir = home.join("workspace").join("config");
+    std::fs::create_dir_all(&cfg_dir).expect("create config dir");
+    std::fs::write(cfg_dir.join("config.skills.json"), "{}").expect("write skills config");
+    let cfg = nemesis_config::Config {
+        skills: Some(nemesis_config::SkillsConfig {
+            enabled: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (loader, registry) = maybe_skills_family(&home, &cfg);
+    assert!(loader.is_none(), "skills.enabled=false => loader absent");
+    assert!(
+        registry.is_none(),
+        "skills.enabled=false => registry absent even with valid config.skills.json"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn skills_section_absent_keeps_family_enabled() {
+    // BUG-20261230-011：段缺席（存量工作区升级形态，无 skills 段的旧
+    // config.json）= true——缺省臂与 Default 臂同源收敛，历史行为不变。
+    let home = fresh_home("absent_section");
+    let cfg_dir = home.join("workspace").join("config");
+    std::fs::create_dir_all(&cfg_dir).expect("create config dir");
+    std::fs::write(cfg_dir.join("config.skills.json"), "{}").expect("write skills config");
+    let cfg = nemesis_config::Config::default();
+    let (loader, registry) = maybe_skills_family(&home, &cfg);
+    assert!(loader.is_some(), "absent skills section => loader present");
+    assert!(
+        registry.is_some(),
+        "absent skills section => registry still assembles from config.skills.json"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
 fn registry_honest_absent_without_config_file() {
     let home = fresh_home("no_cfg");
     let cfg = nemesis_config::Config::default();

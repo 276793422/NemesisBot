@@ -2181,6 +2181,15 @@ pub(crate) fn maybe_skills_family(
     Option<std::sync::Arc<nemesis_skills::loader::SkillsLoader>>,
     Option<std::sync::Arc<nemesis_skills::registry::RegistryManager>>,
 ) {
+    // BUG-20261230-011：skills.enabled 总闸（漏斗纪律——headless/ACP/mcp-serve
+    // 三入口经本函数自动继承；false = 技能族不装配，与 gateway ctx.rs 同语义）。
+    if !nemesis_config::resolve_skills_enabled(cfg) {
+        tracing::info!(
+            "[AgentFactory] Skills subsystem disabled (config.json: skills.enabled = false) — \
+             skills tools not registered"
+        );
+        return (None, None);
+    }
     let workspace_dir = crate::common::workspace_path(home);
     let workspace_str = workspace_dir.to_string_lossy().to_string();
     let global_skills_str = workspace_dir.join("skills").to_string_lossy().to_string();

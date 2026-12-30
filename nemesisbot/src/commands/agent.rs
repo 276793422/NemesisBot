@@ -133,13 +133,24 @@ pub async fn run(
             // 注册齐全，不复刻 gateway 的全量初始化。
             let workspace_dir = common::workspace_path(&home);
             let workspace_str = workspace_dir.to_string_lossy().to_string();
-            let skills_loader = Arc::new(nemesis_skills::loader::SkillsLoader::new(
-                &workspace_str,
-                &workspace_dir.join("skills").to_string_lossy(),
-                "",
-            ));
+            // BUG-20261230-011：skills.enabled 总闸（REPL 最小装配同闸；
+            // false = 技能族不装配，与 gateway/agent_factory 漏斗同语义）。
+            let skills_enabled = nemesis_config::resolve_skills_enabled(&cfg);
+            let skills_loader = if skills_enabled {
+                Some(Arc::new(nemesis_skills::loader::SkillsLoader::new(
+                    &workspace_str,
+                    &workspace_dir.join("skills").to_string_lossy(),
+                    "",
+                )))
+            } else {
+                eprintln!(
+                    "[agent] Skills subsystem disabled (config.json: skills.enabled = false) — \
+                     skills tools not registered"
+                );
+                None
+            };
             // Skills registry from config (light; network only on actual search/install).
-            let skills_registry = {
+            let skills_registry = if skills_enabled {
                 let p = nemesis_path::resolve_skills_config_path_in_workspace(&workspace_dir);
                 if p.exists() {
                     std::fs::read_to_string(&p)
@@ -155,6 +166,8 @@ pub async fn run(
                 } else {
                     None
                 }
+            } else {
+                None
             };
             // Minimal forge — Forge::new only; no init_reflector/pipeline/learning/start
             // (those spawn background work). The forge tools still register.
@@ -199,7 +212,7 @@ pub async fn run(
                     None
                 },
                 cron_service,
-                skills_loader: Some(skills_loader),
+                skills_loader,
                 skills_registry,
                 #[cfg(feature = "forge")]
                 forge: Some(forge),

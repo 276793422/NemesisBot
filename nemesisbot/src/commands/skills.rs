@@ -1597,6 +1597,14 @@ async fn cmd_learn(home: &std::path::Path, source: &str, name: Option<&str>) -> 
     crate::security::vault_runtime::install(home);
     // 主闸裁决已内聚（off 档批）：内部读 raw config.json。
     let security_plugin = crate::security::security_setup::build_security_plugin(home).await;
+    // BUG-20261230-011：skills.enabled=false 时 learn 无技能面可用——诚实拒绝
+    // 而非带着缺工具的 agent 起跑（漏斗闸对本入口会静默降级为无工具装配，
+    // 与驱动提示词「via skills_info 读 learn 技能」直接矛盾）。
+    if !nemesis_config::resolve_skills_enabled(&cfg) {
+        anyhow::bail!(
+            "Skills subsystem disabled (config.json: skills.enabled = false) — 'skills learn' unavailable"
+        );
+    }
     // BUG-20261216-022 横向同族修：`skills learn` 的驱动提示词明写
     // 「via skills_info 读 learn 技能」，但装配漏 skills_loader/registry =
     // 工具缺席（agent 只能即兴）。与 run/acp/mcp-serve 同源接线。
