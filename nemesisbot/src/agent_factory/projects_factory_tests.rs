@@ -21,7 +21,7 @@ use nemesis_agent::checkpoint::CheckpointBackend;
 /// 唯一临时目录（Windows SystemTime tick 粒度粗——键加 AtomicU64 序号 +
 /// pid，绝不只靠时钟；见 memory test-isolation-debt 第 4 例）。
 ///
-/// 名字长度刻意收窄（BUG-20261231-001）：libgit2 2.0（git2 0.22）把
+/// 名字长度刻意收窄（BUG-20261231-005）：libgit2 2.0（git2 0.22）把
 /// repo 目录路径预算收到 MAX_PATH − ("objects/pack/pack-.pack.lock" +
 /// SHA-256 hex 64) = 168 字符（1.9 时代 SHA-1 40 位时为 192）。旧名
 /// nanos 19 位 + 长前缀让 recspec 用例批量（seq 到两位数）压线 169 > 168
