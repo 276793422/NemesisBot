@@ -8,6 +8,48 @@ use super::*;
 // 跨平台：纯函数与 trait 契约
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// BUG-20261230-009：availability 探针（真实子进程实跑，bwrap 墙钟上限 5s）
+// 的 async 形态必须经 spawn_blocking 移出 tokio worker——async 调用方
+// （WSAPI 状态页/自检、runtime spawn_session 预检）一律走 *_async 变体，
+// 同步形态只留给同步上下文（CLI / exec_worker 子进程 / StrictGate 同步闭包）。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn detect_backend_async_matches_sync_contract() {
+    // 契约：async 形态与 sync 形态在同一机器态下结论一致（Some/None 同步）。
+    // Windows = None（Sandboxie 承担）；Linux/macOS 依机器态，两者必须同向。
+    let sync = detect_backend(false);
+    let async_form = detect_backend_async(false).await;
+    assert_eq!(
+        sync.is_some(),
+        async_form.is_some(),
+        "detect_backend_async 必须与 sync 契约同向: sync={:?} async={:?}",
+        sync.as_ref().map(|b| b.name()),
+        async_form.as_ref().map(|b| b.name())
+    );
+}
+
+#[tokio::test]
+async fn probe_userland_backends_async_never_empty_on_join_ok() {
+    // 探测面按平台恒列出全部候选（Windows=acl，Linux=landlock+bwrap，
+    // macOS=seatbelt），可用性与否只改 availability 字段不改条目数；
+    // 空表只可能来自 JoinError 路径（spawn_blocking panic 被吞）——本测试
+    // 同时锁「wrapper 正常完成路径不丢条目」。
+    let probes = probe_userland_backends_async().await;
+    assert!(
+        !probes.is_empty(),
+        "探测面不得为空（空表=JoinError 语义，正常完成必须列出平台候选）: names={:?}",
+        probes.iter().map(|p| p.name.clone()).collect::<Vec<_>>()
+    );
+    // 每条 availability reason 非空（Unavailable 必须带可读原因——状态页直接呈现）。
+    for p in &probes {
+        if let Availability::Unavailable(reason) = &p.availability {
+            assert!(!reason.is_empty(), "后端 {} Unavailable 缺原因", p.name);
+        }
+    }
+}
+
 #[test]
 fn bwrap_args_basic_shape() {
     let conf = SandboxConf {

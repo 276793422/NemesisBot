@@ -106,6 +106,7 @@ fn build_executor_credential_issuer(
 /// 失败 = false，与 `ExecutorSeparationConfig` 的 serde default 同缺省），不持
 /// ConfigHandle——判读随磁盘改动即时生效，无快照表。就绪性不缓存：
 /// [`Self::strict_backend_ready`] 每次实测（引擎/后端就绪是机器态，缓存会撒谎）。
+#[derive(Clone)]
 pub struct ExecutorIsolationPolicy {
     config_path: std::path::PathBuf,
 }

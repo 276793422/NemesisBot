@@ -991,7 +991,21 @@ impl AgentRuntimeSupervisor {
         // strict 预检（fail-closed 面）：sandbox feature 裁剪的构建里
         // `strict_backend_ready` 恒 false → strict 恒拒（与 per-call
         // feature-off 闸「严格时无后端即拒」一致）。
-        if policy.strict_required() && !policy.strict_backend_ready(&self.home) {
+        // BUG-20261230-009：预检含 config 现读（阻塞 IO）与真实子进程探针
+        // （bwrap availability 墙钟上限 5s），async 上下文经 spawn_blocking
+        // 移出 tokio worker（BUG-20261205-064 同纪律）；谓词保持原方向——
+        // 仅「strict 请求在场 **且** 后端不可用」才拒（非 strict 恒放行）。
+        let strict_blocked = {
+            let precheck_policy = policy.clone();
+            let precheck_home = self.home.clone();
+            tokio::task::spawn_blocking(move || {
+                precheck_policy.strict_required()
+                    && !precheck_policy.strict_backend_ready(&precheck_home)
+            })
+            .await
+            .map_err(|err| format!("strict 就绪预检任务失败: {err}"))?
+        };
+        if strict_blocked {
             return Err(
                 "strict mode (fail-closed): executor.strict is set but no isolation \
                  backend is currently available (Sandboxie engine not ready / userland \

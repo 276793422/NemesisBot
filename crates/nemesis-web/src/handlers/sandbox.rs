@@ -356,32 +356,40 @@ impl ModuleHandler for SandboxHandler {
                         start_exe_present && sbiesvc_running && engine_owned,
                     )
                 } else {
-                    let backends: Vec<_> = nemesis_sandbox::backend::probe_userland_backends()
-                        .into_iter()
-                        .map(|p| {
-                            let (availability, detail) = match p.availability {
-                                nemesis_sandbox::backend::Availability::Full => ("full", vec![]),
-                                nemesis_sandbox::backend::Availability::Partial(gaps) => {
-                                    ("partial", gaps)
-                                }
-                                nemesis_sandbox::backend::Availability::Unavailable(reason) => {
-                                    ("unavailable", vec![reason])
-                                }
-                            };
-                            serde_json::json!({
-                                "name": p.name,
-                                "form": format!("{:?}", p.form),
-                                "availability": availability,
-                                "detail": detail,
+                    // BUG-20261230-009：探测含真实子进程探针（bwrap 墙钟上限
+                    // 5s），async 上下文走 spawn_blocking 形态移出 tokio worker。
+                    let backends: Vec<_> =
+                        nemesis_sandbox::backend::probe_userland_backends_async()
+                            .await
+                            .into_iter()
+                            .map(|p| {
+                                let (availability, detail) = match p.availability {
+                                    nemesis_sandbox::backend::Availability::Full => {
+                                        ("full", vec![])
+                                    }
+                                    nemesis_sandbox::backend::Availability::Partial(gaps) => {
+                                        ("partial", gaps)
+                                    }
+                                    nemesis_sandbox::backend::Availability::Unavailable(reason) => {
+                                        ("unavailable", vec![reason])
+                                    }
+                                };
+                                serde_json::json!({
+                                    "name": p.name,
+                                    "form": format!("{:?}", p.form),
+                                    "availability": availability,
+                                    "detail": detail,
+                                })
                             })
-                        })
-                        .collect();
+                            .collect();
                     // selected 按 config 的 allow_network
                     // 选型（禁网 + bwrap 可用 → bwrap；与 exec_worker::engage
                     // 同一张决策表）。
-                    let selected =
-                        nemesis_sandbox::backend::detect_backend(current_allow_network(&home))
-                            .map(|b| b.name().to_string());
+                    let selected = nemesis_sandbox::backend::detect_backend_async(
+                        current_allow_network(&home),
+                    )
+                    .await
+                    .map(|b| b.name().to_string());
                     (
                         serde_json::json!({
                             "kind": "userland",
@@ -927,7 +935,9 @@ impl SandboxHandler {
     /// - WrapCommand（bwrap / Seatbelt）→ 用后端包装同一条子命令
     ///   （`NEMESISBOT_SELFTEST_BOXED=1`，盒内实例跳过自装）。
     async fn self_test(&self, home: &std::path::Path) -> Result<Option<serde_json::Value>, String> {
-        use nemesis_sandbox::backend::{BackendForm, detect_backend};
+        // BUG-20261230-009：选型含真实子进程探针，async 上下文走
+        // spawn_blocking 形态移出 tokio worker。
+        use nemesis_sandbox::backend::{BackendForm, detect_backend_async};
 
         let workspace = home.join("workspace");
         std::fs::create_dir_all(&workspace)
@@ -936,7 +946,7 @@ impl SandboxHandler {
         // 先读网络要求再选后端（禁网 + bwrap 可用 → 自检
         // 走 bwrap，测的才是真实强制链）。
         let allow_network = current_allow_network(home);
-        let Some(backend) = detect_backend(allow_network) else {
+        let Some(backend) = detect_backend_async(allow_network).await else {
             return Ok(Some(serde_json::json!({
                 "supported": false,
                 "backend": serde_json::Value::Null,

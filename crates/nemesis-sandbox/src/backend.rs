@@ -234,6 +234,25 @@ pub fn detect_backend(allow_network: bool) -> Option<std::sync::Arc<dyn SandboxB
     detect_platform_backend(allow_network)
 }
 
+/// [`detect_backend`] 的异步形态（BUG-20261230-009）：非 Windows 选型含真实
+/// 子进程探针（bwrap availability 实跑，墙钟上限 5s），async 上下文直接调用
+/// 同步形态会阻塞 tokio worker——必须经 spawn_blocking 移出（与
+/// BUG-20261205-064 的 argon2 移出同纪律）。JoinError（探测任务 panic）诚实
+/// 落 None + warn，不假装「无后端」也不向上传播 panic。同步形态保留给同步
+/// 调用方（CLI / exec_worker 子进程 / StrictGate 同步闭包——后者已有 per-call
+/// 子进程 spawn 垫底，探针占比可忽略）。
+pub async fn detect_backend_async(
+    allow_network: bool,
+) -> Option<std::sync::Arc<dyn SandboxBackend>> {
+    match tokio::task::spawn_blocking(move || detect_backend(allow_network)).await {
+        Ok(backend) => backend,
+        Err(err) => {
+            tracing::warn!("[UserlandSandbox] detect_backend 任务 join 失败: {err}");
+            None
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 平台实现挂载点
 // ---------------------------------------------------------------------------
@@ -523,6 +542,21 @@ pub struct UserlandBackendProbe {
 /// 内核态盒、不属 userland 探测面——就绪态看 crate `status` 模块）。
 pub fn probe_userland_backends() -> Vec<UserlandBackendProbe> {
     probe_platform_userland_backends()
+}
+
+/// [`probe_userland_backends`] 的异步形态（BUG-20261230-009）：探测含真实
+/// 子进程实跑（bwrap 探针墙钟上限 5s），async 上下文必须经 spawn_blocking
+/// 移出 tokio worker（BUG-20261205-064 同纪律）。JoinError 诚实落空表 +
+/// warn——状态页按「无可探测」呈现，不假装全档可用。同步形态保留给同步
+/// 调用方（crate `status` 模块 baseline_probe / CLI）。
+pub async fn probe_userland_backends_async() -> Vec<UserlandBackendProbe> {
+    match tokio::task::spawn_blocking(probe_userland_backends).await {
+        Ok(probes) => probes,
+        Err(err) => {
+            tracing::warn!("[UserlandSandbox] probe_userland_backends 任务 join 失败: {err}");
+            Vec::new()
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
