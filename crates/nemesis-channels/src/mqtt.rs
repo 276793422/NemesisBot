@@ -59,6 +59,12 @@ use crate::base::{BaseChannel, Channel};
 /// 入站信封学习表容量上限（防 topic 空间膨胀；超出后停止学习，已有条目保留）。
 const MAX_LEARNED_REPLY_TOPICS: usize = 1024;
 
+/// 出站 publish 等待上限（BUG-20261230-015）：publish 是对 64 槽有界请求
+/// 通道的 send，eventloop 停滞时（broker 黑洞写挂起 / QoS inflight 流控暂停
+/// 拉取 / broker 永久离线排队积压）通道填满，裸 await 永久挂起 → 串行
+/// dispatch_loop 全局停摆。10s 对齐 WS_SEND_TIMEOUT_SECS 家族先例（onebot）。
+const MQTT_PUBLISH_TIMEOUT_SECS: u64 = 10;
+
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
@@ -476,8 +482,15 @@ impl MqttChannel {
                                 topics = config.topics.len(),
                                 "[MqttChannel] 已连接 broker，(重)订阅全部 filter"
                             );
+                            // BUG-20261230-015 同根第二位点：subscribe 也是对
+                            // 64 槽请求通道的 send——离线期用户请求排满后，
+                            // ConnAck 臂在事件循环任务自身内阻塞（该任务是唯一
+                            // 消费者）= 自死锁，通道永久堵死。try_subscribe
+                            // 非阻塞：满 = 立刻 Err + warn，事件循环继续 poll
+                            // 排空队列，下次重连 ConnAck 臂补订阅（降级可恢复
+                            // 而非永久堵死）。
                             for mapping in &config.topics {
-                                if let Err(e) = client.subscribe(&mapping.topic, qos).await {
+                                if let Err(e) = client.try_subscribe(&mapping.topic, qos) {
                                     warn!(topic = %mapping.topic, error = %e, "[MqttChannel] 订阅失败");
                                 }
                             }
@@ -555,6 +568,26 @@ impl MqttChannel {
                 }
             }
         }
+    }
+}
+
+/// 有界 publish（BUG-20261230-015）。`timeout` 由调用点传入（生产 =
+/// `MQTT_PUBLISH_TIMEOUT_SECS`；回归锁传短值快速走超时臂）。超时诚实报错
+/// 不静默丢消息——调用方（dispatch loop）收到 Err 后继续派发下一条，其余
+/// 通道出站不再被本通道的停滞拖死。
+async fn publish_bounded(
+    client: &AsyncClient,
+    topic: &str,
+    qos: QoS,
+    envelope: String,
+    timeout: Duration,
+) -> Result<()> {
+    match tokio::time::timeout(timeout, client.publish(topic, qos, false, envelope)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(NemesisError::Channel(format!("mqtt publish 失败: {e}"))),
+        Err(_) => Err(NemesisError::Channel(format!(
+            "mqtt publish timed out after {timeout:?} (request channel full; broker/eventloop suspected stalled)"
+        ))),
     }
 }
 
@@ -689,10 +722,18 @@ impl Channel for MqttChannel {
             "content": msg.content,
         })
         .to_string();
-        client
-            .publish(&topic, self.config.qos(), false, envelope)
-            .await
-            .map_err(|e| NemesisError::Channel(format!("mqtt publish 失败: {e}")))?;
+        // BUG-20261230-015：publish 是对 64 槽有界请求通道的 send——eventloop
+        // 停滞（broker 黑洞写挂起 / QoS inflight 流控 / broker 永久离线）时
+        // 通道填满，裸 await 永久挂起 → 串行 dispatch_loop 全局停摆（060/014
+        // 无界等待族同型位点）。
+        publish_bounded(
+            &client,
+            &topic,
+            self.config.qos(),
+            envelope,
+            Duration::from_secs(MQTT_PUBLISH_TIMEOUT_SECS),
+        )
+        .await?;
         self.base.record_sent();
         debug!(
             topic = %topic,

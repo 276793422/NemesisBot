@@ -809,3 +809,83 @@ async fn bug045_keep_alive_over_u16_rejected_at_construction() {
     let (tx, _rx) = tokio::sync::broadcast::channel(16);
     assert!(MqttChannel::new(cfg, tx).is_ok());
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261230-015：publish 裸 await 无界等待（串行出站停摆透镜位点）
+// ---------------------------------------------------------------------------
+
+/// 请求通道满 → publish_bounded 超时臂诚实报错。确定性复现：真 rumqttc
+/// 客户端容量 2，eventloop 持活但永不 poll（drop 即关通道、send 立刻 Err
+/// 而非挂起——必须绑定命名变量持活）→ 两次入队填满 → 第 3 次挂起。
+#[tokio::test]
+async fn bug015_publish_bounded_times_out_when_request_channel_full() {
+    let opts = MqttOptions::new("bug015-full", "127.0.0.1", 1);
+    let (client, _eventloop) = AsyncClient::new(opts, 2);
+    client
+        .publish("t", QoS::AtLeastOnce, false, "x")
+        .await
+        .expect("首次入队应成功");
+    client
+        .publish("t", QoS::AtLeastOnce, false, "x")
+        .await
+        .expect("二次入队应成功");
+
+    let started = std::time::Instant::now();
+    let err = publish_bounded(
+        &client,
+        "t",
+        QoS::AtLeastOnce,
+        "y".to_string(),
+        Duration::from_millis(200),
+    )
+    .await
+    .expect_err("通道满应超时拒绝");
+    assert!(
+        err.to_string().contains("timed out"),
+        "错误应点名超时: {err}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(150),
+        "应真等满预算而非快速失败: {:?}",
+        started.elapsed()
+    );
+}
+
+/// 容量充足 → publish_bounded 快速入队成功（happy 臂邻接锁；eventloop 未
+/// poll 不影响入队本身——连接只在 poll 侧发生）。
+#[tokio::test]
+async fn bug015_publish_bounded_enqueue_ok_when_capacity_available() {
+    let opts = MqttOptions::new("bug015-ok", "127.0.0.1", 1);
+    let (client, _eventloop) = AsyncClient::new(opts, 64);
+    publish_bounded(
+        &client,
+        "t",
+        QoS::AtMostOnce,
+        "x".to_string(),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("容量充足时应入队成功");
+}
+
+/// try_subscribe 通道满 = 立刻 Err（非阻塞）——事件循环 ConnAck 臂选
+/// try_ 变体防自死锁（BUG-20261230-015 第二位点）所依赖的 rumqttc 契约锁。
+#[tokio::test]
+async fn bug015_try_subscribe_nonblocking_when_channel_full() {
+    let opts = MqttOptions::new("bug015-try", "127.0.0.1", 1);
+    let (client, _eventloop) = AsyncClient::new(opts, 1);
+    client
+        .publish("t", QoS::AtLeastOnce, false, "x")
+        .await
+        .expect("入队应成功");
+    let started = std::time::Instant::now();
+    assert!(
+        client.try_subscribe("t2", QoS::AtLeastOnce).is_err(),
+        "通道满应立刻 Err 而非阻塞"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "try_subscribe 不应阻塞: {:?}",
+        started.elapsed()
+    );
+}
