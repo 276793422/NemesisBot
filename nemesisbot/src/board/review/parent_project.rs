@@ -2670,6 +2670,18 @@ pub(super) fn dossier_index_file_name(project_name: &str) -> String {
     )
 }
 
+/// 索引正文（纯函数，单测直测）。
+pub(super) fn dossier_index_content(project_name: &str, root_str: &str) -> String {
+    // BUG-20261230-025：只折行不转义——项目名用户可控（标题行），路径在
+    // 代码跨度内；换行会把标题 / 指路行拆成正文行。
+    let line = |s: &str| nemesis_utils::sanitize::md_single_line(s);
+    format!(
+        "# {} 任务档案索引\n\n- 实际路径：`{}`\n\n档案本体随项目会话 home 落位（看板项目会话化「批次 4 归家」设计），本索引仅指路不复制内容。\n",
+        line(project_name),
+        line(root_str),
+    )
+}
+
 fn dossier_visibility_note(
     deps: &BoardReviewDeps,
     project_id: i64,
@@ -2682,10 +2694,7 @@ fn dossier_visibility_note(
     if let Some(root_str) = outcome.root.to_str() {
         let idx_dir = deps.workspace.join("logs").join("dossiers");
         let idx = idx_dir.join(dossier_index_file_name(&project.name));
-        let content = format!(
-            "# {} 任务档案索引\n\n- 实际路径：`{}`\n\n档案本体随项目会话 home 落位（看板项目会话化「批次 4 归家」设计），本索引仅指路不复制内容。\n",
-            project.name, root_str,
-        );
+        let content = dossier_index_content(&project.name, root_str);
         if std::fs::create_dir_all(&idx_dir).is_ok()
             && let Err(e) = std::fs::write(&idx, content)
         {
@@ -3028,11 +3037,7 @@ pub(super) async fn run_project_summary(
     }
 
     let model = agent_loop.active_model();
-    let header = format!(
-        "> 本文件为 **AI 生成件**（NemesisBot 看板收口总结）。\n\
-         > 生成时间：{} ｜ 模型：{model} ｜ 内容由 AI 归纳，请以 records/ 执行档案为准。\n",
-        chrono::Local::now().to_rfc3339(),
-    );
+    let header = summary_doc_header(&model, &chrono::Local::now().to_rfc3339());
     let appendix = format!(
         "\n\n---\n\n## 附录：档案结构\n\n{}",
         render_archive_tree(&root, 2)
@@ -3055,6 +3060,17 @@ pub(super) async fn run_project_summary(
         target.display()
     );
     Ok(())
+}
+
+/// summary.md 文件头（纯函数，单测直测）：AI 生成件声明 + 生成元信息。
+pub(super) fn summary_doc_header(model: &str, generated_at: &str) -> String {
+    // BUG-20261230-025：模型别名来自配置、无字符集校验——引用块元信息行
+    // 只折行，换行会把「以 records/ 为准」声明拆出引用块。
+    format!(
+        "> 本文件为 **AI 生成件**（NemesisBot 看板收口总结）。\n\
+         > 生成时间：{generated_at} ｜ 模型：{} ｜ 内容由 AI 归纳，请以 records/ 执行档案为准。\n",
+        nemesis_utils::sanitize::md_single_line(model)
+    )
 }
 
 /// 事实清单（纯函数，单测直测）：项目行 + 逐单状态/末评摘录 + 决策流
@@ -3135,6 +3151,16 @@ pub(super) fn build_summary_facts(
     out
 }
 
+/// 档案结构树的行渲染（纯函数，单测直测）。
+pub(super) fn archive_tree_line(prefix: &str, name: &str, is_dir: bool) -> String {
+    // BUG-20261230-025：文件名只折行——Unix 文件名可含换行，一个条目恒占一行。
+    format!(
+        "{prefix}{}{}\n",
+        nemesis_utils::sanitize::md_single_line(name),
+        if is_dir { "/" } else { "" }
+    )
+}
+
 /// 档案结构树（确定性附录；depth 层目录 + 文件行，超深目录以 … 截断）。
 pub(super) fn render_archive_tree(root: &std::path::Path, depth: usize) -> String {
     let mut out = String::new();
@@ -3151,11 +3177,7 @@ pub(super) fn render_archive_tree(root: &std::path::Path, depth: usize) -> Strin
                 continue;
             }
             let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            out.push_str(&format!(
-                "{prefix}{}{}\n",
-                name,
-                if is_dir { "/" } else { "" }
-            ));
+            out.push_str(&archive_tree_line(prefix, &name, is_dir));
             if is_dir && depth > 1 {
                 walk(&e.path(), &format!("{prefix}  "), depth - 1, out);
             }

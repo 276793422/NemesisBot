@@ -620,14 +620,18 @@ fn render_markdown(r: &CalibrateReport) -> String {
             Some(j) => format!("{} → {}", j.raw_recommendation, j.mapped),
             None => "-".to_string(),
         };
+        // BUG-20261230-025：表格单元格一律 md_table_cell（折行 + 转义）——
+        // 工具名 / 备注来自样本文件、judge 原始建议来自 LLM、策略名来自
+        // 部署配置，均无字符集校验（旧实现只转义备注的管道）。
+        let cell = |s: &str| nemesis_utils::sanitize::md_table_cell(s);
         out.push_str(&format!(
             "| {} | {} | {} | {} | {} | {} |\n",
             o.line,
-            o.tool,
-            o.actual,
-            rule,
-            judge,
-            o.note.replace('|', "\\|")
+            cell(&o.tool),
+            cell(&o.actual),
+            cell(&rule),
+            cell(&judge),
+            cell(&o.note)
         ));
     }
     out

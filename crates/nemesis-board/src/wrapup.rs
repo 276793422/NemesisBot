@@ -259,12 +259,14 @@ fn render_gate_section(store: &BoardStore, issues: &[Issue], out: &mut String) {
         if vetoes > 0 {
             parts.push(format!("否决 {vetoes} 次"));
         }
+        // BUG-20261230-025：parts 含蒸馏 payload 的 version（LLM 产物 as_str
+        // 直取，trim 不去内部换行）——汇合点统一走 cell 消毒，防拆行。
         let _ = writeln!(
             out,
             "- {} {}：{}",
             i.number,
             cell(&i.title),
-            parts.join("；")
+            cell(&parts.join("；"))
         );
     }
     if !any {

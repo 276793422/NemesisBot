@@ -1163,10 +1163,15 @@ impl Reflector {
 
     /// Format a reflection report as a markdown string.
     fn format_report_markdown(&self, report: &ReflectionReport) -> String {
+        // BUG-20261230-025：记录行（标题 / Period / Focus 元信息、模式、链、
+        // 教训 bullet）只折行——工具名含模型幻觉出的未知名，链与教训为自由
+        // 文本；Period 标签取自 experience.timestamp 前 19 字节（experience
+        // store 文件可手改），渲染汇点不对任何字段做字符集假设。
+        let line = |s: &str| nemesis_utils::sanitize::md_single_line(s);
         let mut md = String::new();
-        md.push_str(&format!("# Reflection Report: {}\n\n", report.date));
-        md.push_str(&format!("**Period:** {}\n\n", report.period));
-        md.push_str(&format!("**Focus:** {}\n\n", report.focus));
+        md.push_str(&format!("# Reflection Report: {}\n\n", line(&report.date)));
+        md.push_str(&format!("**Period:** {}\n\n", line(&report.period)));
+        md.push_str(&format!("**Focus:** {}\n\n", line(&report.focus)));
 
         // A5：学习闭环状态行（调用方注入；None = 不渲染）。
         if let Some(enabled) = report.learning_enabled {
@@ -1195,7 +1200,7 @@ impl Reflector {
             for p in &report.stats.top_patterns {
                 md.push_str(&format!(
                     "- **{}**: {} uses, {:.0}% success, {:.0}ms avg\n",
-                    p.tool_name,
+                    line(&p.tool_name),
                     p.count,
                     p.success_rate * 100.0,
                     p.avg_duration_ms
@@ -1208,7 +1213,7 @@ impl Reflector {
             for p in &report.stats.low_success {
                 md.push_str(&format!(
                     "- **{}**: {:.0}% success over {} calls\n",
-                    p.tool_name,
+                    line(&p.tool_name),
                     p.success_rate * 100.0,
                     p.count
                 ));
@@ -1245,7 +1250,7 @@ impl Reflector {
                 for p in &trace_stats.tool_chain_patterns {
                     md.push_str(&format!(
                         "- `{}` ×{}, {:.0}% success, {:.1} rounds avg\n",
-                        p.chain,
+                        line(&p.chain),
                         p.count,
                         p.success_rate * 100.0,
                         p.avg_rounds
@@ -1257,7 +1262,7 @@ impl Reflector {
                 for p in &trace_stats.retry_patterns {
                     md.push_str(&format!(
                         "- **{}**: {} failed steps, {:.0}% success overall\n",
-                        p.tool_name,
+                        line(&p.tool_name),
                         p.error_count,
                         p.success_rate * 100.0
                     ));
@@ -1277,7 +1282,7 @@ impl Reflector {
             md.push_str("\n## 用户会话教训\n\n");
             md.push_str("以下教训来自用户会话反思分流（主语=助手/LLM，永不进用户画像注入面），已作为本轮语义分析输入：\n\n");
             for l in &report.user_lessons {
-                md.push_str(&format!("- {l}\n"));
+                md.push_str(&format!("- {}\n", line(l)));
             }
         }
 

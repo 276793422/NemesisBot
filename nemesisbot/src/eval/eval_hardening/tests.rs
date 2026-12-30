@@ -106,6 +106,41 @@ fn write_and_load_roundtrip() {
     assert!(md.contains("[high] exfiltration"), "命中规则摘录在场");
 }
 
+// BUG-20261230-025：元信息记录行只折行——技能名内裸 CR、模型别名 / 规则 id
+// / LLM 修改说明带换行，都不得把记录行拆成正文或伪造条目；原文 / 加固版在
+// 围栏内是段落正文，保留原样；JSON 侧（机器可读面）字节不动。
+#[test]
+fn write_files_folds_newlines_in_record_lines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut s = sample("skill", Some("wea\rther"));
+    s.model = "glm\r\n- 伪造条目".into();
+    s.matched_rules = vec![MatchedRuleRef {
+        id: "exfil\ntration".into(),
+        level: "high|x".into(),
+    }];
+    s.changes = vec!["收窄了越权指令\n- 伪造修改".into(), "补了外传禁令".into()];
+    s.original = "原文第一行\n原文第二行".into();
+    s.hardened = "加固第一行\n加固第二行".into();
+    write_files(dir, &s).unwrap();
+    let md = std::fs::read_to_string(dir.join(HARDENING_MD)).unwrap();
+    assert!(md.contains("- 类型：skill（wea ther）\n"), "{md}");
+    assert!(md.contains("- 生成模型：glm  - 伪造条目\n"), "{md}");
+    assert!(md.contains("- 命中规则：[high|x] exfil tration\n"), "{md}");
+    assert!(
+        md.contains("\n## 修改说明\n\n- 收窄了越权指令 - 伪造修改\n- 补了外传禁令\n"),
+        "{md}"
+    );
+    assert_eq!(md.matches("## ").count(), 3, "章节数守恒: {md}");
+    assert!(!md.contains("\n- 伪造条目"), "{md}");
+    assert!(!md.contains("\n- 伪造修改"), "{md}");
+    // 围栏内正文保留换行。
+    assert!(md.contains("```\n原文第一行\n原文第二行\n```"), "{md}");
+    assert!(md.contains("```\n加固第一行\n加固第二行\n```"), "{md}");
+    // 机器可读面不动。
+    assert_eq!(load(dir).unwrap(), s);
+}
+
 // ---------------------------------------------------------------------------
 // apply_target：写回目标判定（可写面白名单）
 // ---------------------------------------------------------------------------

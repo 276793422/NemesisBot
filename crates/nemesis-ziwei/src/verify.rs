@@ -674,7 +674,13 @@ fn render_recover_md(
         "- 生成时间：{}\n",
         chrono::Utc::now().to_rfc3339()
     ));
-    md.push_str(&format!("- 目标 exe：{}\n", exe_path.display()));
+    // BUG-20261230-025：函数名 / 锚注记 / 目标 exe 路径来自 profile 与外部
+    // 文本，无字符集校验——表格单元格转义折行、记录行折行。
+    let cell = |s: &str| nemesis_utils::sanitize::md_table_cell(s);
+    md.push_str(&format!(
+        "- 目标 exe：{}\n",
+        nemesis_utils::sanitize::md_single_line(&exe_path.display().to_string())
+    ));
     md.push_str(&format!(
         "- 总判定：**{}**（受支持锚 {}/{} 命中）\n\n",
         verdict.verdict, verdict.anchors_hit, verdict.anchors_supported
@@ -684,12 +690,12 @@ fn render_recover_md(
         md.push_str(&format!(
             "| {} | {} | {} | {} | {} | {} | {} |\n",
             r.index,
-            r.function,
-            r.kind,
+            cell(&r.function),
+            cell(&r.kind),
             if r.hit { "✓" } else { "✗" },
             r.found_rva.map(|v| format!("0x{v:X}")).unwrap_or_default(),
             r.hit_count,
-            r.note
+            cell(&r.note)
         ));
     }
     md.push_str(&format!("\n## LLM 语义比对\n\n{llm_review}\n"));

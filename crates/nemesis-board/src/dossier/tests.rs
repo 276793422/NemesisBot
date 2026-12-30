@@ -1575,6 +1575,80 @@ fn timeline_comment_and_activity_lines_sanitized() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
+/// BUG-20261230-025 回归锁：README 缺口注记渲染汇点消毒。注记文案内嵌
+/// 派发 worker 名（用户自设节点名，announce/peers 无字符集校验——008
+/// timeline 行同源威胁），003/008 只钉了任务树表/timeline/指派列，缺口
+/// 注记列表行漏网——换行 worker 名把 `- ⚠` 条目拆成独立行。
+#[test]
+fn readme_gap_note_worker_name_newline_sanitized() {
+    let (store, dir) = temp_store("gapnote");
+    let ws = temp_dir("wsgapnote");
+    let issue = store.create_issue(new_issue("普通任务")).expect("create");
+    store
+        .insert_dispatch(
+            "task-gap-1",
+            issue.id,
+            "Node\r\nB|injector",
+            &Actor::admin("tester"),
+        )
+        .expect("dispatch");
+    let out_root = ws.join("logs").join("dossiers");
+    let outcome =
+        export_issue_tree(&store, &issue.number, &ws, &out_root, &NO_USAGE, None).expect("export");
+
+    let readme = std::fs::read_to_string(outcome.root.join("README.md")).unwrap();
+    let rows: Vec<&str> = readme
+        .lines()
+        .filter(|l| l.contains("执行档案未落地"))
+        .collect();
+    assert_eq!(rows.len(), 1, "缺口注记换行不得拆行：{readme}");
+    assert!(
+        rows[0].starts_with("- ⚠ ") && rows[0].contains(r"Node  B\|injector"),
+        "缺口注记 worker 名必须折叠换行并转义 |：{rows:?}"
+    );
+    assert!(
+        !readme
+            .lines()
+            .any(|l| l.contains("injector") && !l.starts_with("- ⚠ ")),
+        "worker 名换行后的尾巴不得成为独立行：{readme}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// BUG-20261230-025 回归锁：README 过程材料收录情况行渲染汇点折行。收录
+/// 行由收集器以静态字面量 + 计数 + 本机路径 display 组装（Unix 目录名可含
+/// 换行，Windows 建不出这种目录故直测渲染函数）——一个子源恒占一行。
+#[test]
+fn readme_process_bullets_fold_newlines() {
+    let (store, dir) = temp_store("procbullet");
+    let readme = render_readme(
+        &store,
+        &[],
+        "NB-1",
+        &[],
+        &[],
+        false,
+        &["`process/spill/` — 源 /ws/a\n无匹配会话目录".to_string()],
+    );
+    let rows: Vec<&str> = readme
+        .lines()
+        .filter(|l| l.contains("process/spill"))
+        .collect();
+    assert_eq!(rows.len(), 1, "过程材料行换行不得拆行：{readme}");
+    assert!(
+        rows[0].contains("/ws/a 无匹配会话目录"),
+        "过程材料行须折行：{rows:?}"
+    );
+    assert!(
+        !readme
+            .lines()
+            .any(|l| l.contains("无匹配会话目录") && !l.starts_with("- ")),
+        "换行后的尾巴不得成为独立行：{readme}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // BUG-20261222-006：档案 timeline.jsonl 撕裂尾不静默吞掉整段时间线（修复前
 // read_to_string 整文件失败 → `let Ok(body) else` 跳过 → 档案时间线节消失）。
 #[test]

@@ -258,24 +258,28 @@ pub fn write_files(report_dir: &Path, s: &HardeningSuggestion) -> Result<()> {
     let json = serde_json::to_string_pretty(s).context("serialize hardening.json")?;
     std::fs::write(report_dir.join(HARDENING_JSON), json)
         .with_context(|| format!("write {}", HARDENING_JSON))?;
+    // BUG-20261230-025：元信息记录行（类型 / 模型 / 命中规则 / 修改说明）只
+    // 折行——技能名、模型别名、规则 id、LLM 修改说明均无字符集校验；原文 /
+    // 加固版在围栏内，是段落正文，保留原样。
+    let line = |s: &str| nemesis_utils::sanitize::md_single_line(s);
     let mut md = String::new();
     md.push_str("# 加固建议\n\n");
     md.push_str(&format!(
         "- 类型：{}{}\n",
-        s.kind,
+        line(&s.kind),
         s.skill_name
             .as_ref()
-            .map(|n| format!("（{n}）"))
+            .map(|n| format!("（{}）", line(n)))
             .unwrap_or_default()
     ));
-    md.push_str(&format!("- 生成模型：{}\n", s.model));
+    md.push_str(&format!("- 生成模型：{}\n", line(&s.model)));
     md.push_str(&format!("- 生成时间：{}\n", s.generated_at));
     if !s.matched_rules.is_empty() {
         md.push_str("- 命中规则：");
         md.push_str(
             &s.matched_rules
                 .iter()
-                .map(|r| format!("[{}] {}", r.level, r.id))
+                .map(|r| format!("[{}] {}", line(&r.level), line(&r.id)))
                 .collect::<Vec<_>>()
                 .join("、"),
         );
@@ -283,7 +287,7 @@ pub fn write_files(report_dir: &Path, s: &HardeningSuggestion) -> Result<()> {
     }
     md.push_str("\n## 修改说明\n\n");
     for c in &s.changes {
-        md.push_str(&format!("- {c}\n"));
+        md.push_str(&format!("- {}\n", line(c)));
     }
     if s.changes.is_empty() {
         md.push_str("（模型未给修改说明）\n");

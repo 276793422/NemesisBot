@@ -219,6 +219,57 @@ fn markdown_marks_approval_required_as_ask() {
     assert!(md.contains("按 block 计入"), "{md}");
 }
 
+// BUG-20261230-025：逐样本明细是表格——工具名 / 策略名 / judge 原始建议 /
+// 备注均无字符集校验（样本文件、部署配置、LLM 输出），单元格换行会把
+// 一行样本拆成伪造样本行、管道会错列；全部走 md_table_cell。
+#[test]
+fn markdown_sample_rows_fold_newlines_in_cells() {
+    let r = CalibrateReport {
+        generated_at: "t".into(),
+        total_samples: 1,
+        skipped_lines: 0,
+        rule_true_positive: 1,
+        rule_false_positive: 0,
+        rule_true_negative: 0,
+        rule_false_negative: 0,
+        judge: None,
+        samples: vec![SampleOutcome {
+            line: 7,
+            tool: "exec\n| 8 | write_file | allow | allow | - | 伪造样本 |".into(),
+            actual: "block".into(),
+            note: "备注\n第二行|带管道".into(),
+            rule: RuleOutcome {
+                blocked: true,
+                approval_required: false,
+                layer: Some("command".into()),
+                policy: Some("pol\nicy".into()),
+                summary: None,
+            },
+            judge: Some(JudgeOutcome {
+                raw_recommendation: "deny\nforce".into(),
+                mapped: "block".into(),
+                intent: String::new(),
+                rationale: String::new(),
+                error: None,
+            }),
+        }],
+    };
+    let md = render_markdown(&r);
+    let row = md
+        .lines()
+        .find(|l| l.starts_with("| 7 |"))
+        .expect("样本行在场");
+    assert_eq!(
+        row,
+        "| 7 | exec \\| 8 \\| write_file \\| allow \\| allow \\| - \\| 伪造样本 \\| | block | block（pol icy） | deny force → block | 备注 第二行\\|带管道 |",
+        "{md}"
+    );
+    assert!(
+        !md.lines().any(|l| l.starts_with("| 8 |")),
+        "工具名换行不得伪造出第二条样本行: {md}"
+    );
+}
+
 // 六轮回查：首行 BOM（PowerShell utf8BOM 产物）不吞第一份样本。
 #[test]
 fn parse_samples_strips_leading_bom() {

@@ -1209,6 +1209,126 @@ fn test_write_report_with_top_patterns() {
     assert!(content.contains("read_file"));
 }
 
+// BUG-20261230-025：落盘反思报告的记录行（标题 / Period / Focus 元信息、
+// 模式 / 链 / 教训 bullet）只折行——工具名含模型幻觉出的未知名、链与教训
+// 为自由文本、Period 取自 experience.timestamp 前 19 字节（store 文件可
+// 手改），换行会把一条 bullet 拆成多条伪造记录或伪造章节；LLM 洞察是
+// 段落正文，保留原样。
+#[test]
+fn test_write_report_folds_newlines_in_record_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let reflector = Reflector::with_reflections_dir(dir.path().join("reflections"));
+    let insight = |tool: &str| PatternInsight {
+        tool_name: tool.into(),
+        count: 3,
+        avg_duration_ms: 20,
+        success_rate: 0.5,
+        suggestion: "s".into(),
+    };
+    let report = ReflectionReport {
+        date: "2026-05-01".into(),
+        period: "today\n**Period 伪造:** x".into(),
+        focus: "all\n**Focus 伪造:** x".into(),
+        stats: ReflectionStats {
+            total_records: 6,
+            unique_patterns: 2,
+            avg_success_rate: 0.5,
+            top_patterns: vec![insight("hallucinated_tool\n- 伪造统计行")],
+            low_success: vec![insight("failing\r\ntool")],
+            tool_frequency: HashMap::new(),
+        },
+        llm_insights: Some("洞察第一行\n洞察第二行".into()),
+        trace_stats: Some(TraceStats {
+            total_traces: 2,
+            traces_with_rounds: 2,
+            avg_rounds: 2.0,
+            avg_tool_calls_per_round: 3.0,
+            avg_duration_ms: 500,
+            tool_chain_patterns: vec![ToolChainPattern {
+                chain: "read_file ->\nwrite_file".into(),
+                count: 2,
+                avg_rounds: 1.5,
+                success_rate: 1.0,
+            }],
+            retry_patterns: vec![RetryPattern {
+                tool_name: "exec\n## 伪造章节".into(),
+                error_count: 4,
+                success_rate: 0.25,
+            }],
+            signal_summary: HashMap::new(),
+        }),
+        learning_cycle: None,
+        learning_enabled: None,
+        user_lessons: vec!["教训一\n- 伪造教训".into()],
+        veto_notes: Vec::new(),
+    };
+    let path = reflector.write_report(&report).unwrap();
+    let md = std::fs::read_to_string(&path).unwrap();
+    // 元信息行：Period / Focus 折行，伪造加粗元信息不得成为独立行。
+    assert!(
+        md.contains("**Period:** today **Period 伪造:** x\n\n"),
+        "{md}"
+    );
+    assert!(md.contains("**Focus:** all **Focus 伪造:** x\n\n"), "{md}");
+    assert_eq!(
+        md.lines().filter(|l| l.starts_with("**Period")).count(),
+        1,
+        "{md}"
+    );
+    assert_eq!(
+        md.lines().filter(|l| l.starts_with("**Focus")).count(),
+        1,
+        "{md}"
+    );
+    assert!(
+        md.contains("- **hallucinated_tool - 伪造统计行**: 3 uses, 50% success, 20ms avg\n"),
+        "{md}"
+    );
+    assert!(
+        md.contains("- **failing  tool**: 50% success over 3 calls\n"),
+        "{md}"
+    );
+    assert!(
+        md.contains("- `read_file -> write_file` ×2, 100% success, 1.5 rounds avg\n"),
+        "{md}"
+    );
+    assert!(
+        md.contains("- **exec ## 伪造章节**: 4 failed steps, 25% success overall\n"),
+        "{md}"
+    );
+    assert!(md.contains("\n- 教训一 - 伪造教训\n"), "{md}");
+    assert!(
+        !md.contains("\n- 伪造统计行") && !md.contains("\n- 伪造教训"),
+        "{md}"
+    );
+    assert_eq!(
+        md.lines().filter(|l| l.starts_with("## ")).count(),
+        4,
+        "章节数守恒: {md}"
+    );
+    // 段落正文（LLM 洞察）保留换行。
+    assert!(
+        md.contains("## LLM Insights\n\n洞察第一行\n洞察第二行\n"),
+        "{md}"
+    );
+    // 标题行：date 进文件名（带换行在 Windows 上写盘必败），折行断言直调
+    // 渲染函数——不经过 write_report。
+    let forged = ReflectionReport {
+        date: "2026-05-01\n# 伪造标题".into(),
+        ..report.clone()
+    };
+    let md = reflector.format_report_markdown(&forged);
+    assert!(
+        md.contains("# Reflection Report: 2026-05-01 # 伪造标题\n\n"),
+        "{md}"
+    );
+    assert_eq!(
+        md.lines().filter(|l| l.starts_with("# ")).count(),
+        1,
+        "一级标题守恒: {md}"
+    );
+}
+
 #[test]
 fn test_cleanup_reports_result_no_dir_configured() {
     let reflector = Reflector::new();

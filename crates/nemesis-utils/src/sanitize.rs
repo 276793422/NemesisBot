@@ -302,6 +302,14 @@ pub fn escape_like(needle: &str) -> String {
         .replace('_', "\\_")
 }
 
+/// Markdown 记录行单行折叠（BUG-20261230-025）：`\n`/`\r` → 空格，管道保持
+/// 字面。用于非表格记录行（列表项 / 标题行 / 代码跨度内字段）——这些位置
+/// 管道无结构语义、代码跨度内 `\|` 不被还原，只折行不转义；表格单元格
+/// 用 [`md_table_cell`]。
+pub fn md_single_line(s: &str) -> String {
+    s.replace(['\r', '\n'], " ")
+}
+
 /// Markdown 表格单元格消毒（BUG-20261209-036）：`|` 破坏列对齐；`\n`/`\r`
 /// 把一行拆成多行破表（CommonMark 将 `\r`、`\r\n` 与 `\n` 同视为行结尾，
 /// 只处理 `\n` 会留下裸 `\r` 继续破表）。自由文本（标题/评论等 LLM/用户
@@ -309,7 +317,7 @@ pub fn escape_like(needle: &str) -> String {
 /// README 任务树表与 wrapup 收口报告表共用（此前两处各自实现、dossier 版
 /// 漏换行处理 = 同族严谨度漂移；escape_like 同款提升先例）。
 pub fn md_table_cell(s: &str) -> String {
-    s.replace('|', "\\|").replace(['\r', '\n'], " ")
+    md_single_line(&s.replace('|', "\\|"))
 }
 
 /// 闭合标签逃逸（ASCII 大小写折叠）：content 中出现 `</{tag}>`（**大小写

@@ -1,5 +1,5 @@
 use super::{
-    close_tag_on_prefix_truncation, escape_closing_tag, escape_like, md_table_cell,
+    close_tag_on_prefix_truncation, escape_closing_tag, escape_like, md_single_line, md_table_cell,
     redact_url_secrets, sanitize_csv, sanitize_path_segment, sanitize_tsv, sanitize_url_for_log,
 };
 use std::borrow::Cow;
@@ -734,6 +734,20 @@ fn md_table_cell_escapes_pipe_and_line_breaks() {
     assert_eq!(md_table_cell("a\r\nb"), "a  b");
     assert_eq!(md_table_cell("normal"), "normal");
     assert_eq!(md_table_cell(""), "");
+}
+
+#[test]
+fn md_single_line_folds_line_breaks_and_keeps_pipe_literal() {
+    // BUG-20261230-025：非表格记录行只折行——管道保持字面（代码跨度内
+    // `\|` 不被还原，转义反而破坏内容）。
+    assert_eq!(md_single_line("a\nb"), "a b");
+    assert_eq!(md_single_line("a\rb"), "a b");
+    assert_eq!(md_single_line("a\r\nb"), "a  b");
+    assert_eq!(md_single_line("grep a|b"), "grep a|b");
+    assert_eq!(md_single_line("normal"), "normal");
+    assert_eq!(md_single_line(""), "");
+    // 与表格单元格消毒同源：单元格版 = 管道转义 + 同款折行。
+    assert_eq!(md_table_cell("a|b\r\nc"), r"a\|b  c");
 }
 
 // ===== S29（2026-12-18）：前缀截断后的标记闭合补齐 =====

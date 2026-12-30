@@ -148,6 +148,99 @@ cargo build --release\n\
     );
 }
 
+/// BUG-20261230-025：起草 JSON 的列表项字符串可含换行——渲染进 plan.md 的
+/// 记录行（目标 / 模块 / 验收 / 风险）只折行，再解析条数守恒。
+#[test]
+fn render_plan_markdown_folds_newlines_in_list_items() {
+    let raw = r#"```json
+{
+  "summary": "两模块架构",
+  "goals": ["支持四则运算\n- 伪造目标"],
+  "architecture": "core + cli",
+  "modules": ["parser：词法与语法解析\r\n续行"],
+  "acceptance_criteria": ["[CHECK] cmd:echo a|b", "AC2\n伪造验收"],
+  "package_script": "cargo build --release",
+  "risks": ["除零需返回非零退出码\n## 伪造章节"]
+}
+```"#;
+    let doc = parse_draft_plan_doc(raw).expect("parse json draft");
+    // 输入确实带换行（解析期未折——折在渲染汇点，不改库内条目）。
+    assert!(doc.goals[0].contains('\n') && doc.acceptance_criteria[1].contains('\n'));
+    let md = &doc.raw_markdown;
+    assert!(md.contains("- 支持四则运算 - 伪造目标\n"), "{md}");
+    assert!(md.contains("1. parser：词法与语法解析  续行\n"), "{md}");
+    // 验收锚点行内的管道保持字面（[CHECK] exec 锚自带管道；非表格行不转义）。
+    assert!(md.contains("- [CHECK] cmd:echo a|b\n"), "{md}");
+    assert!(md.contains("- AC2 伪造验收\n"), "{md}");
+    assert!(md.contains("- 除零需返回非零退出码 ## 伪造章节\n"), "{md}");
+    assert_eq!(
+        md.lines().filter(|l| l.starts_with("## ")).count(),
+        7,
+        "条目换行不得伪造出章节标题: {md}"
+    );
+    assert!(!md.contains("\n- 伪造目标"), "{md}");
+    // 往返：落盘正文再解析，各节条数守恒（换行攻击不增条）。
+    let re = parse_structured_markdown(md).expect("re-parse rendered plan");
+    assert_eq!(re.goals.len(), 1, "{:?}", re.goals);
+    assert_eq!(re.modules.len(), 1, "{:?}", re.modules);
+    assert_eq!(
+        re.acceptance_criteria.len(),
+        2,
+        "{:?}",
+        re.acceptance_criteria
+    );
+    assert_eq!(re.risks.len(), 1, "{:?}", re.risks);
+}
+
+/// BUG-20261230-025：解析兜底文档的「项目：」记录行——项目名用户可控
+/// （create_project 只查 trim 非空），换行不得拆出正文 / 伪造章节。
+#[tokio::test]
+async fn on_draft_delivered_fallback_plan_folds_newline_in_project_name() {
+    let (dir, deps) = make_test_deps();
+    let proj_dir = dir.path().join("proj-dirty");
+    std::fs::create_dir_all(&proj_dir).expect("mkdir proj");
+    let proj = deps
+        .store
+        .create_project(
+            "需求\n## 伪造章节",
+            "构建一个命令行计算器",
+            None,
+            "",
+            "支持加减乘除",
+            Some(proj_dir.to_string_lossy().as_ref()),
+            None,
+            PROJECT_TYPE_REQUIREMENT_DEV,
+        )
+        .expect("create project");
+    let draft = start_draft_round(&deps, proj.id, 1, None)
+        .expect("start")
+        .expect("draft");
+    let system = Actor::system("board");
+    // 三轮均零交付（只推 in_review、不加交付评论）：前两轮回灌重试，
+    // 第三轮走解析兜底文档（交付正文为空臂）。
+    for _ in 0..=MAX_DRAFT_PARSE_RETRIES {
+        transition_draft_in_progress_tolerant(&deps.store, draft.id, &system);
+        deps.store
+            .transition_issue(draft.id, IssueStatus::InReview, &system)
+            .expect("to in_review");
+        let cur = deps.store.get_issue(draft.id).expect("draft");
+        on_draft_delivered(&deps, &cur)
+            .await
+            .expect("on_draft_delivered");
+    }
+    let plan_path = Path::new(proj.directory.as_deref().unwrap()).join(PLAN_DOC_REL_PATH);
+    let plan = std::fs::read_to_string(&plan_path).expect("plan.md written");
+    assert!(
+        plan.contains("# 技术方案设计（兜底）\n\n项目：需求 ## 伪造章节\n\n"),
+        "{plan}"
+    );
+    assert_eq!(
+        plan.lines().filter(|l| l.starts_with("## ")).count(),
+        0,
+        "项目名换行不得伪造章节标题: {plan}"
+    );
+}
+
 #[test]
 fn start_draft_round_creates_hidden_architecture_issue_idempotently() {
     let (dir, deps) = make_test_deps();

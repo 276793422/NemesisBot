@@ -357,23 +357,29 @@ pub fn reconcile_dispatch_references(
 /// 人读投影渲染（README.md）。结构固定分节：项目卡 / 自有资产 / 引用 /
 /// 档案导出 / 对账时刻。渲染是纯函数（同 manifest 同字节）。
 pub fn render_readme(m: &HomeManifest) -> String {
+    // BUG-20261230-025：记录行只折行不转义——项目名 / 引用键 / 注记（内嵌
+    // issue 标题）与代码跨度内字段（目录 / 节点 id / 来源会话）来自用户与
+    // 对端节点，换行会把记录行拆成正文行；代码跨度内 `\|` 不被还原。
+    let line = |s: &str| nemesis_utils::sanitize::md_single_line(s);
     let p = &m.project;
+    let name = line(&p.name);
     let mut out = String::new();
-    out.push_str(&format!("# 看板项目会话资产：{}\n\n", p.name));
+    out.push_str(&format!("# 看板项目会话资产：{name}\n\n"));
     out.push_str(&format!(
-        "- 项目：{}（pid={}，类型：{}）\n",
-        p.name, p.pid, p.project_type
+        "- 项目：{name}（pid={}，类型：{}）\n",
+        p.pid, p.project_type
     ));
     out.push_str(&format!(
         "- 会话键：`board:project:{}`（本项目全部过程资产收拢于本目录）\n",
         p.pid
     ));
     if let Some(dir) = p.directory.as_deref().filter(|s| !s.is_empty()) {
-        out.push_str(&format!("- 项目目录（交付树）：`{dir}`\n"));
+        out.push_str(&format!("- 项目目录（交付树）：`{}`\n", line(dir)));
     }
     if let Some(src) = p.created_by_session.as_deref().filter(|s| !s.is_empty()) {
         out.push_str(&format!(
-            "- 创建来源会话：`{src}`（对话本体不收拢，仅记来源）\n"
+            "- 创建来源会话：`{}`（对话本体不收拢，仅记来源）\n",
+            line(src)
         ));
     }
     out.push_str("\n## 自有资产（物理收拢）\n\n");
@@ -388,14 +394,14 @@ pub fn render_readme(m: &HomeManifest) -> String {
             let loc = r
                 .location
                 .as_deref()
-                .map(|l| format!(" @ `{l}`"))
+                .map(|l| format!(" @ `{}`", line(l)))
                 .unwrap_or_default();
             let note = r
                 .note
                 .as_deref()
-                .map(|n| format!("—— {n}"))
+                .map(|n| format!("—— {}", line(n)))
                 .unwrap_or_default();
-            out.push_str(&format!("- [{}] {}{loc}{note}\n", r.kind, r.key));
+            out.push_str(&format!("- [{}] {}{loc}{note}\n", r.kind, line(&r.key)));
         }
     }
     if !m.dossier_exports.is_empty() {
@@ -403,7 +409,9 @@ pub fn render_readme(m: &HomeManifest) -> String {
         for e in &m.dossier_exports {
             out.push_str(&format!(
                 "- `{}`（{}，{}）\n",
-                e.root, e.scope, e.exported_at
+                line(&e.root),
+                e.scope,
+                e.exported_at
             ));
         }
     }

@@ -365,3 +365,79 @@ fn render_readme_sections() {
     empty.references.clear();
     assert!(render_readme(&empty).contains("尚无"));
 }
+
+#[test]
+fn render_readme_folds_newlines_in_record_lines() {
+    // BUG-20261230-025：项目名 / 引用键 / 节点 id / 注记（内嵌 issue 标题）
+    // 携带换行会把记录行拆成正文行——渲染点只折行（非表格行），代码跨度
+    // 内管道保持字面。
+    let dirty = HomeManifest {
+        version: MANIFEST_VERSION,
+        project: HomeProjectMeta {
+            directory: Some("/tmp/a\nb".into()),
+            created_by_session: Some("agent:main\r\nx".into()),
+            ..meta(11, "项目\n伪造行", None)
+        },
+        own_assets: Vec::new(),
+        references: vec![ReferenceEntry {
+            kind: "worker_dispatch".into(),
+            key: "cluster_rpc:Node\r\nB/tk-9".into(),
+            location: Some("Node\r\nB|injector".into()),
+            note: Some("issue NB-3（标题\n- 伪造条目）派发实态 delivered".into()),
+            recorded_at: "2026-12-30T00:00:00+08:00".into(),
+        }],
+        dossier_exports: vec![DossierExportEntry {
+            root: "home/dossiers/x\ny".into(),
+            scope: "whole_project".into(),
+            exported_at: "2026-12-30T00:00:00+08:00".into(),
+        }],
+        reconciled_at: None,
+    };
+    let readme = render_readme(&dirty);
+    let count = |needle: &str| readme.matches(needle).count();
+
+    assert_eq!(count("# 看板项目会话资产："), 1, "{readme}");
+    assert!(
+        readme.contains("# 看板项目会话资产：项目 伪造行\n"),
+        "{readme}"
+    );
+    assert!(readme.contains("- 项目：项目 伪造行（pid=11"), "{readme}");
+    assert!(
+        readme.contains("- 项目目录（交付树）：`/tmp/a b`"),
+        "{readme}"
+    );
+    assert!(
+        readme.contains("- 创建来源会话：`agent:main  x`"),
+        "{readme}"
+    );
+    // 引用行恒一条：键 / 节点 id / 注记全部折行，代码跨度内管道字面保留。
+    assert_eq!(count("- [worker_dispatch] "), 1, "{readme}");
+    assert!(
+        readme.contains(
+            "- [worker_dispatch] cluster_rpc:Node  B/tk-9 @ `Node  B|injector`—— issue NB-3（标题 - 伪造条目）派发实态 delivered\n"
+        ),
+        "{readme}"
+    );
+    assert!(
+        !readme.contains("\n- 伪造条目"),
+        "注记换行不得伪造出新列表项: {readme}"
+    );
+    assert!(
+        readme.contains("- `home/dossiers/x y`（whole_project"),
+        "{readme}"
+    );
+    // 行数守恒：与同内容「已折行」形态逐行等价（换行攻击不增行）。
+    let mut clean = dirty.clone();
+    clean.project.name = "项目 伪造行".into();
+    clean.project.directory = Some("/tmp/a b".into());
+    clean.project.created_by_session = Some("agent:main  x".into());
+    clean.references[0].key = "cluster_rpc:Node  B/tk-9".into();
+    clean.references[0].location = Some("Node  B|injector".into());
+    clean.references[0].note = Some("issue NB-3（标题 - 伪造条目）派发实态 delivered".into());
+    clean.dossier_exports[0].root = "home/dossiers/x y".into();
+    assert_eq!(
+        readme,
+        render_readme(&clean),
+        "换行折空格后应与净形逐字节一致"
+    );
+}

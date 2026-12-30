@@ -1204,7 +1204,9 @@ fn render_readme(
     if !notes.is_empty() {
         let _ = writeln!(out, "\n## 缺口注记\n");
         for n in notes {
-            let _ = writeln!(out, "- ⚠ {n}");
+            // BUG-20261230-025：缺口注记内嵌派发 worker 名（用户自设节点名，
+            // 无字符集校验）——渲染汇点统一消毒，防换行拆行。
+            let _ = writeln!(out, "- ⚠ {}", nemesis_utils::sanitize::md_table_cell(n));
         }
     }
 
@@ -1237,7 +1239,9 @@ fn render_readme(
     // 也是状态行不是缺口）。
     let _ = writeln!(out, "\n## 过程材料（process/）\n");
     for b in process_bullets {
-        let _ = writeln!(out, "- {b}");
+        // BUG-20261230-025：收录情况行含本机路径（spill 源目录 display）
+        // ——汇点统一折行，一个子源恒占一行。
+        let _ = writeln!(out, "- {}", nemesis_utils::sanitize::md_single_line(b));
     }
     out
 }

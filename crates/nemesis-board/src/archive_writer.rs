@@ -108,10 +108,12 @@ pub fn write_plan_milestone(store: &BoardStore, parent: &Issue, subs: &[PlannedS
         if !sub.required_role.is_empty() || !sub.required_tags.is_empty() {
             body.push_str(&format!(
                 "- 派发需求：role={} tags={:?}\n",
+                // BUG-20261230-025：role 无格式校验（parse_plan 只校验
+                // backend/profession/capabilities），换行拆行——只折行。
                 if sub.required_role.is_empty() {
-                    "—"
+                    "—".to_string()
                 } else {
-                    &sub.required_role
+                    nemesis_utils::sanitize::md_single_line(&sub.required_role)
                 },
                 sub.required_tags
             ));
@@ -122,9 +124,16 @@ pub fn write_plan_milestone(store: &BoardStore, parent: &Issue, subs: &[PlannedS
         // 环境能力硬条件（批）：档案留痕——停车归因需要看到拆解时
         // 写了什么能力条件。
         if !sub.required_capabilities.is_empty() {
+            // BUG-20261230-025：纵深防御折行——parse_plan 形态校验已拒含空白
+            // 的能力词（planner::capabilities_format_error），本函数是 pub 汇点、
+            // 不假设调用方都走过校验臂。
             body.push_str(&format!(
                 "- 环境能力：{}\n",
-                sub.required_capabilities.join("/")
+                sub.required_capabilities
+                    .iter()
+                    .map(|c| nemesis_utils::sanitize::md_single_line(c))
+                    .collect::<Vec<_>>()
+                    .join("/")
             ));
         }
         if !sub.depends_on.is_empty() {
@@ -143,7 +152,12 @@ pub fn write_plan_milestone(store: &BoardStore, parent: &Issue, subs: &[PlannedS
             .next()
             .filter(|l| !l.trim().is_empty())
         {
-            body.push_str(&format!("- 验收首行：{ac}\n"));
+            // BUG-20261230-025：`lines()` 只按 `\n` 切并剥行尾 `\r`，行内孤立
+            // `\r` 仍是 CommonMark 行结尾——首行记录行统一折行。
+            body.push_str(&format!(
+                "- 验收首行：{}\n",
+                nemesis_utils::sanitize::md_single_line(ac)
+            ));
         }
         body.push('\n');
     }
@@ -214,8 +228,13 @@ pub fn write_dispatch_milestone(
         );
         return;
     }
+    // BUG-20261230-025：记录行只折行——目标 worker 名 / task_id 无字符集
+    // 校验，换行会把元信息行拆成正文行（任务文本是段落正文，保留原样）。
+    let line = |s: &str| nemesis_utils::sanitize::md_single_line(s);
+    let target_line = line(target);
+    let task_line = line(task_id);
     let body = format!(
-        "# 派发记录 {}\n\n- 时间：{}（master 本机时间）\n- 目标 worker：{target}\n- task_id：`{task_id}`\n- 基线：{}\n\n## 任务文本\n\n{}\n",
+        "# 派发记录 {}\n\n- 时间：{}（master 本机时间）\n- 目标 worker：{target_line}\n- task_id：`{task_line}`\n- 基线：{}\n\n## 任务文本\n\n{}\n",
         issue.number,
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
         baseline_marker.unwrap_or("（P2 阶段未启用基线；P4 起填充）"),
@@ -269,8 +288,10 @@ pub fn write_delivery_milestone(
         );
         return;
     }
+    // BUG-20261230-025：worker 为回报节点可读名（无字符集校验），元信息行折行。
+    let worker_line = nemesis_utils::sanitize::md_single_line(worker);
     let body = format!(
-        "# 交付记录 {}\n\n- 时间：{}（master 本机时间）\n- worker：{worker}\n- 结果：{}\n\n## 摘要\n\n{}\n",
+        "# 交付记录 {}\n\n- 时间：{}（master 本机时间）\n- worker：{worker_line}\n- 结果：{}\n\n## 摘要\n\n{}\n",
         issue.number,
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
         if ok { "✅ 成功" } else { "⛔ 失败" },
@@ -318,10 +339,15 @@ pub fn write_review_milestone(
         honest_failure(store, issue, "review/NB-xx.md", "档案目录脚手架缺失");
         return;
     }
+    // BUG-20261230-025：决策者节点名无字符集校验，元信息行折行。
+    let line = |s: &str| nemesis_utils::sanitize::md_single_line(s);
     let body = format!(
-        "# 评审记录 {}\n\n- 时间：{}（master 本机时间）\n- 决策者节点：{node_id}\n- 决策：{decision}（verdict={verdict}）\n\n```json\n{}\n```\n",
+        "# 评审记录 {}\n\n- 时间：{}（master 本机时间）\n- 决策者节点：{}\n- 决策：{}（verdict={}）\n\n```json\n{}\n```\n",
         issue.number,
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        line(node_id),
+        line(decision),
+        line(verdict),
         serde_json::to_string_pretty(details).unwrap_or_else(|_| details.to_string()),
     );
     let path = root

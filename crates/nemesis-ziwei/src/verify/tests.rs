@@ -1,6 +1,6 @@
 //! verify 门面单测（纯逻辑面；PE 依赖的降级/找回链路在 m5_live 实弹）。
 
-use super::{pre_attach_guard, sha256_hex, verify_profile, write_once_report};
+use super::{pre_attach_guard, render_recover_md, sha256_hex, verify_profile, write_once_report};
 use crate::profile::{
     AttachInfo, FunctionDef, LocateKind, LocateSpec, Machine, Profile, ProfileStatus, ProfileStore,
     SCHEMA_VERSION, TargetFingerprint, Verification, VerifyPolicy,
@@ -299,4 +299,72 @@ fn recover_confirm_refuses_empty_functions_and_zero_anchor_functions() {
     );
 
     let _ = nemesis_utils::fsutil::remove_dir_all_retry(&ws);
+}
+
+// BUG-20261230-025：找回报告是落盘 markdown——函数名来自 profile（上游仅校验
+// 非空）、锚注记内嵌导入表原始文本、目标 exe 路径来自外部：单元格换行会
+// 伪造出第二行锚记录、管道会错列，记录行换行会拆出伪造正文。
+#[test]
+fn render_recover_md_folds_newlines_in_table_cells() {
+    use nemesis_ziwei_rev::recover::{AnchorRescan, RecoverVerdict};
+    let p = minimal_profile(None);
+    let row = |index: usize, function: &str, hit: bool, note: &str| AnchorRescan {
+        index,
+        function: function.to_string(),
+        kind: "import_call_seq".to_string(),
+        hit,
+        found_rva: if hit { Some(0x1234) } else { None },
+        hit_count: usize::from(hit),
+        note: note.to_string(),
+        excluded: false,
+    };
+    let verdict = RecoverVerdict {
+        anchors_total: 2,
+        anchors_supported: 2,
+        anchors_hit: 1,
+        verdict: "partially_recoverable".to_string(),
+        per_anchor: vec![
+            row(
+                0,
+                "推送\n| 9 | 伪造函数",
+                true,
+                "导入表判定：a.dll!F\n| 9 | 伪造注记",
+            ),
+            row(1, "拉取|x", false, "命中\r\n第二行"),
+        ],
+    };
+    let md = render_recover_md(
+        &p,
+        &verdict,
+        "语义比对正文第一行\n语义比对正文第二行",
+        &PathBuf::from("ta\r\nrget.exe"),
+    );
+    let data_rows: Vec<&str> = md.lines().filter(|l| l.starts_with("| ")).collect();
+    assert_eq!(
+        data_rows,
+        vec![
+            "| # | 函数 | 种类 | 命中 | 位置 | 处数 | 注记 |",
+            "| 0 | 推送 \\| 9 \\| 伪造函数 | import_call_seq | ✓ | 0x1234 | 1 | 导入表判定：a.dll!F \\| 9 \\| 伪造注记 |",
+            "| 1 | 拉取\\|x | import_call_seq | ✗ |  | 0 | 命中  第二行 |",
+        ],
+        "{md}"
+    );
+    assert!(
+        !md.lines().any(|l| l.starts_with("| 9 |")),
+        "函数名 / 注记换行不得伪造锚记录行: {md}"
+    );
+    assert!(
+        md.contains("- 目标 exe：ta  rget.exe\n"),
+        "目标 exe 记录行折行: {md}"
+    );
+    assert_eq!(
+        md.lines().filter(|l| l.starts_with("- ")).count(),
+        3,
+        "记录行数守恒: {md}"
+    );
+    // LLM 语义比对是段落正文，保留换行。
+    assert!(
+        md.contains("\n## LLM 语义比对\n\n语义比对正文第一行\n语义比对正文第二行\n"),
+        "{md}"
+    );
 }

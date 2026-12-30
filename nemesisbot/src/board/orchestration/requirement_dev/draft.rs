@@ -440,6 +440,9 @@ fn clean_lines(items: &[String]) -> Vec<String> {
 
 /// 将 [`DraftPlanDoc`] 渲染为规范 `docs/plan.md` 正文。
 pub(crate) fn render_plan_markdown(doc: &DraftPlanDoc) -> String {
+    // BUG-20261230-025：列表项来自起草交付的 JSON 字符串（可含换行），
+    // 记录行只折行——换行会把一个 bullet 拆成多条伪造记录。
+    let line = |s: &str| nemesis_utils::sanitize::md_single_line(s);
     let mut out = String::new();
     out.push_str("# 技术方案设计\n\n");
 
@@ -452,7 +455,7 @@ pub(crate) fn render_plan_markdown(doc: &DraftPlanDoc) -> String {
     if !doc.goals.is_empty() {
         out.push_str("## 核心目标\n\n");
         for g in &doc.goals {
-            out.push_str(&format!("- {g}\n"));
+            out.push_str(&format!("- {}\n", line(g)));
         }
         out.push('\n');
     }
@@ -466,7 +469,7 @@ pub(crate) fn render_plan_markdown(doc: &DraftPlanDoc) -> String {
     if !doc.modules.is_empty() {
         out.push_str("## 模块与子任务规划\n\n");
         for (i, m) in doc.modules.iter().enumerate() {
-            out.push_str(&format!("{}. {m}\n", i + 1));
+            out.push_str(&format!("{}. {}\n", i + 1, line(m)));
         }
         out.push('\n');
     }
@@ -476,7 +479,7 @@ pub(crate) fn render_plan_markdown(doc: &DraftPlanDoc) -> String {
         out.push_str("- （待补充验收标准）\n\n");
     } else {
         for ac in &doc.acceptance_criteria {
-            out.push_str(&format!("- {ac}\n"));
+            out.push_str(&format!("- {}\n", line(ac)));
         }
         out.push('\n');
     }
@@ -494,7 +497,7 @@ pub(crate) fn render_plan_markdown(doc: &DraftPlanDoc) -> String {
     if !doc.risks.is_empty() {
         out.push_str("## 风险与约束\n\n");
         for r in &doc.risks {
-            out.push_str(&format!("- {r}\n"));
+            out.push_str(&format!("- {}\n", line(r)));
         }
         out.push('\n');
     }
@@ -1215,9 +1218,10 @@ pub(crate) async fn on_draft_delivered(
                 }
             };
             let raw_md = if delivery_text.trim().is_empty() {
+                // BUG-20261230-025：项目名用户可控（无字符集校验），记录行折行。
                 format!(
                     "# 技术方案设计（兜底）\n\n项目：{}\n\n（起草单未产出正文，请在工作台编辑或驳回重做）\n",
-                    project.name
+                    nemesis_utils::sanitize::md_single_line(&project.name)
                 )
             } else {
                 format!("{}\n", delivery_text.trim())

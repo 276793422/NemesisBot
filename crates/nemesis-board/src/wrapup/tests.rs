@@ -381,6 +381,43 @@ fn wrapup_sanitizes_all_user_controlled_interpolations() {
     );
 }
 
+/// BUG-20261230-025 回归锁：行为闸节 parts 汇合点消毒。规格触点 payload
+/// 的 version 是蒸馏 LLM 产物 as_str 直取（version_of 只 trim 首尾，内部
+/// 换行/竖线存活）；010 横扫只钉了标题/assumptions/summary/origin（其
+/// spec 夹具 version 为干净 "v1"），本臂漏网——换行 version 把闸条目
+/// 拆成两行。
+#[test]
+fn gate_section_spec_version_payload_sanitized() {
+    let store = temp_store("gatever");
+    let project = make_project(&store, "版本消毒");
+    let issue = make_issue(&store, "普通单", project.id);
+    hang_tp(
+        &store,
+        issue.id,
+        project.id,
+        crate::models::TouchpointKind::Spec,
+        r#"{"version":"v2\r\n恶|意行","spec":"草案","distilled":true}"#,
+    );
+
+    let report = render_project_report(&store, project.id, &[]).unwrap();
+    let gate: Vec<&str> = report
+        .lines()
+        .filter(|l| l.starts_with("- NB-") && l.contains("规格蒸馏"))
+        .collect();
+    assert_eq!(gate.len(), 1, "行为闸条目不得被 version 换行拆开：{report}");
+    assert!(
+        gate[0].contains(r"规格蒸馏 ✅（v2  恶\|意行）"),
+        "version 须折叠换行并转义 |：{:?}",
+        gate[0]
+    );
+    assert!(
+        !report
+            .lines()
+            .any(|l| l.contains("意行）") && !l.starts_with("- NB-")),
+        "version 换行后的尾巴不得成为独立行：{report}"
+    );
+}
+
 #[cfg(feature = "requirement-dev")]
 #[test]
 fn wrapup_includes_eight_step_record_section_for_requirement_dev() {

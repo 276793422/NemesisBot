@@ -135,6 +135,121 @@ fn plan_milestone_sanitizes_titles() {
     );
 }
 
+/// BUG-20261230-025：010 横扫把里程碑元信息行判「净」的前提（节点名属集群
+/// 身份校验面）不成立（008 已证 worker 名无字符集校验）——派发 / 交付 /
+/// 评审三份记录的元信息行此前零消毒，换行拆行。只折行不转义（非表格行）。
+#[test]
+fn milestone_meta_lines_fold_newlines() {
+    let store = temp_store("metasani");
+    let (_pid, issue, root) = fixture(&store, "metasaniproj");
+    let rec = root.join("records").join(&issue.number);
+
+    write_dispatch_milestone(&store, &issue, "Node\r\nB|injector", "task\n-1", None);
+    let disp = std::fs::read_to_string(rec.join("dispatch.md")).unwrap();
+    assert_eq!(
+        disp.lines()
+            .filter(|l| l.starts_with("- 目标 worker："))
+            .count(),
+        1,
+        "{disp}"
+    );
+    assert!(disp.contains("- 目标 worker：Node  B|injector\n"), "{disp}");
+    assert!(disp.contains("- task_id：`task -1`\n"), "{disp}");
+
+    write_delivery_milestone(&store, &issue, "Node\nB", true, "摘要正文\n第二行保留");
+    let del = std::fs::read_to_string(rec.join("delivery.md")).unwrap();
+    assert!(del.contains("- worker：Node B\n"), "{del}");
+    assert_eq!(
+        del.lines().filter(|l| l.starts_with("- worker：")).count(),
+        1,
+        "{del}"
+    );
+    // 摘要是段落正文：原样保留（不在记录行消毒范围）。
+    assert!(del.ends_with("摘要正文\n第二行保留\n"), "{del}");
+
+    write_review_milestone(
+        &store,
+        &issue,
+        "Node\r\nB",
+        "auto_accept",
+        "PASS",
+        &serde_json::json!({ "decision": "auto_accept" }),
+    );
+    let rev = std::fs::read_to_string(
+        root.join("docs")
+            .join("review")
+            .join(format!("{}.md", issue.number)),
+    )
+    .unwrap();
+    assert!(rev.contains("- 决策者节点：Node  B\n"), "{rev}");
+    assert_eq!(
+        rev.lines()
+            .filter(|l| l.starts_with("- 决策者节点："))
+            .count(),
+        1,
+        "{rev}"
+    );
+}
+
+/// BUG-20261230-025：plan.md 子单记录行折行。可达位点两处——role 无格式
+/// 校验（parse_plan 只校验 backend/profession/capabilities）、验收首行
+/// `.lines()` 不剥行内孤立 `\r`（CommonMark 行结尾）。能力词行上游已校验
+/// （planner::capabilities_format_error：严格臂拒、宽和臂剔除——锁见
+/// planner/tests.rs capabilities_*），汇点折行是纵深防御：本函数 pub，不
+/// 假设调用方都走过校验臂。
+#[test]
+fn plan_milestone_folds_unvalidated_record_lines() {
+    let store = temp_store("capsani");
+    let (_pid, issue, root) = fixture(&store, "capsaniproj");
+    let subs = vec![PlannedSubIssue {
+        required_profession: String::new(),
+        required_backend: String::new(),
+        required_capabilities: vec!["gpu".into(), "dock\ner|x".into()],
+        title: "子任务".into(),
+        description: String::new(),
+        required_role: "dev\n- 伪造派发需求".into(),
+        required_tags: vec![],
+        acceptance_criteria: "首行\r- 伪造验收行\n第二行不进首行".into(),
+        depends_on: vec![],
+        milestone: false,
+    }];
+    write_plan_milestone(&store, &issue, &subs);
+    let md = std::fs::read_to_string(root.join("docs").join("plan.md")).unwrap();
+    // 可达位点 ①：role 无校验，换行把 bullet 拆成伪造派发需求。
+    assert_eq!(
+        md.lines().filter(|l| l.starts_with("- 派发需求：")).count(),
+        1,
+        "{md}"
+    );
+    assert!(
+        md.contains("- 派发需求：role=dev - 伪造派发需求 tags=[]\n"),
+        "{md}"
+    );
+    // 可达位点 ②：行内孤立 `\r` 不被 `lines()` 剥离，仍是行结尾。
+    assert_eq!(
+        md.lines().filter(|l| l.starts_with("- 验收首行：")).count(),
+        1,
+        "{md}"
+    );
+    assert!(md.contains("- 验收首行：首行 - 伪造验收行\n"), "{md}");
+    assert!(
+        md.lines().all(|l| !l.contains("第二行不进首行")),
+        "验收首行只取首行：{md}"
+    );
+    // 纵深防御：能力词行（上游已拒含空白项）同样单行化。
+    assert_eq!(
+        md.lines().filter(|l| l.starts_with("- 环境能力：")).count(),
+        1,
+        "{md}"
+    );
+    assert!(md.contains("- 环境能力：gpu/dock er|x\n"), "{md}");
+    // 换行后的尾巴不得成为独立行（伪造记录）。
+    assert!(
+        md.lines().all(|l| !l.starts_with("- 伪造")),
+        "记录行换行不得拆出伪造 bullet：{md}"
+    );
+}
+
 #[test]
 fn dispatch_and_delivery_and_review_milestones_land_in_records() {
     let store = temp_store("mile");

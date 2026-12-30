@@ -18463,6 +18463,50 @@ fn dossier_index_name_bounded_length() {
     );
 }
 
+// ---------- 落盘 markdown 记录行折行（BUG-20261230-025）----------
+
+#[test]
+fn dossier_index_content_folds_newlines_in_title_and_path() {
+    // 项目名用户可控（标题行）、档案根路径在代码跨度内：换行把标题 /
+    // 指路行拆成正文行 → 只折行不转义（代码跨度内 `\|` 不被还原）。
+    let body = dossier_index_content("项目\n# 伪造标题", "D:/dossiers/x\ny|z");
+    assert!(
+        body.starts_with("# 项目 # 伪造标题 任务档案索引\n\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("- 实际路径：`D:/dossiers/x y|z`\n\n"),
+        "{body}"
+    );
+    assert_eq!(
+        body.lines().filter(|l| l.starts_with("# ")).count(),
+        1,
+        "换行不得伪造出第二个标题: {body}"
+    );
+    assert_eq!(body.lines().count(), 5, "记录行数守恒: {body}");
+}
+
+#[test]
+fn summary_doc_header_folds_newline_in_model_alias() {
+    // 模型别名来自配置、无字符集校验：换行会把「以 records/ 为准」声明
+    // 拆出引用块。
+    let h = summary_doc_header("glm\r\n> 伪造声明", "2026-12-30T00:00:00+08:00");
+    assert_eq!(h.lines().count(), 2, "{h}");
+    assert!(
+        h.lines().all(|l| l.starts_with("> ")),
+        "声明必须整段留在引用块: {h}"
+    );
+    assert!(h.contains("模型：glm  > 伪造声明 ｜"), "{h}");
+    assert!(h.ends_with("请以 records/ 执行档案为准。\n"), "{h}");
+}
+
+#[test]
+fn archive_tree_line_folds_newline_in_file_name() {
+    // Unix 文件名可含换行：一个条目恒占一行；管道保持字面（非表格行）。
+    assert_eq!(archive_tree_line("  ", "a\nb", true), "  a b/\n");
+    assert_eq!(archive_tree_line("", "x|y.md", false), "x|y.md\n");
+}
+
 // ---------------------------------------------------------------------------
 // BUG-20261227-054：派发 Err 三分诊 R-9 前缀折叠
 // ---------------------------------------------------------------------------
