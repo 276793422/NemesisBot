@@ -122,7 +122,7 @@ html2text = "0.17"
 # 诚实报未编译；chat_log 的 FTS 增量索引挂钩 no-op）。
 rusqlite = { version = "0.41", features = ["bundled"], optional = true }
 # T2（L1 codemode）：code_run 脚本工具的 JS 引擎（optional，随 codemode
-# feature）。**声明在下方 target 门控表**——rquickjs-sys 0.14 预生成
+# feature）。**声明在下方 target 门控表**——rquickjs-sys 0.14/0.15 预生成
 # bindings 不含任何 *-linux-android 三元组（bindgen 运行时生成需宿主接管
 # NDK sysroot，不可取），android 上 codemode feature 静默无依赖，code_run
 # 模块/注册点同 cfg 诚实缺席，其余平台默认 feature 不变

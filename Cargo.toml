@@ -182,7 +182,10 @@ git2 = { version = "0.21", default-features = false }
 
 # T2（内部专项总计划 L1 codemode）：code_run 工具的 QuickJS 引擎（同步 API，
 # 每次调用独立 runtime；interrupt handler + memory limit 资源闸）。
-rquickjs = "0.14"
+# 0.14→0.15（BUG-20261230-021，RUSTSEC-2026-0709）：0.14.0 内置的 quickjs-ng
+# 快照带已知 use-after-free（<300 字节普通 JS 即可触发，code_run 跑的正是
+# LLM 产出的脚本=可达），0.15.0 起换含修复的快照。
+rquickjs = "0.15"
 
 # QUIC 漫游面（QUIC 插件化 M4 收口 2026-10-24）：iroh/iroh-relay/rcgen/rustls
 # 家族依赖已整体随迁 plugins/plugin-roaming（独立 workspace，依赖自持）——
