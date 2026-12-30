@@ -20,16 +20,25 @@ use nemesis_agent::checkpoint::CheckpointBackend;
 
 /// 唯一临时目录（Windows SystemTime tick 粒度粗——键加 AtomicU64 序号 +
 /// pid，绝不只靠时钟；见 memory test-isolation-debt 第 4 例）。
+///
+/// 名字长度刻意收窄（BUG-20261231-001）：libgit2 2.0（git2 0.22）把
+/// repo 目录路径预算收到 MAX_PATH − ("objects/pack/pack-.pack.lock" +
+/// SHA-256 hex 64) = 168 字符（1.9 时代 SHA-1 40 位时为 192）。旧名
+/// nanos 19 位 + 长前缀让 recspec 用例批量（seq 到两位数）压线 169 > 168
+/// → init_shadow 诚实回落 JSON → backend 断言红；单跑 seq 一位数 168
+/// 压线绿，CI 短用户名更短恒绿——只有本地批量红。millis 13 位 + 短前缀
+/// 把最深路径收到 ~153，余量 15 字符。唯一性三层保障：pid 单机唯一 +
+/// seq 进程内原子递增 + millis 防跨轮 pid 复用撞残留。
 fn unique_home(tag: &str) -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "nb_proj_factory_{tag}_{}_{}_{}",
+        "nb_pf_{tag}_{}_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
-            .as_nanos(),
+            .as_millis(),
         seq
     ));
     std::fs::create_dir_all(&dir).unwrap();
