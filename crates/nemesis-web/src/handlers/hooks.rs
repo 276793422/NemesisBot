@@ -102,14 +102,18 @@ impl HooksHandler {
                     "summary": summary,
                 })))
             }
-            Err(_) => Ok(Some(serde_json::json!({
-                // 没配 hooks = 常态，给可编辑的空模板（goal §七：不报错）。
+            // BUG-20261231-008：仅 NotFound 折叠为「未配置」空模板（没配
+            // hooks = 常态，goal §七）；其余读失败诚实 Err——读失败落
+            // exists:false 空模板会诱导保存全量覆盖真配置。与 automations
+            // load_triggers_from_file 的 NotFound 分流同款。
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(serde_json::json!({
                 "exists": false,
                 "content": Self::empty_template(),
                 "valid": true,
                 "error": serde_json::Value::Null,
                 "summary": events_summary(&CcEvents::default()),
             }))),
+            Err(e) => Err(format!("failed to read hooks.json: {e}")),
         }
     }
 

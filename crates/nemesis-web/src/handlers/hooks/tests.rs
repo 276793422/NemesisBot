@@ -53,6 +53,20 @@ async fn get_missing_file_returns_template_not_error() {
     }
 }
 
+/// BUG-20261231-008：读失败（hooks.json 以目录占位 = 确定性非 NotFound
+/// 错误，Windows AccessDenied / Unix IsADirectory）必须诚实 Err 不得折叠
+/// 成 exists:false 空模板——空模板形态会诱导保存全量覆盖真配置。
+#[tokio::test]
+async fn get_read_failure_is_honest_error_not_fake_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(hooks_path(&ws)).unwrap();
+    let h = HooksHandler;
+    let err = h.get(&ws.to_string_lossy()).unwrap_err();
+    assert!(err.contains("hooks.json"), "honest read error: {err}");
+}
+
 #[tokio::test]
 async fn get_existing_file_returns_content_and_summary() {
     let dir = tempfile::tempdir().unwrap();
