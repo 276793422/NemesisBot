@@ -2420,6 +2420,117 @@ async fn observing_approval_manager_notifies_then_delegates() {
     );
 }
 
+/// BUG-20270101-004 回归锁：审批 Notification 携带 `ApprovalContext` 的会话
+/// 身份。旧实现两个请求方法都硬编码空串——`_ctx` 变体拿到了 ctx.session_key
+/// 却丢弃：会话圈定的 Notification 钩子（`hooks` 工具建的唯一形态）对审批
+/// 事件永不触发（同一钩子对 question 通知正常触发），全局钩子 payload 的
+/// session_id 恒空。run_group 按组序逐个 await → 排在后面的未圈定组落盘
+/// 即前面圈定组「已裁决」的时序锚（负断言不靠睡眠）。
+#[cfg(feature = "security")]
+#[tokio::test]
+async fn observing_approval_manager_carries_ctx_session_for_scoped_hooks() {
+    use nemesis_security::auditor::{ApprovalContext, ApprovalManager, ApprovalVerdict};
+
+    // inner 不实现 ctx 变体（走 trait 默认委托）——观察器必须调 inner 的
+    // ctx 变体，默认委托链照常工作。
+    struct ApproveAll;
+    impl ApprovalManager for ApproveAll {
+        fn is_running(&self) -> bool {
+            true
+        }
+        fn request_approval_sync(
+            &self,
+            _request_id: &str,
+            _operation: &str,
+            _target: &str,
+            _risk_level: &str,
+            _reason: &str,
+            _timeout_secs: u64,
+        ) -> Result<ApprovalVerdict, String> {
+            Ok(ApprovalVerdict::approved())
+        }
+    }
+
+    fn ctx_with(session_key: &str) -> ApprovalContext {
+        ApprovalContext {
+            channel: "web".to_string(),
+            chat_id: "1".to_string(),
+            sender_id: "u".to_string(),
+            session_key: session_key.to_string(),
+            tool_args: serde_json::Value::Null,
+            batch_id: String::new(),
+        }
+    }
+
+    let sid = "s-approval";
+    let full_key = format!("{}{sid}", super::WEB_SESSION_KEY_PREFIX);
+    let tmp = tempdir();
+    let mine = tmp.join("mine.marker");
+    let theirs = tmp.join("theirs.marker");
+    let raw = tmp.join("raw.txt");
+    let raw_name = raw.file_name().expect("raw name").to_string_lossy();
+    // 未圈定组：把 stdin 载荷的 session_id 行追加落盘（payload 身份断言；
+    // 追加形态——行数 = 分发次数，负断言的时序锚）。
+    let capture = if cfg!(windows) {
+        format!("findstr session_id>>{raw_name}")
+    } else {
+        format!("grep session_id >> {raw_name}")
+    };
+    let doc = serde_json::json!({
+        "hooks": {
+            "Notification": [
+                { "scope": { "sessions": [sid] },
+                  "hooks": [ { "type": "command", "command": append_cmd(&mine, "M") } ] },
+                { "scope": { "sessions": ["s-other"] },
+                  "hooks": [ { "type": "command", "command": append_cmd(&theirs, "T") } ] },
+                { "hooks": [ { "type": "command", "command": capture } ] },
+            ]
+        }
+    })
+    .to_string();
+    let b = bridge_with(&doc, &tmp);
+    let mgr = super::ObservingApprovalManager::new(Arc::new(ApproveAll), Arc::new(b));
+
+    // (1) 生产形态：完整会话键随 ctx 进来 → 本会话圈定组命中 + payload 带身份。
+    let v = mgr
+        .request_approval_sync_ctx(
+            "r-1",
+            "write_file",
+            "/x",
+            "high",
+            "why",
+            30,
+            &ctx_with(&full_key),
+        )
+        .expect("delegated");
+    assert!(v.approved);
+    wait_marker(&mine, 1).await;
+    // 未圈定组排在两个圈定组之后：它落盘 = 本次分发前两组已裁决并执行完。
+    wait_marker(&raw, 1).await;
+    assert_eq!(
+        marker_lines(&theirs),
+        0,
+        "圈定到别的会话的钩子不得被本会话审批触发"
+    );
+    let text = std::fs::read_to_string(&raw).expect("raw capture");
+    assert!(
+        text.contains(&format!("\"session_id\":\"{full_key}\"")),
+        "payload session_id must carry the approval session: {text}"
+    );
+
+    // (2) 裸 sid 形态的会话身份同样命中（matches_session 双串语义）。
+    mgr.request_approval_sync_ctx("r-2", "write_file", "/x", "high", "why", 30, &ctx_with(sid))
+        .expect("delegated");
+    wait_marker(&mine, 2).await;
+    wait_marker(&raw, 2).await;
+
+    // (3) 无会话上下文（非 ctx 变体）：只命中未圈定组，圈定组不触发。
+    mgr.request_approval_sync("r-3", "write_file", "/x", "high", "why", 30)
+        .expect("delegated");
+    wait_marker(&raw, 3).await;
+    assert_eq!(marker_lines(&mine), 2, "无会话上下文的审批不得命中圈定组");
+}
+
 // ---------------------------------------------------------------------------
 // / 313 / 314 回归锁（cc_hooks 审计）
 // ---------------------------------------------------------------------------

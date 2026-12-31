@@ -2150,9 +2150,11 @@ impl nemesis_security::auditor::ApprovalManager for ObservingApprovalManager {
         timeout_secs: u64,
         ctx: &nemesis_security::auditor::ApprovalContext,
     ) -> Result<nemesis_security::auditor::ApprovalVerdict, String> {
+        // BUG-20270101-004：会话身份随 ctx 透传（会话圈定过滤锚 + payload
+        // session_id）——此前硬编码空串，圈定钩子对审批事件永不触发。
         spawn_notification(
             &self.bridge,
-            String::new(),
+            ctx.session_key.clone(),
             "security_ask",
             "auditor",
             serde_json::json!({
