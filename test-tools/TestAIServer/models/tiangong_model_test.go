@@ -98,3 +98,26 @@ func TestAITiangongUnknownTurn(t *testing.T) {
 		t.Fatalf("tool 轮应 IDLE: %s", out)
 	}
 }
+
+// R7015 活体驱动注入面三臂钉死（marker 只在文件内容出现，正常夹具不受扰）。
+func TestAITiangongDriveInjectionArms(t *testing.T) {
+	m := NewTestAITiangong()
+	// 空响应臂。
+	if out := m.Process(tiangongMsgs(tiangongSummarySystem + "\n\n---\n\n文件路径：x.rs\n\n文件内容：\nTIANGONG_EMPTY_SUMMARY\n")); out != "" {
+		t.Fatalf("空响应臂应返回空串: %q", out)
+	}
+	// 推脱臂（≥2 命中词 + 短文本 → 引擎 chatter 判定必中）。
+	chatter := m.Process(tiangongMsgs(tiangongSummarySystem + "\n\n---\n\n文件路径：y.rs\n\n文件内容：\nTIANGONG_CHATTER_SUMMARY\n"))
+	if !strings.Contains(chatter, "若您希望") || !strings.Contains(chatter, "请明确确认") {
+		t.Fatalf("推脱臂话术形态不符: %q", chatter)
+	}
+	// 延迟臂：非法/超限值不延迟（只验不阻塞的解析面）。
+	for _, bad := range []string{"TIANGONG_SLEEP_MS=", "TIANGONG_SLEEP_MS=abc", "TIANGONG_SLEEP_MS=999999"} {
+		if ms := sleepMsFromMarker("文件内容：\n" + bad + "\n"); ms != 0 {
+			t.Fatalf("非法延迟值 %q 应返回 0: %d", bad, ms)
+		}
+	}
+	if ms := sleepMsFromMarker("文件内容：\nTIANGONG_SLEEP_MS=1500\n"); ms != 1500 {
+		t.Fatalf("合法延迟值解析错: %d", ms)
+	}
+}

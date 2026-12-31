@@ -2,6 +2,7 @@ package models
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -43,15 +44,51 @@ func (m *TestAITiangong) Process(messages []Message) string {
 	switch {
 	case strings.Contains(prompt, "资产盘点员"):
 		return inventoryJSONFromProjection(prompt)
-	case strings.Contains(prompt, "代码文件摘要员"):
-		return summaryForPath(prompt)
 	case strings.Contains(prompt, "知识总整理员"):
 		return "# TIANGONG 项目总览（tiangong 桩综合）\n\n本项目由 tiangong 桩模型综合。从根 TIANGONG.md 开始读，按需顺子目录指针下钻。\n\n## 子目录\n\n- 各子目录：职责见其 TIANGONG.md，需要细节时下钻阅读。\n"
 	case strings.Contains(prompt, "知识整理员"):
 		dir := extractAfter(prompt, "目标目录：")
 		return "# TIANGONG（" + dir + "，tiangong 桩综合）\n\n本目录职责由桩综合占位；细节见伴生摘要。\n"
+	case strings.Contains(prompt, "代码文件摘要员"):
+		// R7015 活体驱动注入面（文件内容 marker，正常夹具不出现）：
+		//   TIANGONG_EMPTY_SUMMARY → 空响应（验收闸对空串的裁决实况）；
+		//   TIANGONG_CHATTER_SUMMARY → 推脱话术（chatter 检测 → 重试 → gap）；
+		//   TIANGONG_SLEEP_MS=<毫秒> → 人为延迟（estop/取消/硬杀窗口）。
+		if strings.Contains(prompt, "TIANGONG_EMPTY_SUMMARY") {
+			return ""
+		}
+		if strings.Contains(prompt, "TIANGONG_CHATTER_SUMMARY") {
+			return "若您希望我继续生成摘要，请明确确认。"
+		}
+		if ms := sleepMsFromMarker(prompt); ms > 0 {
+			time.Sleep(time.Duration(ms) * time.Millisecond)
+		}
+		return summaryForPath(prompt)
 	}
 	return "TIANGONG-STUB:UNKNOWN-TURN"
+}
+
+// sleepMsFromMarker 提取 TIANGONG_SLEEP_MS=<毫秒> 注入延迟（无 marker /
+// 非法值 / 超上限 60s 返回 0 不延迟）。
+func sleepMsFromMarker(prompt string) int64 {
+	const tag = "TIANGONG_SLEEP_MS="
+	idx := strings.Index(prompt, tag)
+	if idx < 0 {
+		return 0
+	}
+	rest := prompt[idx+len(tag):]
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0
+	}
+	n, err := strconv.ParseInt(rest[:end], 10, 64)
+	if err != nil || n <= 0 || n > 60000 {
+		return 0
+	}
+	return n
 }
 
 // inventoryJSONFromProjection 扫 `D ` 行生成全量裁决 JSON（目录逐字
