@@ -109,9 +109,34 @@ pub(crate) fn probe_runnable(bwrap: &Path) -> Availability {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = match wrapped.spawn() {
-        Ok(child) => child,
-        Err(err) => return Availability::Unavailable(format!("bwrap probe spawn failed: {err}")),
+    // BUG-20261231-011：刚落盘的 shim/二进制 exec 偶发 ETXTBSY（CI 满载
+    // 实证，同日两腿 MXC+coverage 先后中招）。spawn 失败是瞬时返回，重试
+    // 代价近零；只对 spawn 臂重试——timeout/非零退出是探针的真实判定，
+    // 不重试。
+    let mut child = None;
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        match wrapped.spawn() {
+            Ok(c) => {
+                child = Some(c);
+                break;
+            }
+            Err(err) => {
+                if attempt == 2 {
+                    return Availability::Unavailable(format!("bwrap probe spawn failed: {err}"));
+                }
+            }
+        }
+    }
+    let mut child = match child {
+        Some(c) => c,
+        None => {
+            return Availability::Unavailable(
+                "bwrap probe spawn failed: exhausted retries".to_string(),
+            );
+        }
     };
     let deadline = Instant::now() + PROBE_TIMEOUT;
     loop {

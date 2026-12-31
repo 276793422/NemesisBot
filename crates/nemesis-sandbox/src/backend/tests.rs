@@ -520,12 +520,10 @@ mod linux_live {
     #[test]
     fn bwrap_probe_shim_exit0_is_full() {
         let (_dir, shim) = write_probe_shim("exit0", "exit 0\n");
+        let r = crate::backend::bwrap_impl::probe_runnable(&shim);
         assert!(
-            matches!(
-                crate::backend::bwrap_impl::probe_runnable(&shim),
-                Availability::Full
-            ),
-            "exit-0 shim must probe Full"
+            matches!(r, Availability::Full),
+            "exit-0 shim must probe Full, got {r:?}"
         );
     }
 
@@ -534,8 +532,11 @@ mod linux_live {
         let (_dir, shim) = write_probe_shim("exit1", "exit 1\n");
         match crate::backend::bwrap_impl::probe_runnable(&shim) {
             Availability::Unavailable(reason) => {
+                // BUG-20261231-011：spawn 瞬时失败（ETXTBSY）的 reason 形状
+                // 是 "probe spawn failed"，与实跑失败臂 "probe failed"
+                // （带退出形态）都算合法探针结局——两者都要带 outcome。
                 assert!(
-                    reason.contains("probe failed"),
+                    reason.contains("probe failed") || reason.contains("probe spawn failed"),
                     "reason must carry probe outcome: {reason}"
                 );
             }
@@ -562,12 +563,10 @@ mod linux_live {
             "netshape",
             "printf '%s\\n' \"$@\" > \"$(dirname \"$0\")/argv.txt\"\nexit 0\n",
         );
+        let r = crate::backend::bwrap_impl::probe_runnable(&shim);
         assert!(
-            matches!(
-                crate::backend::bwrap_impl::probe_runnable(&shim),
-                Availability::Full
-            ),
-            "exit-0 shim must probe Full"
+            matches!(r, Availability::Full),
+            "exit-0 shim must probe Full, got {r:?}"
         );
         let argv = std::fs::read_to_string(dir.path().join("argv.txt")).expect("argv dump");
         assert!(
