@@ -1116,6 +1116,15 @@ use std::os::windows::process::CommandExt as _;
 fn pid_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
+        // BUG-20261231-010：tasklist /FI 的 PID 过滤域只到 i32::MAX，
+        // 超限 PID（如自检棒 4000000000）tasklist 直接报
+        // 「ERROR: Invalid query」（非零退出+空 stdout）。这类 PID 撞上
+        // BUG-20261231-007② 的「非零退出=按还在」保守臂会被永远判活，
+        // 白等整个退场等待窗（120s）。超出查询域 = tasklist 永远不可能
+        // 报告其在场，按不在场处理（真实 OS PID 远低于该界，不受影响）。
+        if pid > i32::MAX as u32 {
+            return false;
+        }
         // tasklist /FI 过滤：进程不在时 stdout 无该 PID 的 CSV 行。
         let out = std::process::Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
