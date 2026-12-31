@@ -106,6 +106,12 @@ const FIELDS: Record<string, Omit<SchemaField, 'key' | 'default'>> = {
   'tools.web.perplexity.max_results': { label: 'Perplexity 结果数上限', type: 'number', range: { min: 1, max: 20, step: 1 } },
   // ---- tools.exec（exec 同步阻塞超时上限：0/缺省=600 旧行为，生效下限 30；estop 残留窗口唯一在飞终止原语，部署主权参数）----
   'tools.exec.max_timeout_secs': { label: 'Exec 超时上限（秒，0=缺省600）', type: 'number', range: { min: 0, max: 3600, step: 30 } },
+  // ---- tools.background_detach（detach 跨重启存活总闸：false=detach 一律拒绝，
+  // true=后台任务可跨 gateway 重启被下一启收养；headless/测试不注入 = 恒拒绝）----
+  'tools.background_detach': { label: '后台任务跨重启存活（detach 总闸）', type: 'boolean' },
+  // ---- cron（定时任务扫描 misfire 宽限窗：扫描时消费，gateway 装配注入；
+  // BUG-20261231-018：r14 批次加键漏登记本 schema，contract 防漂移闸红出）----
+  'cron.misfire_grace_secs': { label: 'misfire 宽限窗（秒）', type: 'number', range: { min: 0, max: 86_400, step: 30 } },
   // ---- heartbeat ----
   'heartbeat.enabled': { label: '启用心跳', type: 'boolean' },
   'heartbeat.interval': { label: '心跳间隔（秒）', type: 'number', range: { min: 5, max: 3600, step: 5 } },
@@ -239,6 +245,7 @@ const PAGE_TITLES: Record<string, string> = {
   tools: '工具', heartbeat: '心跳', devices: '设备', logging: '日志', security: '安全',
   skills: '技能', forge: 'Forge', cluster: '集群', memory: '记忆', mcp: 'MCP',
   channels: '通道', connectors: '行动连接器', workflow: '工作流', board: '看板',
+  cron: '定时任务',
   // BUG-20261217-027：user_profile / session_error 段在 FIELDS 有注册字段，
   // 缺页标题 = schema 永远不可达（fields ↔ pages 两半必须成对）。
   user_profile: '用户习惯', session_error: '会话错误',
