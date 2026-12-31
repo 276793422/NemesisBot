@@ -90,6 +90,8 @@ impl AgentLoop {
                 // provider trait 无流式通路，TTFT 无从测量（列留 NULL）。
                 first_token_ms: None,
                 session_key: context.session_key.clone(),
+                // B74：reasoning 透传（provider 已解析；未上报 = None）。
+                reasoning_tokens: usage.reasoning_tokens,
             };
             if let Err(e) = ds.insert_request_log(&log) {
                 tracing::warn!("[AgentLoop] Failed to record usage: {e}");
@@ -173,6 +175,8 @@ impl AgentLoop {
             cache_read_cost_usd: 0.0,
             first_token_ms: None,
             session_key: context.session_key.clone(),
+            // provider 未回传 usage → reasoning 同样诚实 None。
+            reasoning_tokens: None,
         };
         if let Err(e) = ds.insert_request_log(&log) {
             tracing::warn!("[AgentLoop] Failed to record stream-interrupted ledger row: {e}");

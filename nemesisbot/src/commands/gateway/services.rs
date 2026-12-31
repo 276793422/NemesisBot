@@ -440,19 +440,28 @@ pub(crate) async fn init_services(
     #[allow(clippy::await_holding_lock)]
     async fn start_cron_scheduler(
         cron_service: &std::sync::Arc<std::sync::Mutex<nemesis_cron::service::CronService>>,
+        misfire_grace_secs: Option<u64>,
     ) {
         // 启动序列唯一持有者：此时 cron handler 未运行、无并发 lock 竞争者，
         // std guard 跨这一次性 start().await 无实际死锁风险（start(&self) 的
         // future 借用锁内数据，结构性无法先放锁；彻底解 = Arc 化 CronService
         // 去掉外层 std::Mutex，见 goal 文档债务记录）。
         let cron = cron_service.lock().unwrap();
+        // B75：停机补跑宽限窗（config `cron.misfire_grace_secs`，None =
+        // cron crate 内置默认 300s）——必须在 start() 前注入（start 内
+        // recompute_next_runs 消费）。
+        cron.set_misfire_grace_secs(misfire_grace_secs);
         if let Err(e) = cron.start().await {
             warn!("[Gateway] Cron service start note: {}", e);
         } else {
             info!("[Gateway] Cron scheduler started");
         }
     }
-    start_cron_scheduler(&cron_service).await;
+    start_cron_scheduler(
+        &cron_service,
+        cfg.cron.as_ref().and_then(|c| c.misfire_grace_secs),
+    )
+    .await;
     // armed gate：这里只 start 不 arm——arm() 被移到 Step 17 之后
     // （agent 已订阅 + web 已 bind）。此前 arm 挂在本处是
     // 的根因：boot 顺序是 arm(Step14) → web bind/state 写盘(Step17) →

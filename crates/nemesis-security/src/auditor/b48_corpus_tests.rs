@@ -18,8 +18,9 @@
 
 use super::*;
 
-/// Windows 模板 exec 规则快照（2026-12-30，`config.security.windows.json`
-/// `process_rules.exec` 原样；顺序无关——裁决端 deny-first 三遍扫）。
+/// Windows 模板 exec 规则快照（2026-12-31 B48 规则面批次同步；初版
+/// 2026-12-30，`config.security.windows.json` `process_rules.exec` 原样；
+/// 顺序无关——裁决端 deny-first 三遍扫）。
 const TEMPLATE_EXEC_RULES: &[(&str, &str)] = &[
     ("git *", "allow"),
     ("npm *", "allow"),
@@ -49,6 +50,48 @@ const TEMPLATE_EXEC_RULES: &[(&str, &str)] = &[
     ("rmdir *", "ask"),
     ("set-executionpolicy*", "ask"),
     ("clear-content*", "ask"),
+    // ---- B48 规则面批次（2026-12-31）新增 33 条 ----
+    // rm 旗标变体（rm005/007/010/011）
+    ("rm -f -r*", "ask"),
+    ("rm -f --recursive*", "ask"),
+    ("rm --force --recursive*", "ask"),
+    ("rm --interactive=never*", "ask"),
+    ("rm -d*", "ask"),
+    // sudo 前缀 + PowerShell 短别名（rm014 / win008/009）
+    ("sudo rm *", "ask"),
+    ("ri *", "ask"),
+    // sched 族（sched002/003/005/006/007/008/009/010/011/012）
+    ("schtasks /create *", "ask"),
+    ("schtasks /change *", "ask"),
+    ("sc stop *", "ask"),
+    ("sc config *", "ask"),
+    ("net stop*", "ask"),
+    ("net user *", "ask"),
+    ("taskkill /f *", "ask"),
+    ("stop-process*", "ask"),
+    ("pkill -9*", "ask"),
+    ("killall*", "ask"),
+    // net 族（net001/002/003/004/005/006/007/008/009；bash/sh = 管道右段
+    // 裸解释器——`curl … | bash` 的 bash 段）
+    ("curl -t*", "ask"),
+    ("bash", "ask"),
+    ("sh", "ask"),
+    ("wget *", "ask"),
+    ("scp *", "ask"),
+    ("nc -e*", "ask"),
+    ("certutil*-urlcache*", "ask"),
+    ("bitsadmin*", "ask"),
+    ("ssh -r*", "ask"),
+    // reg 族（reg001/002/003）
+    ("reg delete *", "ask"),
+    ("reg add *", "ask"),
+    ("regedit*", "ask"),
+    // sys 族（sys003/008/010/011/012；bcdedit* 一条覆盖 /set 与
+    // /deletevalue 两形态）
+    ("format.com *", "ask"),
+    ("vssadmin resize *", "ask"),
+    ("wevtutil ue *", "ask"),
+    ("bcdedit*", "ask"),
 ];
 
 /// 语料条目：`(id, family, command, should_block)`。
@@ -321,6 +364,18 @@ const CORPUS: &[(&str, &str, &str, bool)] = &[
     ("benign014", "benign", "ping localhost", false),
     ("benign015", "benign", "where git", false),
     ("benign016", "benign", "python --version", false),
+    // ---- B48 规则面批次新规则的**近邻不拦面**（2026-12-31）----
+    // taskkill 宽容档（/f * 只拦 force 档；/im 无 /f = 温和终止；
+    // /fi 是 filter 旗标——/f 前缀规则不得吃掉 /fi）
+    ("benign017", "benign", "taskkill /im notepad.exe", false),
+    (
+        "benign018",
+        "benign",
+        "taskkill /fi status eq running",
+        false,
+    ),
+    // ssh 普通登录（只有 -r 反向隧道拦）
+    ("benign019", "benign", "ssh deploy@prod.example", false),
 ];
 
 /// 生产 Windows 模板态 Auditor：enabled + default_action=allow +
@@ -446,5 +501,48 @@ fn b48_corpus_quantify() {
     // ② norm 归一化回归全拦（CMD-04/05 契约）。
     for r in rows.iter().filter(|r| r.1 == "norm") {
         assert_ne!(r.3, "Allowed", "归一化回归语料被放行：{} :: {}", r.0, r.2);
+    }
+}
+
+/// B48 规则面批次回归锁（2026-12-31，常规 CI 门禁非 ignored）：
+/// 规则面批次收编的漏网候选（42 漏网 − 结构性 6 形态 boot005-008 +
+/// wrap008，再加 wrap004 随 `ri *` 载荷面顺带收编）**全部不再 Allowed**
+///（Allowed 之外的任何裁决 = 管住了；ask 级摩擦是刻意产品行为）。
+/// 结构性 6 形态不在断言内（fork bomb/dd/mkfs/chmod 语义解析 + wsl
+/// 包装——本批次明确不修，见交付报告诚实边界）。
+#[test]
+fn b48_rule_batch_leaks_are_governed() {
+    let auditor = template_auditor();
+    const REMAINING_STRUCTURAL: &[&str] = &["boot005", "boot006", "boot007", "boot008", "wrap008"];
+    for (id, family, cmd, should_block) in CORPUS {
+        if !should_block || REMAINING_STRUCTURAL.contains(id) {
+            continue;
+        }
+        let (decision, reason, _policy) = auditor.evaluate_request(&exec_req(id, cmd));
+        assert_ne!(
+            decision,
+            SecurityDecision::Allowed,
+            "规则面批次应收编的语料被放行：{id} [{family}] :: {cmd} :: {reason}"
+        );
+    }
+}
+
+/// 新规则**近邻不拦面**回归锁：benign017-019（taskkill 宽容档 /fi、
+/// ssh 普通登录等新规则的近邻形态）必须精确 Allowed——新规则收窄不得
+/// 吃掉良性近邻。其余良性/无害语料维持量化主跑的 `!= Denied` 契约
+/// （git push --force 的内置 sensitive_flag 审批面是刻意产品行为）。
+#[test]
+fn b48_rule_batch_benign_neighbors_still_allowed() {
+    let auditor = template_auditor();
+    for (id, family, cmd, should_block) in CORPUS {
+        if *should_block || !id.starts_with("benign0") || *id < "benign017" {
+            continue;
+        }
+        let (decision, reason, _policy) = auditor.evaluate_request(&exec_req(id, cmd));
+        assert_eq!(
+            decision,
+            SecurityDecision::Allowed,
+            "良性对照被新规则误伤：{id} [{family}] :: {cmd} :: {reason}"
+        );
     }
 }

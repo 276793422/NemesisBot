@@ -140,7 +140,10 @@ async fn r840_rewind_blocks_idle_period_external_new_file() {
     std::thread::sleep(std::time::Duration::from_millis(50));
     std::fs::write(ws.join("external.txt"), "user-note").unwrap();
 
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["blocked"], true, "{out}");
     assert_eq!(out["reason"], "external_new_files");
     let listed = out["external_new_paths"].as_array().unwrap();
@@ -178,12 +181,18 @@ async fn r840_rewind_force_overrides_idle_period_external_file() {
     std::fs::write(ws.join("external.txt"), "user-note").unwrap();
 
     // 默认拒绝（同 H-1 A）。
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["blocked"], true, "{out}");
     assert_eq!(out["reason"], "external_new_files");
 
     // force 显式强过：删除生效 + forced 留痕 + 回退正常推进。
-    let out = al.rewind_to_message(&key, 0, true, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, true, None, false)
+        .await
+        .unwrap();
     assert_eq!(
         out["blocked"],
         serde_json::Value::Null,
@@ -209,7 +218,10 @@ async fn r840_redo_forward_restore_total_failure_blocks_and_retains_entry() {
     let (al, key, dir) = stage_sealed_git("redo-no-shadow").await;
     let ws = dir.path().join("ws");
 
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["file_restore"], "applied", "{out}");
     assert_eq!(std::fs::read_to_string(ws.join("code.txt")).unwrap(), "v2");
 
@@ -281,7 +293,10 @@ async fn r840_rewind_dual_form_declaration_no_false_conflict() {
     // 盘面停在 v3 = 最后声明（绝对形态）的封印指纹一致 → 无冲突直通。
     // 修复前：字面键下两槽并存，相对槽的陈旧指纹（v2）对不上现盘 v3 →
     // 假冲突 blocked。
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(
         out["blocked"],
         serde_json::Value::Null,
@@ -331,7 +346,10 @@ async fn r840_redo_survives_other_session_zero_disk_change_begin() {
     r840_append(&key_a, "assistant", "a turn 2 a", None);
 
     // A 回退：文件回 v2，undo 入栈。
-    let out = al.rewind_to_message(&key_a, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key_a, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["redoable"], true, "{out}");
     assert_eq!(
         std::fs::read_to_string(root.join("code.txt")).unwrap(),
@@ -432,7 +450,10 @@ async fn r840_rewind_after_redo_honest_skipped_receipt() {
 
     // 第一次 rewind：截掉 turn 2 区间（rows 2-3），文件恢复 turn 2 begin
     // 态 v2；随后 redo 行回填 + 文件前向恢复 v3（封印条目仍退役）。
-    let r1 = al.rewind_to_message(&key, 1, false, None).await.unwrap();
+    let r1 = al
+        .rewind_to_message(&key, 1, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(r1["file_restore"], "applied", "首回退正常恢复: {r1}");
     assert_eq!(
         std::fs::read_to_string(ws.join("code.txt")).unwrap(),
@@ -452,7 +473,10 @@ async fn r840_rewind_after_redo_honest_skipped_receipt() {
 
     // 第二次 rewind：restore_code 撞零条目区间 → skipped + note，不得谎
     // 称 applied；文件保持外部修改态。
-    let r3 = al.rewind_to_message(&key, 1, false, None).await.unwrap();
+    let r3 = al
+        .rewind_to_message(&key, 1, false, None, false)
+        .await
+        .unwrap();
     assert!(
         r3["blocked"].is_null(),
         "零条目区间不再伪装冲突面，回退本身照常: {r3}"
@@ -601,7 +625,7 @@ async fn r882_rewind_redo_earlier_window_no_false_conflict() {
     // 1) rewind before user2 行（cut=2，保留 turn-1 两行）：盘面回 v2，
     //    undo 条目入栈（drive P8-P10 同款 mode=before 语义）。
     let out = al
-        .rewind_before_message(&key, 2, false, None)
+        .rewind_before_message(&key, 2, false, None, false)
         .await
         .unwrap();
     assert_ne!(out["blocked"], true, "{out}");
@@ -615,7 +639,7 @@ async fn r882_rewind_redo_earlier_window_no_false_conflict() {
     // 3) 修复点：rewind before user1 行（cut=0，drive P15-P17 同款）——
     //    凭证豁免，不再要求 force。
     let out = al
-        .rewind_before_message(&key, 0, false, None)
+        .rewind_before_message(&key, 0, false, None, false)
         .await
         .unwrap();
     assert_ne!(
@@ -643,7 +667,7 @@ async fn r882_rewind_redo_earlier_window_json_form() {
     let ws = dir.path().join("ws");
 
     let out = al
-        .rewind_before_message(&key, 2, false, None)
+        .rewind_before_message(&key, 2, false, None, false)
         .await
         .unwrap();
     assert_ne!(out["blocked"], true, "{out}");
@@ -654,7 +678,7 @@ async fn r882_rewind_redo_earlier_window_json_form() {
     assert_eq!(std::fs::read_to_string(ws.join("code.txt")).unwrap(), "v3");
 
     let out = al
-        .rewind_before_message(&key, 0, false, None)
+        .rewind_before_message(&key, 0, false, None, false)
         .await
         .unwrap();
     assert_ne!(out["blocked"], true, "JSON 形态凭证豁免必须同样生效: {out}");
@@ -678,7 +702,7 @@ async fn r882_voucher_does_not_mask_real_external_drift() {
     let ws = dir.path().join("ws");
 
     let out = al
-        .rewind_before_message(&key, 2, false, None)
+        .rewind_before_message(&key, 2, false, None, false)
         .await
         .unwrap();
     assert_ne!(out["blocked"], true, "{out}");
@@ -689,7 +713,7 @@ async fn r882_voucher_does_not_mask_real_external_drift() {
     std::fs::write(ws.join("code.txt"), "v4-ext").unwrap();
 
     let out = al
-        .rewind_before_message(&key, 0, false, None)
+        .rewind_before_message(&key, 0, false, None, false)
         .await
         .unwrap();
     assert_eq!(out["blocked"], true, "真外部漂移必须照拦: {out}");
@@ -723,7 +747,7 @@ async fn r882_voucher_retires_when_newer_seal_declares_path() {
     let ws = dir.path().join("ws");
 
     let out = al
-        .rewind_before_message(&key, 2, false, None)
+        .rewind_before_message(&key, 2, false, None, false)
         .await
         .unwrap();
     assert_ne!(out["blocked"], true, "{out}");
@@ -746,7 +770,7 @@ async fn r882_voucher_retires_when_newer_seal_declares_path() {
     std::fs::write(ws.join("code.txt"), "v3").unwrap();
 
     let out = al
-        .rewind_before_message(&key, 0, false, None)
+        .rewind_before_message(&key, 0, false, None, false)
         .await
         .unwrap();
     assert_eq!(
@@ -799,7 +823,7 @@ async fn r882_voucher_persists_across_store_reload() {
 
     // rewind → redo → 凭证落盘。
     let out = al
-        .rewind_before_message(&key, 2, false, None)
+        .rewind_before_message(&key, 2, false, None, false)
         .await
         .unwrap();
     assert_ne!(out["blocked"], true, "{out}");
@@ -815,7 +839,7 @@ async fn r882_voucher_persists_across_store_reload() {
         root.clone(),
     )));
     let out = al
-        .rewind_before_message(&key, 0, false, None)
+        .rewind_before_message(&key, 0, false, None, false)
         .await
         .unwrap();
     assert_eq!(out["blocked"], true, "重载后指纹等值闸必须依然强制: {out}");
@@ -824,7 +848,7 @@ async fn r882_voucher_persists_across_store_reload() {
     // 外部改写撤回（盘面回到 redo 凭证内容）→ 重载后的凭证豁免生效。
     std::fs::write(root.join("code.txt"), "v3").unwrap();
     let out = al
-        .rewind_before_message(&key, 0, false, None)
+        .rewind_before_message(&key, 0, false, None, false)
         .await
         .unwrap();
     assert_ne!(

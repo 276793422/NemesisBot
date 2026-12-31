@@ -32,6 +32,12 @@ pub(crate) fn record_cluster_usage(
     };
     let input = get_num("input_tokens");
     let output = get_num("output_tokens");
+    // B74：reasoning 随回调账本透传。旧 worker / 未上报（缺键或 null）→
+    // None——「未上报」不冒充「上报零」。
+    let reasoning = usage
+        .get("reasoning_tokens")
+        .and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|n| n as i64)))
+        .map(|v| v.max(0));
     let cost = usage
         .get("cost_usd")
         .and_then(|v| v.as_f64())
@@ -58,6 +64,7 @@ pub(crate) fn record_cluster_usage(
         cache_read_cost_usd: 0.0,
         first_token_ms: None,
         session_key: format!("cluster_rpc:{source_node}/{task_id}"),
+        reasoning_tokens: reasoning,
     };
     match ds.insert_request_log_dedup(&log) {
         Ok(true) => {}

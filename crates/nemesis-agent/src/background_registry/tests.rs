@@ -1619,3 +1619,359 @@ async fn estop_engage_kills_running_jobs() {
     let after = reg.output(id, 0).await.unwrap();
     assert_eq!(after["running"].as_bool(), Some(false));
 }
+
+// ---------------------------------------------------------------------------
+// detach 跨重启存活（2026-12-31）：persist / 收养 / 豁免面
+// ---------------------------------------------------------------------------
+
+/// detach 长跑命令（会先产出一行输出再常驻——backfill 断言要有实际字节）。
+fn detach_long_cmd() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "ping -n 30 127.0.0.1"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "echo adopt_b4_marker; sleep 30"
+    }
+}
+
+fn persist_jobs(path: &std::path::Path) -> Vec<serde_json::Value> {
+    let raw = std::fs::read_to_string(path).expect("registry.json readable");
+    let v: serde_json::Value = serde_json::from_str(&raw).expect("registry.json parses");
+    v["jobs"].as_array().cloned().unwrap_or_default()
+}
+
+async fn wait_record_gone(path: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if persist_jobs(path).is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "death cleaner should empty registry.json"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// 并发收档竞态回归锁：两个 death-cleaner 并发 mutate retain 各删一条。
+/// 时序钉法：A 进入闭包（= load 已完成）写信号文件才放行 B——修前
+/// （锁只护 path clone）B 在 A 的 store 前用同一旧快照落盘，A 的删除被
+/// 覆盖、j2 复活；修后（全程持锁）B 等锁拿到的是 A 写后的盘面。
+#[tokio::test]
+async fn persist_mutate_concurrent_no_lost_update() {
+    // 不起进程——不进 TEST_LOCK。
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let persist = tmp.path().join("registry.json");
+    let mk = |id: u64, pid: u32| super::PersistedJob {
+        id,
+        pid,
+        cmd: format!("job{id}"),
+        cwd: ".".to_string(),
+        started_at_unix_ms: 0,
+        log_path: String::new(),
+        log_offset: 0,
+    };
+    let handle = std::sync::Arc::new(super::PersistHandle {
+        path: parking_lot::Mutex::new(Some(persist.clone())),
+    });
+    handle.mutate(|jobs| {
+        jobs.push(mk(1, 100));
+        jobs.push(mk(2, 200));
+        true
+    });
+
+    let sig = tmp.path().join("a_in_closure");
+    let sig_in = sig.clone();
+    let h1 = std::sync::Arc::clone(&handle);
+    let t1 = tokio::task::spawn_blocking(move || {
+        h1.mutate(|jobs| {
+            std::fs::write(&sig_in, b"in").ok();
+            let before = jobs.len();
+            jobs.retain(|j| j.id != 1);
+            // 挂在 store 前：给 B 留出完整跑完 load→retain→store 的窗口。
+            std::thread::sleep(Duration::from_millis(200));
+            before != jobs.len()
+        });
+    });
+    // A 已 load（进了闭包）才放 B：修前 B 必然读到 A store 前的旧盘面。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sig.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "A never entered its mutate closure"
+        );
+        sleep(Duration::from_millis(5)).await;
+    }
+    let h2 = std::sync::Arc::clone(&handle);
+    let t2 = tokio::task::spawn_blocking(move || {
+        h2.mutate(|jobs| {
+            let before = jobs.len();
+            jobs.retain(|j| j.id != 2);
+            before != jobs.len()
+        });
+    });
+    t1.await.expect("cleaner A joins");
+    t2.await.expect("cleaner B joins");
+    let left = persist_jobs(&persist);
+    assert!(
+        left.is_empty(),
+        "concurrent death-cleaners must not resurrect entries: {left:?}"
+    );
+}
+
+#[tokio::test]
+async fn detach_gate_disabled_rejects_honestly() {
+    // 不起进程（闸在 spawn 前拒绝）——不进 TEST_LOCK。
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let persist = tmp.path().join("registry.json");
+    // ① 总闸关（persist 路径在但 enabled=false）。
+    let reg = BackgroundProcessRegistry::new()
+        .with_log_dir(tmp.path().to_path_buf())
+        .with_detach(persist.clone(), false);
+    let err = reg
+        .start_detached_with_origin("echo x", "/", None, None, Arc::new(Vec::new()))
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("background_detach"),
+        "gate-off error should name the config key: {err}"
+    );
+    // ② 完全未装配（headless/测试形态）。
+    let bare = BackgroundProcessRegistry::new();
+    let err = bare
+        .start_detached_with_origin("echo x", "/", None, None, Arc::new(Vec::new()))
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("not enabled"),
+        "unwired registry rejects honestly: {err}"
+    );
+}
+
+#[tokio::test]
+async fn detach_persist_roundtrip_write_and_death_cleanup() {
+    let _serial = TEST_LOCK.lock().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let persist = tmp.path().join("registry.json");
+    let reg = Arc::new(
+        BackgroundProcessRegistry::new()
+            .with_log_dir(tmp.path().to_path_buf())
+            .with_detach(persist.clone(), true),
+    );
+    // 长跑任务：记录的存活窗口要盖过下面的断言序列（echo 秒退会被死亡
+    // 清理器抢先收档——首版时序实录）。
+    let started = reg
+        .start_detached_with_origin(detach_long_cmd(), "/", None, None, Arc::new(Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(started["detached"].as_bool(), Some(true));
+    assert_eq!(started["steerable"].as_bool(), Some(false));
+    assert!(
+        started["note"]
+            .as_str()
+            .unwrap()
+            .contains("survives gateway restarts"),
+        "start note explains the detach semantics"
+    );
+    let id = started["job_id"].as_u64().unwrap();
+    let log_path = started["log_path"].as_str().unwrap().to_string();
+    assert!(
+        !log_path.is_empty(),
+        "detach start exposes the tee log path"
+    );
+
+    // persist 记录在册：id/pid/cmd/坐标齐全，log_offset 越过头注记（>0）。
+    let jobs = persist_jobs(&persist);
+    assert_eq!(jobs.len(), 1, "detach start writes exactly one record");
+    assert_eq!(jobs[0]["id"].as_u64(), Some(id));
+    assert_eq!(jobs[0]["pid"].as_u64(), started["pid"].as_u64());
+    let expected_cmd = detach_long_cmd();
+    assert_eq!(jobs[0]["cmd"].as_str(), Some(expected_cmd));
+    assert!(
+        jobs[0]["log_offset"].as_u64().unwrap_or(0) > 0,
+        "offset past header"
+    );
+    assert_eq!(jobs[0]["log_path"].as_str(), Some(log_path.as_str()));
+
+    // 非 detach 任务零漂移：普通 start 不产生记录。
+    reg.start("exit 0", "/", false).await.unwrap();
+    let _ = wait_done(&reg, id + 1, 15).await;
+    assert_eq!(
+        persist_jobs(&persist).len(),
+        1,
+        "non-detach start adds no record"
+    );
+
+    // kill → 死亡清理器删记录（盘上不再有活进程条目）。
+    reg.kill(id).await.unwrap();
+    wait_record_gone(&persist).await;
+    assert_eq!(persist_jobs(&persist).len(), 0);
+}
+
+#[tokio::test]
+async fn adopt_adopts_alive_job_backfills_and_kill_works() {
+    let _serial = TEST_LOCK.lock().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let persist = tmp.path().join("registry.json");
+    // A：起 detach 任务 → drop（豁免——进程存活）。
+    let reg_a = Arc::new(
+        BackgroundProcessRegistry::new()
+            .with_log_dir(tmp.path().to_path_buf())
+            .with_detach(persist.clone(), true),
+    );
+    let started = reg_a
+        .start_detached_with_origin(detach_long_cmd(), "/", None, None, Arc::new(Vec::new()))
+        .await
+        .unwrap();
+    let id = started["job_id"].as_u64().unwrap();
+    let pid = started["pid"].as_u64().unwrap() as u32;
+    drop(reg_a);
+    // Drop 豁免确认：进程还活着。
+    sleep(Duration::from_millis(700)).await;
+    assert!(pid_alive(pid), "detached job survives registry drop");
+
+    // B（新 gateway 形态）：收养 → 回灌 → kill 生效 → 记录清理。
+    let reg_b = Arc::new(
+        BackgroundProcessRegistry::new()
+            .with_log_dir(tmp.path().to_path_buf())
+            .with_detach(persist.clone(), true),
+    );
+    let adopted = reg_b.adopt_persisted().await;
+    assert_eq!(adopted, 1, "alive + fingerprint-matching record is adopted");
+
+    let row = reg_b
+        .list()
+        .await
+        .into_iter()
+        .find(|r| r["id"].as_u64() == Some(id))
+        .expect("adopted job listed");
+    assert_eq!(row["detached"].as_bool(), Some(true));
+    assert_eq!(row["running"].as_bool(), Some(true));
+
+    // 回灌：启动后子进程写入的输出（offset 之外）已进内存缓冲。
+    let out = reg_b.output(id, 0).await.unwrap();
+    assert_eq!(out["detached"].as_bool(), Some(true));
+    let chunk = out["chunk"].as_str().unwrap();
+    #[cfg(target_os = "windows")]
+    assert!(
+        !chunk.is_empty(),
+        "backfilled ping output present: {chunk:?}"
+    );
+    #[cfg(not(target_os = "windows"))]
+    assert!(
+        chunk.contains("adopt_b4_marker"),
+        "backfilled marker present: {chunk:?}"
+    );
+
+    // kill（无句柄形态的收养监督）→ 进程死 + 记录清理。
+    reg_b.kill(id).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pid_alive(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "adopted kill should reap the pid"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+    wait_record_gone(&persist).await;
+}
+
+#[tokio::test]
+async fn adopt_skips_dead_pid_and_cleans_record() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let persist = tmp.path().join("registry.json");
+    let log_file = tmp.path().join("bg_1_1.log");
+    std::fs::write(&log_file, "stale bytes").unwrap();
+    // 手写一条死 pid 记录（探活必失败的大 pid；不走真进程）。
+    let rec = serde_json::json!({
+        "version": 1,
+        "jobs": [{
+            "id": 7,
+            "pid": 4_294_967_260u64,
+            "cmd": "echo whatever",
+            "cwd": "/",
+            "started_at_unix_ms": 1,
+            "log_path": log_file.to_string_lossy(),
+            "log_offset": 0
+        }]
+    });
+    std::fs::write(&persist, rec.to_string()).unwrap();
+    let reg = BackgroundProcessRegistry::new()
+        .with_log_dir(tmp.path().to_path_buf())
+        .with_detach(persist.clone(), true);
+    assert_eq!(reg.adopt_persisted().await, 0, "dead pid is not adopted");
+    assert!(
+        persist_jobs(&persist).is_empty(),
+        "dead record dropped from disk"
+    );
+    assert!(
+        reg.list().await.is_empty(),
+        "no phantom entry in the registry"
+    );
+}
+
+#[cfg(target_family = "unix")]
+#[tokio::test]
+async fn adopt_skips_fingerprint_mismatch_and_cleans_record() {
+    // PID 复用防御：pid 活着（本测试进程）但命令行指纹不符 → 拒收。
+    // Unix 臂（/proc 直读）；Windows 同逻辑走 PowerShell 探针，形态
+    // 测试由实机 e2e 覆盖（CI 慢机上 powershell spawn 易碎）。
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let persist = tmp.path().join("registry.json");
+    let rec = serde_json::json!({
+        "version": 1,
+        "jobs": [{
+            "id": 9,
+            "pid": std::process::id(),
+            "cmd": "no-such-command-fingerprint-xyz",
+            "cwd": "/",
+            "started_at_unix_ms": 1,
+            "log_path": tmp.path().join("bg_2_9.log").to_string_lossy(),
+            "log_offset": 0
+        }]
+    });
+    std::fs::write(&persist, rec.to_string()).unwrap();
+    let reg = BackgroundProcessRegistry::new()
+        .with_log_dir(tmp.path().to_path_buf())
+        .with_detach(persist.clone(), true);
+    assert_eq!(
+        reg.adopt_persisted().await,
+        0,
+        "fingerprint mismatch rejects"
+    );
+    assert!(
+        persist_jobs(&persist).is_empty(),
+        "mismatched record dropped"
+    );
+}
+
+#[tokio::test]
+async fn drop_exempts_detached_jobs() {
+    let _serial = TEST_LOCK.lock().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let persist = tmp.path().join("registry.json");
+    let reg = BackgroundProcessRegistry::new()
+        .with_log_dir(tmp.path().to_path_buf())
+        .with_detach(persist.clone(), true);
+    let started = reg
+        .start_detached_with_origin(detach_long_cmd(), "/", None, None, Arc::new(Vec::new()))
+        .await
+        .unwrap();
+    let pid = started["pid"].as_u64().unwrap() as u32;
+    drop(reg);
+    sleep(Duration::from_millis(700)).await;
+    assert!(
+        pid_alive(pid),
+        "registry drop must not kill detached jobs (survival is the feature)"
+    );
+    // 测试清理：直接树杀残余。
+    tree_kill(pid).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pid_alive(pid) {
+        assert!(Instant::now() < deadline, "cleanup tree_kill should reap");
+        sleep(Duration::from_millis(100)).await;
+    }
+}

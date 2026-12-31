@@ -1172,6 +1172,8 @@ fn anthropic_final_chunk(
             cached_tokens: None,
             cache_creation_tokens: cache_creation.map(|v| v.max(0)),
             cache_read_tokens: cache_read.map(|v| v.max(0)),
+            // Anthropic wire 无 reasoning_tokens 字段——诚实 None（不猜）。
+            reasoning_tokens: None,
         })
     } else {
         None
@@ -1464,6 +1466,7 @@ fn parse_response(data: &serde_json::Value) -> LLMResponse {
             cached_tokens: None,
             cache_creation_tokens: cache_creation,
             cache_read_tokens: cache_read,
+            reasoning_tokens: None,
         })
     } else {
         None

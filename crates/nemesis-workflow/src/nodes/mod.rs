@@ -190,6 +190,8 @@ fn record_llm_usage(
         cache_read_cost_usd: bd.cache_read_cost_usd,
         first_token_ms: None,
         session_key: String::new(),
+        // B74：reasoning 透传（provider 未上报 = None）。
+        reasoning_tokens: usage.reasoning_tokens,
     };
     if let Err(e) = ds.insert_request_log(&log) {
         tracing::warn!(

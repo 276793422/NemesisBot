@@ -82,6 +82,7 @@ fn usage(prompt: i64, completion: i64) -> crate::loop_executor::ObserverUsageInf
         cached_tokens: None,
         cache_creation_tokens: Some(3),
         cache_read_tokens: Some(4),
+        reasoning_tokens: None,
     }
 }
 

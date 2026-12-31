@@ -300,6 +300,11 @@ pub struct Config {
     /// 段同款）。见 [`AssetsConfig`]。
     #[serde(default)]
     pub assets: Option<AssetsConfig>,
+    /// cron 调度器段（停机补跑宽限；None = 全默认——300s，0=关）。typed
+    /// 字段化防 set_field round-trip 丢键（plugins/browser 段同款）。
+    /// 见 [`CronConfig`]。
+    #[serde(default)]
+    pub cron: Option<CronConfig>,
 }
 
 /// `config.json` 的 `"plugins"` 段（WASM 插件宿主开关面；

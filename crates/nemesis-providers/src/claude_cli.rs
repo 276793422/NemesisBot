@@ -217,6 +217,8 @@ impl ClaudeCliProvider {
                 cached_tokens: Some(cache_read),
                 cache_creation_tokens: Some(cache_creation),
                 cache_read_tokens: Some(cache_read),
+                // CLI JSONL 无 reasoning_tokens 字段——诚实 None（不猜）。
+                reasoning_tokens: None,
             })
         } else {
             None

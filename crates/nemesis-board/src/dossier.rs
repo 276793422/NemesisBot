@@ -70,11 +70,13 @@ use crate::store::BoardStore;
 /// per-task 用量（调用方闭包从 DataStore `aggregate_session_usage_by_task`
 /// 解出；task_id 是唯一稳定锚——worker 段双身份不同源，见 board_review
 /// `chain_token_usage_ds` 注释）。闭包返回 None = 该任务无账（usage.csv
-/// 缺行，README 总量按有账部分计，诚实）。
+/// 缺行，README 总量按有账部分计，诚实）。`reasoning_tokens`（B74）：
+/// None = 窗口内无任何行上报（SQL SUM 语义，与上报零可区分）。
 #[derive(Debug, Clone)]
 pub struct DossierUsage {
     pub input_tokens: i64,
     pub output_tokens: i64,
+    pub reasoning_tokens: Option<i64>,
 }
 
 /// 过程材料收录口径（单任务树导出 vs 整项目导出）。
@@ -377,7 +379,9 @@ fn export_core(
     )?;
 
     // ---- usage.csv（闭包解账；None = 无账，缺行诚实）----
-    let mut usage_rows: Vec<(String, String, i64, i64)> = Vec::new();
+    // 第 5 元 = reasoning tokens（B74）：None → 空单元格（未上报≠零）；
+    // total 数学不变（input+output，reasoning 是 output 子集不重复计）。
+    let mut usage_rows: Vec<(String, String, i64, i64, Option<i64>)> = Vec::new();
     for (_, d) in &all_dispatches {
         if let Some(u) = usage_of(&d.task_id) {
             usage_rows.push((
@@ -385,22 +389,26 @@ fn export_core(
                 d.worker_id.clone(),
                 u.input_tokens,
                 u.output_tokens,
+                u.reasoning_tokens,
             ));
         }
     }
     usage_rows.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut csv = String::from("task_id,worker,input_tokens,output_tokens,total\n");
-    for (task_id, worker, input, output) in &usage_rows {
+    let mut csv =
+        String::from("task_id,worker,input_tokens,output_tokens,total,reasoning_tokens\n");
+    for (task_id, worker, input, output, reasoning) in &usage_rows {
         // task_id/worker_id 是外部影响字段（worker_id = 用户自设节点名，
         // 无字符集校验）——CSV 字段消毒防错位移列（统一定义
         // nemesis_utils::sanitize:sanitize_csv，与审计链同源；数字列免消毒）。
         csv.push_str(&format!(
-            "{},{},{},{},{}\n",
+            "{},{},{},{},{},{}\n",
             nemesis_utils::sanitize::sanitize_csv(task_id),
             nemesis_utils::sanitize::sanitize_csv(worker),
             input,
             output,
-            input + output
+            input + output,
+            // 未上报 = 空单元格（与「上报 0」可区分）。
+            reasoning.map(|v| v.to_string()).unwrap_or_default()
         ));
     }
     std::fs::write(root.join("usage.csv"), csv).map_err(|e| format!("写 usage.csv 失败: {e}"))?;
@@ -1139,7 +1147,7 @@ fn render_readme(
     issues: &[Issue],
     title: &str,
     notes: &[String],
-    usage_rows: &[(String, String, i64, i64)],
+    usage_rows: &[(String, String, i64, i64, Option<i64>)],
     report_written: bool,
     process_bullets: &[String],
 ) -> String {
@@ -1192,8 +1200,8 @@ fn render_readme(
         );
     }
 
-    let total_in: i64 = usage_rows.iter().map(|(_, _, i, _)| *i).sum();
-    let total_out: i64 = usage_rows.iter().map(|(_, _, _, o)| *o).sum();
+    let total_in: i64 = usage_rows.iter().map(|(_, _, i, _, _)| *i).sum();
+    let total_out: i64 = usage_rows.iter().map(|(_, _, _, o, _)| *o).sum();
     let _ = writeln!(
         out,
         "\n## 用量\n\n- 记录到账的任务 {} 个：input {total_in} + output {total_out} = {} tokens（明细 usage.csv）",

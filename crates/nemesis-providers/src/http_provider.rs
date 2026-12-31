@@ -44,6 +44,14 @@ pub(crate) fn extract_usage(u: &serde_json::Value) -> UsageInfo {
         .and_then(|v| v.as_i64());
     let ant_read = u.get("cache_read_input_tokens").and_then(|v| v.as_i64());
 
+    // OpenAI: usage.completion_tokens_details.reasoning_tokens（B74）。
+    // completion_tokens 的子集（非加法项）——原样透传，缺报 = None。
+    let reasoning = u
+        .get("completion_tokens_details")
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(|v| v.as_i64())
+        .map(|v| v.max(0));
+
     let (plain_prompt, cached, creation, read) = if let Some(hit) = ds_hit {
         // DeepSeek: prompt = hit + miss → 剥出 hit；miss 归普通输入。
         let hit = hit.clamp(0, prompt_raw.max(0));
@@ -78,6 +86,7 @@ pub(crate) fn extract_usage(u: &serde_json::Value) -> UsageInfo {
         cached_tokens: cached,
         cache_creation_tokens: creation,
         cache_read_tokens: read,
+        reasoning_tokens: reasoning,
     }
 }
 

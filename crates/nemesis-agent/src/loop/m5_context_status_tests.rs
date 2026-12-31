@@ -236,6 +236,7 @@ async fn record_round_usage_budget_delta_includes_cache_creation() {
             cached_tokens: None,
             cache_creation_tokens: Some(10),
             cache_read_tokens: Some(15),
+            reasoning_tokens: None,
         }),
         raw_request_body: None,
         raw_response_body: None,

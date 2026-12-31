@@ -914,6 +914,7 @@ fn ok_response(content: &str, total_tokens: i64) -> LLMResponse {
             cached_tokens: None,
             cache_creation_tokens: None,
             cache_read_tokens: None,
+            reasoning_tokens: None,
         }),
         reasoning_content: None,
         extra: HashMap::new(),

@@ -20,13 +20,13 @@ const NOTE_TRUNC: usize = 120;
 /// 迷路报告摘要截断长度（字符）。
 const SUMMARY_TRUNC: usize = 500;
 
-/// 渲染项目汇报包。`usage_rows` = (task_id, worker, input, output)
-/// 聚合行——调用方按与 dossier 相同口径从账本聚合（本侧只汇总不查账，
-/// 保持纯渲染可测）。Err = 项目不存在 / store 读取失败。
+/// 渲染项目汇报包。`usage_rows` = (task_id, worker, input, output,
+/// reasoning) 聚合行——调用方按与 dossier 相同口径从账本聚合（本侧只汇总
+/// 不查账，保持纯渲染可测）。Err = 项目不存在 / store 读取失败。
 pub fn render_project_report(
     store: &BoardStore,
     project_id: i64,
-    usage_rows: &[(String, String, i64, i64)],
+    usage_rows: &[(String, String, i64, i64, Option<i64>)],
 ) -> Result<String, String> {
     let project = store.get_project(project_id)?;
     let mut issues = store.list_issues(&IssueFilter {
@@ -278,20 +278,29 @@ fn render_gate_section(store: &BoardStore, issues: &[Issue], out: &mut String) {
 // ⑤ 预算消耗 vs 估算
 // ---------------------------------------------------------------------------
 
-fn render_budget_section(usage_rows: &[(String, String, i64, i64)], out: &mut String) {
+fn render_budget_section(usage_rows: &[(String, String, i64, i64, Option<i64>)], out: &mut String) {
     let _ = writeln!(out, "\n## 五、预算消耗 vs 估算\n");
     if usage_rows.is_empty() {
         let _ = writeln!(out, "（无已记账任务——账本缺席或任务未产生 token 记录。）");
         return;
     }
-    let total_in: i64 = usage_rows.iter().map(|(_, _, i, _)| *i).sum();
-    let total_out: i64 = usage_rows.iter().map(|(_, _, _, o)| *o).sum();
+    let total_in: i64 = usage_rows.iter().map(|(_, _, i, _, _)| *i).sum();
+    let total_out: i64 = usage_rows.iter().map(|(_, _, _, o, _)| *o).sum();
     let _ = writeln!(
         out,
         "记录到账的任务 {} 个：input {total_in} + output {total_out} = {} tokens（明细见 dossier `usage.csv`）",
         usage_rows.len(),
         total_in + total_out
     );
+    // B74：有任一行上报 reasoning 才注记（合计数学不变——reasoning 是
+    // output 子集，不重复计入 input+output）。
+    let total_reasoning: i64 = usage_rows.iter().map(|r| r.4.unwrap_or(0)).sum();
+    if total_reasoning > 0 {
+        let _ = writeln!(
+            out,
+            "其中 reasoning tokens 合计 {total_reasoning}（output 子集，不重复计入上述合计）"
+        );
+    }
     // 诚实边界：单据无估算字段（建单不要求携带估算），「估算 vs 实际」
     // 对账缺一半——只列实际，不造估算假象。
     let _ = writeln!(

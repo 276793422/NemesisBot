@@ -122,6 +122,7 @@ fn text_response(content: &str) -> ProviderResponse {
             cached_tokens: None,
             cache_creation_tokens: None,
             cache_read_tokens: None,
+            reasoning_tokens: None,
         }),
         reasoning_content: None,
         extra: HashMap::new(),

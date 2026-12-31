@@ -51,6 +51,7 @@ fn seed_log(trace: &str, session: &str) -> nemesis_data::RequestLog {
         cache_read_cost_usd: 0.0,
         first_token_ms: None,
         session_key: session.to_string(),
+        reasoning_tokens: None,
     }
 }
 

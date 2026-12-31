@@ -186,6 +186,43 @@ fn test_extract_usage_null_cached_tokens() {
     assert_eq!(usage.cached_tokens, None);
 }
 
+#[test]
+fn test_extract_usage_reasoning_tokens_b74() {
+    // B74：completion_tokens_details.reasoning_tokens 透传（completion 子集，
+    // 非加法项——缺报 None 与 0 真零可区分）。
+    let usage_json = serde_json::json!({
+        "prompt_tokens": 100,
+        "completion_tokens": 50,
+        "total_tokens": 150,
+        "completion_tokens_details": {
+            "reasoning_tokens": 32
+        }
+    });
+    let usage = extract_usage(&usage_json);
+    assert_eq!(usage.reasoning_tokens, Some(32));
+    assert_eq!(usage.completion_tokens, 50);
+}
+
+#[test]
+fn test_extract_usage_reasoning_tokens_absent_and_negative() {
+    // 缺 completion_tokens_details → None（未上报，非真零）；
+    // 负报数钳 0（敌意报数不流入账本，与 cache 同族纪律）。
+    let absent = extract_usage(&serde_json::json!({
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15
+    }));
+    assert_eq!(absent.reasoning_tokens, None);
+
+    let negative = extract_usage(&serde_json::json!({
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+        "completion_tokens_details": {"reasoning_tokens": -7}
+    }));
+    assert_eq!(negative.reasoning_tokens, Some(0));
+}
+
 // ---------------------------------------------------------------------------
 // HTTP chat() success/error path tests with wiremock
 // ---------------------------------------------------------------------------
@@ -1473,6 +1510,7 @@ fn test_stream_chunk_full_roundtrip() {
             cached_tokens: Some(4),
             cache_creation_tokens: None,
             cache_read_tokens: Some(4),
+            reasoning_tokens: None,
         }),
         reasoning_content: Some("thinking".to_string()),
     };

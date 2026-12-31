@@ -94,6 +94,8 @@ pub(crate) fn record_proxy_usage(ds: Option<&nemesis_data::DataStore>, rec: Prox
         // 代理转发 v1 不测 TTFT（上游 chunk 流无首帧时间戳透出）。
         first_token_ms: None,
         session_key: rec.session_key,
+        // B74：reasoning 透传（上游未回传 = None）。
+        reasoning_tokens: usage.and_then(|u| u.reasoning_tokens),
     };
     if let Err(e) = ds.insert_request_log(&log) {
         tracing::warn!("[proxy-usage] 记账失败（不影响代理响应）：{e}");

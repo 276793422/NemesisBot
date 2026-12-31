@@ -155,6 +155,7 @@ mod types_extra {
             cached_tokens: None,
             cache_creation_tokens: None,
             cache_read_tokens: None,
+            reasoning_tokens: None,
         };
         assert_eq!(
             usage.prompt_tokens + usage.completion_tokens,
@@ -171,6 +172,7 @@ mod types_extra {
             cached_tokens: None,
             cache_creation_tokens: None,
             cache_read_tokens: None,
+            reasoning_tokens: None,
         };
         assert_eq!(usage.total_tokens, 0);
     }
@@ -283,6 +285,7 @@ mod types_extra {
                 cached_tokens: None,
                 cache_creation_tokens: None,
                 cache_read_tokens: None,
+                reasoning_tokens: None,
             }),
             reasoning_content: None,
             extra: std::collections::HashMap::new(),
@@ -316,6 +319,7 @@ mod types_extra {
             cached_tokens: Some(600),
             cache_creation_tokens: None,
             cache_read_tokens: None,
+            reasoning_tokens: None,
         };
         assert_eq!(usage.cached_tokens, Some(600));
     }

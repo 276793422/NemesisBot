@@ -853,6 +853,14 @@ impl ModuleHandler for SessionsHandler {
                     .and_then(|d| d.get("anchor_content"))
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
+                // keep_files（B76 保留文件变更选项）：缺省 false = 现行为
+                // 不变（对话截断 + 文件滚回 checkpoint 锚点）；true = 只截
+                // 断对话，工作区文件保留不动（重生成/换思路但留产物场景）。
+                let keep_files = data
+                    .as_ref()
+                    .and_then(|d| d.get("keep_files"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let session_key = format!(
                     "{}{}",
                     WEB_SESSION_KEY_PREFIX,
@@ -870,6 +878,7 @@ impl ModuleHandler for SessionsHandler {
                             message_index,
                             force,
                             anchor_content.as_deref(),
+                            keep_files,
                         )
                         .await?
                     }
@@ -879,6 +888,7 @@ impl ModuleHandler for SessionsHandler {
                             message_index,
                             force,
                             anchor_content.as_deref(),
+                            keep_files,
                         )
                         .await?
                     }

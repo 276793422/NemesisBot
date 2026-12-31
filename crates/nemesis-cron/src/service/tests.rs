@@ -5545,3 +5545,235 @@ async fn test_bug_20261127_023_manual_exec_thread_has_tokio_context() {
     );
     svc.stop();
 }
+
+// === B75 misfire 停机补跑 ===
+
+/// 造带指定 next_run 的 enabled every 作业直写 store 文件（补跑测试前提：
+/// 持久化 next_run 已过点——正常 add_job 恒写未来值，无处回拨）。
+fn write_store_with_overdue_every_job(path: &std::path::Path, past_ms_ago: i64, every_ms: i64) {
+    let now = Local::now().timestamp_millis();
+    let data = crate::store::CronStoreData {
+        version: 1,
+        jobs: vec![CronJob {
+            id: "misfire-every-1".to_string(),
+            name: "misfire_every".to_string(),
+            enabled: true,
+            schedule: CronSchedule {
+                kind: "every".to_string(),
+                at_ms: None,
+                every_ms: Some(every_ms),
+                expr: None,
+                tz: None,
+            },
+            payload: CronPayload {
+                kind: "agent_turn".to_string(),
+                message: "m".to_string(),
+                command: None,
+                deliver: false,
+                channel: None,
+                to: None,
+                session_key: None,
+                max_rounds: None,
+            },
+            state: CronJobState {
+                next_run_at_ms: Some(now - past_ms_ago),
+                last_run_at_ms: None,
+                last_status: None,
+                last_error: None,
+                history: Vec::new(),
+            },
+            created_at_ms: now,
+            updated_at_ms: now,
+            delete_after_run: false,
+        }],
+    };
+    crate::store::save(path, &data).unwrap();
+}
+
+#[test]
+fn misfire_catch_up_pure_matrix() {
+    let now = 1_000_000_000_000_i64;
+    // 关闸：grace=0 恒不补
+    assert!(!misfire_catch_up(Some(now - 1000), "every", now, 0));
+    // at 单发恒不补（保守边界——既有停摆语义负责）
+    assert!(!misfire_catch_up(Some(now - 1000), "at", now, 300_000));
+    // 未知 kind 恒不补
+    assert!(!misfire_catch_up(Some(now - 1000), "once", now, 300_000));
+    // None / 未来值不补
+    assert!(!misfire_catch_up(None, "cron", now, 300_000));
+    assert!(!misfire_catch_up(Some(now + 1000), "cron", now, 300_000));
+    // 过点恰等 grace = 补；grace+1 = 不补
+    assert!(misfire_catch_up(Some(now - 300_000), "cron", now, 300_000));
+    assert!(!misfire_catch_up(Some(now - 300_001), "cron", now, 300_000));
+    // 荒诞陈旧值（受检减法溢出域）= 远超窗诚实不补
+    assert!(!misfire_catch_up(Some(i64::MIN), "every", now, 300_000));
+}
+
+#[tokio::test]
+async fn misfire_within_grace_fires_exactly_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cron.json");
+    // 持久化过点 60s 的 every-1h 作业（默认宽限 300s 内）；网关真实形态
+    // start（disarmed 下 recompute）在前、arm 在后。
+    write_store_with_overdue_every_job(&path, 60_000, 3_600_000);
+    let svc = CronService::new(&path.to_string_lossy());
+    let counter = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let c2 = counter.clone();
+    svc.set_on_job(move |_job| {
+        c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok("ok".to_string())
+    });
+    svc.start().await.unwrap();
+    svc.arm();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    svc.stop();
+    let fired = counter.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(fired, 1, "宽限窗内应恰补 1 次，实际 {fired}");
+    let next = svc.list_jobs(true)[0].state.next_run_at_ms.unwrap_or(0);
+    assert!(
+        next > Local::now().timestamp_millis(),
+        "补跑后 next_run 应已推进未来（幂等前提）"
+    );
+}
+
+#[tokio::test]
+async fn misfire_beyond_grace_skipped_silently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cron.json");
+    // 过点 400s > 默认宽限 300s
+    write_store_with_overdue_every_job(&path, 400_000, 3_600_000);
+    let svc = CronService::new(&path.to_string_lossy());
+    let counter = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let c2 = counter.clone();
+    svc.set_on_job(move |_job| {
+        c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok("ok".to_string())
+    });
+    svc.start().await.unwrap();
+    svc.arm();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    svc.stop();
+    assert_eq!(
+        counter.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "超窗不补"
+    );
+    let next = svc.list_jobs(true)[0].state.next_run_at_ms.unwrap_or(0);
+    assert!(
+        next > Local::now().timestamp_millis(),
+        "超窗重算后 next_run 应在未来"
+    );
+}
+
+#[tokio::test]
+async fn misfire_no_double_fire_on_second_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cron.json");
+    write_store_with_overdue_every_job(&path, 60_000, 3_600_000);
+    let svc = CronService::new(&path.to_string_lossy());
+    let counter = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let c2 = counter.clone();
+    svc.set_on_job(move |_job| {
+        c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok("ok".to_string())
+    });
+    svc.start().await.unwrap();
+    svc.arm();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    svc.stop();
+    let first = counter.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(first, 1, "首轮应恰补 1 次");
+    // 第二次 start（模拟二次重启）：见未来值不再补
+    svc.start().await.unwrap();
+    svc.arm();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    svc.stop();
+    let second = counter.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(second, 1, "二次重启不得双跑，实际 {second}");
+}
+
+#[tokio::test]
+async fn misfire_grace_zero_disables_catchup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cron.json");
+    write_store_with_overdue_every_job(&path, 60_000, 3_600_000);
+    let svc = CronService::new(&path.to_string_lossy());
+    svc.set_misfire_grace_secs(Some(0));
+    let counter = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let c2 = counter.clone();
+    svc.set_on_job(move |_job| {
+        c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok("ok".to_string())
+    });
+    svc.start().await.unwrap();
+    svc.arm();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    svc.stop();
+    assert_eq!(
+        counter.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "grace=0 关补跑"
+    );
+}
+
+#[tokio::test]
+async fn misfire_at_kind_not_caught_up_when_armed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cron.json");
+    // at 单发过点 + last_run=None：armed 形态下 recompute 走
+    // compute_next_run("at") → None（停摆），不进补跑臂（保守不扩）。
+    // disarmed 形态的 never-ran 保留子句是另一条既有路径，单测已覆盖。
+    let now = Local::now().timestamp_millis();
+    let data = crate::store::CronStoreData {
+        version: 1,
+        jobs: vec![CronJob {
+            id: "misfire-at-1".to_string(),
+            name: "misfire_at".to_string(),
+            enabled: true,
+            schedule: CronSchedule {
+                kind: "at".to_string(),
+                at_ms: Some(now - 60_000),
+                every_ms: None,
+                expr: None,
+                tz: None,
+            },
+            payload: CronPayload {
+                kind: "agent_turn".to_string(),
+                message: "m".to_string(),
+                command: None,
+                deliver: false,
+                channel: None,
+                to: None,
+                session_key: None,
+                max_rounds: None,
+            },
+            state: CronJobState {
+                next_run_at_ms: Some(now - 60_000),
+                last_run_at_ms: None,
+                last_status: None,
+                last_error: None,
+                history: Vec::new(),
+            },
+            created_at_ms: now,
+            updated_at_ms: now,
+            delete_after_run: true,
+        }],
+    };
+    crate::store::save(&path, &data).unwrap();
+    let svc = CronService::new(&path.to_string_lossy());
+    let counter = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let c2 = counter.clone();
+    svc.set_on_job(move |_job| {
+        c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok("ok".to_string())
+    });
+    svc.arm(); // armed 形态（与 disarmed-at 子句正交，钉住保守边界）
+    svc.start().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    svc.stop();
+    assert_eq!(
+        counter.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "at 过点不进补跑臂"
+    );
+}

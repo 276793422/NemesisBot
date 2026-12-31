@@ -475,7 +475,8 @@ impl AgentLoop {
         self.browser_profile.as_deref()
     }
 
-    /// Enable automatic MCP tool reload via mtime-based change detection.
+    /// Enable automatic MCP tool reload via per-round config change detection
+    /// (config.json mtime trigger + re-parse each round; no snapshot table).
     ///
     /// Creates an `McpManager` for the given config path, discovers tools from
     /// all currently configured servers, and registers them. On each LLM round,
@@ -552,7 +553,9 @@ impl AgentLoop {
                 }
             }
             self.mcp_manager = Some(std::sync::Mutex::new(mgr));
-            info!("[AgentLoop] MCP dynamic reload enabled (mtime-based)");
+            info!(
+                "[AgentLoop] MCP dynamic reload enabled (config mtime trigger, per-round re-parse)"
+            );
         } else {
             // Store manager even when disabled so we can detect future enable via config change
             self.mcp_manager = Some(std::sync::Mutex::new(mgr));

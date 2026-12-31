@@ -28,7 +28,9 @@ fn e3_redo_cancelled_unwind_keeps_entry_retryable() {
     rt.block_on(async {
         let (al, key, _dir) = stage_two_turns("e3-cancel-redo").await;
         let al = Arc::new(al);
-        al.rewind_to_message(&key, 0, false, None).await.unwrap();
+        al.rewind_to_message(&key, 0, false, None, false)
+            .await
+            .unwrap();
         assert_eq!(al.rewind_undo_stacks.lock().get(&key).unwrap().len(), 1);
         // 单 blocking 线程被 blocker 占住 → redo 卡在守卫 1 的全量读上。
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
@@ -89,7 +91,10 @@ fn e3_rewind_note_row_exempt_from_redo_guard_and_dropped_on_redo() {
         let (al, key, _dir) = stage_two_turns("e3-rewind-note").await;
         assert_eq!(read_chat_log(&key, 100, None).1, 4, "场景设定：两轮 4 行");
 
-        let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+        let out = al
+            .rewind_to_message(&key, 0, false, None, false)
+            .await
+            .unwrap();
         assert_eq!(out["redoable"], true, "{out}");
 
         // 回退后：kept 行 + 恰 1 条注记行；注记行带 note_kind=rewind 且
@@ -156,7 +161,9 @@ fn e3_rewind_note_filter_still_blocks_real_new_rows() {
         .unwrap();
     rt.block_on(async {
         let (al, key, _dir) = stage_two_turns("e3-rewind-note-real").await;
-        al.rewind_to_message(&key, 0, false, None).await.unwrap();
+        al.rewind_to_message(&key, 0, false, None, false)
+            .await
+            .unwrap();
         // 注记行（回退自身落的）+ 一条真实新消息。
         crate::chat_log::append_chat_log(&key, "user", "undo 后的新消息");
         let err = al.redo_rewind(&key).await.unwrap_err();
@@ -180,7 +187,10 @@ fn e3_rewind_note_count_excludes_note_rows() {
         .unwrap();
     rt.block_on(async {
         let (al, key, _dir) = stage_two_turns("e3-rewind-note-count").await;
-        let out1 = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+        let out1 = al
+            .rewind_to_message(&key, 0, false, None, false)
+            .await
+            .unwrap();
         let kept = out1["kept_count"].as_u64().unwrap() as usize;
         let (rows, total, _, _) = read_chat_log(&key, 100, None);
         assert_eq!(total, kept + 1, "第一次回退：kept 行 + 1 条注记");
@@ -243,7 +253,9 @@ async fn e3_redo_retry_drifted_self_restore_reports_conflict() {
     let (al, key, dir) = stage_redo_partial_fixture("e3-redo-drift").await;
     let code = dir.path().join("ws/code.txt");
     let side = dir.path().join("ws/side.txt");
-    al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    al.rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     // 只锁 side.txt：redo checkout（code→v3）成功、side 删除失败 → partial。
     let lock = std::fs::OpenOptions::new()
         .read(true)
@@ -291,13 +303,19 @@ async fn review_nov02_original_rewind_commit_failure_keeps_checkpoint() {
         .share_mode(1)
         .open(&log)
         .unwrap();
-    let result = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let result = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(result["reason"], "commit_failed");
     assert_eq!(result["checkpoint_retained"], true);
     assert!(al.checkpoint_list().iter().any(|c| c.turn == 2));
     assert_eq!(read_chat_log(&key, 100, None).1, 4);
     drop(lock);
-    let retry = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let retry = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     println!("REVIEW old_rewind_failure={result} retry={retry}");
     assert_eq!(
         std::fs::read_to_string(dir.path().join("ws/code.txt")).unwrap(),
@@ -317,7 +335,10 @@ async fn review_nov02_redo_file_failure_blocks_and_retains_retry_entry() {
     use std::os::windows::fs::OpenOptionsExt;
     let (al, key, dir) = stage_two_turns_git("nov02-redo-lock").await;
     let code = dir.path().join("ws/code.txt");
-    let rewind = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let rewind = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(rewind["file_restore"], "applied");
     let lock = std::fs::OpenOptions::new()
         .read(true)
@@ -404,7 +425,10 @@ async fn review_nov02_redo_partial_restore_blocks_and_retry_exempts_self_drift()
     let code = dir.path().join("ws/code.txt");
     let side = dir.path().join("ws/side.txt");
 
-    let rewind = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let rewind = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(rewind["file_restore"], "applied", "{rewind}");
     assert!(side.exists(), "rewind 恢复被删的 side.txt");
 
@@ -634,7 +658,10 @@ async fn e3_redo_json_carrier_restores_files_forward() {
     let (al, key, _dir, root, _decls) = stage_two_turns_declared("redo-carrier", None).await;
     let code = root.join("code.txt");
 
-    let undo = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let undo = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(undo["file_restore"], "applied", "{undo}");
     assert_eq!(
         std::fs::read_to_string(&code).unwrap(),
@@ -671,7 +698,10 @@ async fn e3_redo_json_carrier_forward_delete_arm() {
     // undo 前 code.txt 被外部删除：载体记 None（undo 前实况 = 缺席）。
     std::fs::remove_file(&code).unwrap();
 
-    let undo = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let undo = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(undo["file_restore"], "applied", "{undo}");
     assert_eq!(
         std::fs::read_to_string(&code).unwrap(),
@@ -703,7 +733,10 @@ async fn e3_redo_json_carrier_delete_arm_idempotent() {
     // 等价形态）：基线 None+Create → undo 删除臂对缺席文件 no-op。
     std::fs::remove_file(&newf).unwrap();
 
-    let undo = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let undo = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(undo["file_restore"], "applied", "{undo}");
     assert_eq!(std::fs::read_to_string(&code).unwrap(), "v2");
 
@@ -738,7 +771,10 @@ async fn e3_redo_json_carrier_drift_blocked_then_force_applies() {
     let (al, key, _dir, root, _decls) = stage_two_turns_declared("redo-drift", None).await;
     let code = root.join("code.txt");
 
-    let undo = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let undo = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(undo["file_restore"], "applied", "{undo}");
 
     // undo→redo 窗口内外部手改。
@@ -774,7 +810,10 @@ async fn e3_redo_json_carrier_drift_blocked_then_force_applies() {
 async fn e3_rewind_truncates_turn_aligned_and_restores_files() {
     let (al, key, _dir) = stage_two_turns("rew").await;
 
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["kept_count"], 2, "turn 1 整 turn 保留: {out}");
     assert_eq!(out["removed_count"], 2);
     assert_eq!(out["restore_turn"], 2);
@@ -816,7 +855,10 @@ async fn rewind_restore_failure_blocks_without_discarding_history() {
         .open(&path)
         .expect("打开锁句柄");
 
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["blocked"], true, "恢复失败必须 blocked: {out}");
     assert_eq!(out["reason"], "restore_failed");
     assert_eq!(
@@ -845,7 +887,10 @@ async fn rewind_restore_failure_blocks_without_discarding_history() {
 
     // 解锁重试：恢复正常推进（恢复幂等——重写同样内容）。
     drop(lock);
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["file_restore"], "applied", "{out}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "v2");
     let (_, total, _, _) = read_chat_log(&key, 100, None);
@@ -863,7 +908,9 @@ async fn e3_redo_restores_rows_and_honestly_skips_files() {
     let (al, key, _dir) = stage_two_turns("redo").await;
     let (before, _, _, _) = read_chat_log(&key, 100, None);
 
-    al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    al.rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     let out = al.redo_rewind(&key).await.unwrap();
     assert_eq!(out["restored_count"], 2, "{out}");
     assert_eq!(out["file_restore"], "skipped", "JSON 形态无影子 tree");
@@ -888,7 +935,9 @@ async fn e3_redo_restores_rows_and_honestly_skips_files() {
 async fn e3_redo_rejects_after_new_activity() {
     let (al, key, _dir) = stage_two_turns("guard").await;
 
-    al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    al.rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     append_chat_log(&key, "user", "new message after rewind");
 
     let err = al.redo_rewind(&key).await.unwrap_err();
@@ -908,7 +957,9 @@ async fn e3_redo_rejects_after_new_activity() {
 async fn e3_redo_rejects_refilled_same_count_session() {
     let (al, key, _dir) = stage_two_turns("redo-refill").await;
 
-    al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    al.rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
 
     // clear + 同数重填：恰好 2 行（= kept_count），内容与被保留的 turn 1
     // 行完全不同。
@@ -940,7 +991,9 @@ async fn redo_writeback_failure_restores_undo_entry_for_retry() {
     use std::os::windows::fs::OpenOptionsExt;
     let (al, key, _dir) = stage_two_turns("redo-wb").await;
 
-    al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    al.rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
 
     // 锁会话 jsonl：v3 双根感知——定形分派真相源取路（rewind 后
     // jsonl 在场，log_path 幂等复取）。
@@ -980,20 +1033,23 @@ async fn e3_edge_cases_empty_out_of_range_and_noop() {
     let empty_key = e3_uniq_key("edge-empty");
     delete_chat_log(&empty_key);
     let err = al
-        .rewind_to_message(&empty_key, 0, false, None)
+        .rewind_to_message(&empty_key, 0, false, None, false)
         .await
         .unwrap_err();
     assert!(err.contains("没有可回退"), "{err}");
 
     // 越界。
     let err = al
-        .rewind_to_message(&key, 99, false, None)
+        .rewind_to_message(&key, 99, false, None, false)
         .await
         .unwrap_err();
     assert!(err.contains("超出范围"), "{err}");
 
     // 末尾消息（最后一 turn 的 assistant 行）：nothing after → no-op。
-    let out = al.rewind_to_message(&key, 3, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 3, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["removed_count"], 0, "{out}");
     assert_eq!(out["redoable"], false);
     let (_, total, _, _) = read_chat_log(&key, 100, None);
@@ -1156,7 +1212,10 @@ async fn e3_git_redo_restores_to_live_tree_including_last_turn() {
     let file = dir.path().join("ws").join("code.txt");
 
     // rewind 到 turn 1：文件回 v2（turn 2 begin 树 = turn 1 完成态）。
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["file_restore"], "applied", "{out}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "v2");
 
@@ -1183,7 +1242,10 @@ async fn e3_git_rewind_redo_covers_undeclared_shell_side_effects() {
     let (al, key, dir) = stage_two_turns_git_opt("gshell", Some("boom")).await;
     let ws = dir.path().join("ws");
 
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["file_restore"], "applied", "{out}");
     assert!(
         !ws.join("side_effect.txt").exists(),
@@ -1249,7 +1311,10 @@ async fn e3_git_redo_of_unanchored_undo_never_touches_files() {
     let ws = root.clone();
 
     // undo：截掉 turn 2（2 行），文件必须不动。
-    let out = al.rewind_to_message(&key_a, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key_a, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["restore_turn"], serde_json::Value::Null, "{out}");
     assert_eq!(out["file_restore"], "skipped", "{out}");
     assert!(
@@ -1351,7 +1416,10 @@ async fn r71_git_redo_not_blocked_by_other_session_turns() {
     let root = dir.path().join("ws");
 
     // A 回退到 turn 1 的 user 行：A 的 turn 2 截掉（文件回 {v2}），B 存活。
-    let out = al.rewind_to_message(&key_a, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key_a, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["removed_count"], 2, "{out}");
     assert_eq!(out["redoable"], true);
     assert_eq!(
@@ -1386,7 +1454,10 @@ async fn r71_git_redo_still_rejects_after_genuinely_new_turn() {
     let (al, key_a, key_b, cp, dir) = stage_git_sessions_ab("r71stale").await;
     let root = dir.path().join("ws");
 
-    let out = al.rewind_to_message(&key_a, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key_a, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["redoable"], true, "{out}");
 
     // undo 之后 B 再开新 turn：先改文件再 begin（begin 捕 {v4} 新树）。
@@ -1457,7 +1528,7 @@ async fn e3_rewind_before_last_turn_drops_reply_keeps_question() {
     let file = dir.path().join("ws").join("code.txt");
 
     let out = al
-        .rewind_before_message(&key, 2, false, None)
+        .rewind_before_message(&key, 2, false, None, false)
         .await
         .unwrap();
     assert_eq!(out["kept_count"], 2, "turn 1 保留: {out}");
@@ -1484,7 +1555,7 @@ async fn e3_rewind_before_mid_conversation_drops_question_and_later_turns() {
     let file = dir.path().join("ws").join("code.txt");
 
     let out = al
-        .rewind_before_message(&key, 2, false, None)
+        .rewind_before_message(&key, 2, false, None, false)
         .await
         .unwrap();
     assert_eq!(out["kept_count"], 2, "{out}");
@@ -1513,7 +1584,7 @@ async fn e3_rewind_before_cut_zero_clears_all_and_redo_roundtrips() {
     let file = dir.path().join("ws").join("code.txt");
 
     let out = al
-        .rewind_before_message(&key, 0, false, None)
+        .rewind_before_message(&key, 0, false, None, false)
         .await
         .unwrap();
     assert_eq!(out["kept_count"], 0, "{out}");
@@ -1544,14 +1615,14 @@ async fn e3_rewind_before_rejects_non_user_row_out_of_range_and_empty() {
 
     // index 1 = assistant 行。
     let err = al
-        .rewind_before_message(&key, 1, false, None)
+        .rewind_before_message(&key, 1, false, None, false)
         .await
         .unwrap_err();
     assert!(err.contains("不是 user 行"), "{err}");
 
     // 越界（== len 与 > len 同罪）。
     let err = al
-        .rewind_before_message(&key, 4, false, None)
+        .rewind_before_message(&key, 4, false, None, false)
         .await
         .unwrap_err();
     assert!(err.contains("超出范围"), "{err}");
@@ -1560,7 +1631,7 @@ async fn e3_rewind_before_rejects_non_user_row_out_of_range_and_empty() {
     let empty_key = e3_uniq_key("before-guard-empty");
     delete_chat_log(&empty_key);
     let err = al
-        .rewind_before_message(&empty_key, 0, false, None)
+        .rewind_before_message(&empty_key, 0, false, None, false)
         .await
         .unwrap_err();
     assert!(err.contains("没有可回退"), "{err}");
@@ -1578,7 +1649,7 @@ async fn e3_rewind_before_rejects_busy_session() {
 
     assert!(al.try_acquire_session(&key));
     let err = al
-        .rewind_before_message(&key, 2, false, None)
+        .rewind_before_message(&key, 2, false, None, false)
         .await
         .unwrap_err();
     assert!(err.contains("正在处理"), "{err}");
@@ -1588,7 +1659,7 @@ async fn e3_rewind_before_rejects_busy_session() {
 
     al.release_session(&key);
     let out = al
-        .rewind_before_message(&key, 2, false, None)
+        .rewind_before_message(&key, 2, false, None, false)
         .await
         .unwrap();
     assert_eq!(out["removed_count"], 2, "{out}");
@@ -1608,7 +1679,7 @@ async fn e3_rewind_to_message_rejects_busy_session() {
 
     assert!(al.try_acquire_session(&key));
     let err = al
-        .rewind_to_message(&key, 0, false, None)
+        .rewind_to_message(&key, 0, false, None, false)
         .await
         .unwrap_err();
     assert!(err.contains("正在处理"), "{err}");
@@ -1617,7 +1688,10 @@ async fn e3_rewind_to_message_rejects_busy_session() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "v3");
 
     al.release_session(&key);
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["removed_count"], 2, "{out}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "v2");
 
@@ -1648,14 +1722,17 @@ async fn e3_gate_releases_session_after_inner_error() {
     let (al, key, _dir) = stage_two_turns("gate-err").await;
 
     let err = al
-        .rewind_to_message(&key, 99, false, None)
+        .rewind_to_message(&key, 99, false, None, false)
         .await
         .unwrap_err();
     assert!(!err.contains("正在处理"), "{err}");
     assert!(!al.is_session_busy(&key), "错误路径必须释放 busy 旗标");
 
     // 释放成立：合法回退紧接着可用（若旗标泄漏这里会假拒绝）。
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["removed_count"], 2, "{out}");
     assert!(!al.is_session_busy(&key), "成功路径也要释放");
 
@@ -1807,7 +1884,10 @@ async fn e3_rewind_to_message_keeps_whole_steered_turn() {
 
     // 回退到 turn 1 轮首（idx 0）：cut = turn 2 轮首（idx 4）→ turn 1 连
     // steer 整轮 4 行保留，turn 2 两行移除。
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["kept_count"], 4, "{out}");
     assert_eq!(out["removed_count"], 2);
     assert_eq!(out["restore_turn"], 2);
@@ -1832,7 +1912,7 @@ async fn e3_rewind_before_rejects_steer_row() {
     e3_append_steer(&key, "补充");
     // steer 行 index = 4（旧行为在此放行并切出破碎半轮）。
     let err = al
-        .rewind_before_message(&key, 4, false, None)
+        .rewind_before_message(&key, 4, false, None, false)
         .await
         .unwrap_err();
     assert!(err.contains("steer"), "{err}");
@@ -1852,7 +1932,10 @@ async fn e3_git_redo_conflict_blocks_external_drift_then_force_overrides() {
     let file = dir.path().join("ws").join("code.txt");
 
     // rewind 到 turn 1：文件回 v2。
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["file_restore"], "applied", "{out}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "v2");
 
@@ -1906,7 +1989,10 @@ async fn e3_git_redo_without_drift_reports_not_forced() {
     let (al, key, dir) = stage_two_turns_git("mclean").await;
     let file = dir.path().join("ws").join("code.txt");
 
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["file_restore"], "applied", "{out}");
 
     let out = al.redo_rewind(&key).await.unwrap();
@@ -1927,7 +2013,10 @@ async fn e3_git_redo_without_drift_reports_not_forced() {
 async fn e3_json_redo_conflict_scan_unavailable_honest_skip() {
     let (al, key, _dir) = stage_two_turns("mjson").await;
 
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["file_restore"], "applied", "{out}");
 
     let out = al.redo_rewind(&key).await.unwrap();
@@ -1972,7 +2061,10 @@ async fn e3_redo_force_records_audit_chain_event() {
     let chain = plugin.audit_chain().unwrap();
 
     // rewind（applied，扩面后也记账）→ 外部漂移 → force redo 强过（forced）。
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["file_restore"], "applied", "{out}");
     std::fs::write(&file, "external").unwrap();
     let out = al.redo_rewind_with_force(&key, true).await.unwrap();
@@ -2015,7 +2107,10 @@ async fn e3_redo_force_records_audit_chain_event() {
     // BUG-20261112-110：第二次 rewind 落在 redo 过的区间——checkpoint 条目
     // 已随第一次 rewind 退役且 redo 不重建索引，文件恢复诚实 skipped（旧行为
     // 静默 no-op 却盖 applied 戳）；行截断与 redoable 照常。
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["file_restore"], "skipped", "{out}");
     assert!(
         out["file_restore_note"]
@@ -2067,7 +2162,7 @@ async fn rewind_rejects_while_continuation_snapshot_pending() {
     .await;
     al.set_continuation_manager(mgr);
     let err = al
-        .rewind_to_message(&key, 0, false, None)
+        .rewind_to_message(&key, 0, false, None, false)
         .await
         .unwrap_err();
     assert!(err.contains("集群"), "rewind 必须拒绝在途续行会话: {err}");
@@ -2084,7 +2179,7 @@ async fn rewind_rejects_while_continuation_executing_then_releases() {
     // guard 借局部 Arc 克隆；set 已持独立克隆，两份并存到本测试结束。
     let guard = mgr.mark_inflight_session(&key);
     let err = al
-        .rewind_to_message(&key, 0, false, None)
+        .rewind_to_message(&key, 0, false, None, false)
         .await
         .unwrap_err();
     assert!(
@@ -2092,7 +2187,7 @@ async fn rewind_rejects_while_continuation_executing_then_releases() {
         "rewind 必须拒绝续行执行中的会话: {err}"
     );
     drop(guard);
-    al.rewind_to_message(&key, 0, false, None)
+    al.rewind_to_message(&key, 0, false, None, false)
         .await
         .expect("guard 释放后 rewind 应放行");
     delete_chat_log(&key);
@@ -2159,7 +2254,10 @@ async fn gc_enabled_rewind_forward_tree_survives_inline_gc_for_redo() {
 
     // 回退 turn 2 的提问行之后（restore_turn=3）：文件回 turn 3 begin 树
     // （v3），截断触发内联 gc（turn1 掉窗清对象）。
-    let out = al.rewind_to_message(&key, 2, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 2, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["removed_count"], 2, "{out}");
     assert_eq!(out["file_restore"], "applied", "{out}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "v3");
@@ -2205,7 +2303,10 @@ async fn gc040_redo_pop_window_trees_survive_gc_between_pop_and_restore() {
     let file = dir.path().join("ws").join("code.txt");
 
     // 回退（同 221 场景）：文件回 v3，undo 条目压栈（forward_tree = v4 实时树）。
-    let out = al.rewind_to_message(&key, 2, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 2, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["removed_count"], 2, "{out}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "v3");
 
@@ -2306,7 +2407,7 @@ async fn rewind_anchor_relocates_drifted_index() {
     let (al, key, _dir) = stage_two_turns("b2-anchor-drift").await;
     // 真实行 2 = turn 2 的 user 行（content "turn 2 q"）。
     let anchored = al
-        .rewind_before_message(&key, 3, false, Some("turn 2 q"))
+        .rewind_before_message(&key, 3, false, Some("turn 2 q"), false)
         .await
         .unwrap();
     assert_eq!(anchored["removed_count"].as_u64().unwrap(), 2);
@@ -2322,7 +2423,7 @@ async fn rewind_anchor_relocates_drifted_index() {
     delete_chat_log(&key);
     let (al, key, _dir) = stage_two_turns("b2-anchor-drift2").await;
     let err = al
-        .rewind_before_message(&key, 3, false, None)
+        .rewind_before_message(&key, 3, false, None, false)
         .await
         .unwrap_err();
     assert!(err.contains("不是 user 行"), "got: {err}");
@@ -2336,7 +2437,7 @@ async fn rewind_anchor_relocates_drifted_index() {
 async fn rewind_anchor_miss_is_fail_closed() {
     let (al, key, _dir) = stage_two_turns("b2-anchor-miss").await;
     let err = al
-        .rewind_before_message(&key, 2, false, Some("不存在的锚文本"))
+        .rewind_before_message(&key, 2, false, Some("不存在的锚文本"), false)
         .await
         .unwrap_err();
     assert!(err.contains("锚内容定位失败"), "got: {err}");
@@ -2362,7 +2463,10 @@ async fn redo_backfill_records_ledger_append() {
         "{s0:?}"
     );
 
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["redoable"], true, "{out}");
     let s1 = verify();
     assert_eq!(
@@ -2456,7 +2560,10 @@ async fn e3_rewind_partial_retired_window_honest_partial_receipt() {
 
     // R1：截 T3（index 3 = T2 assistant 行，turn 对齐保留 T2）→ a 回滚 v1，
     // T3 封印随截断退役。
-    let r1 = al.rewind_to_message(&key, 3, false, None).await.unwrap();
+    let r1 = al
+        .rewind_to_message(&key, 3, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(r1["file_restore"], "applied", "首回退全量恢复: {r1}");
     assert_eq!(std::fs::read_to_string(&a_abs).unwrap(), "v1");
     assert_eq!(std::fs::read_to_string(&b_abs).unwrap(), "v1");
@@ -2474,7 +2581,10 @@ async fn e3_rewind_partial_retired_window_honest_partial_receipt() {
 
     // R2：截 T2+T3（index 1）——窗口内 T2 条目存活、T3 封印已退役：b 回滚、
     // a 无基线。修复前「applied」谎称全量（a 留 v2）；修复后 partial 点名。
-    let r2 = al.rewind_to_message(&key, 1, false, None).await.unwrap();
+    let r2 = al
+        .rewind_to_message(&key, 1, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(
         r2["file_restore"], "partial",
         "部分退役窗口不得盖 applied 戳: {r2}"
@@ -2512,4 +2622,101 @@ async fn e3_rewind_partial_retired_window_honest_partial_receipt() {
         "保留 2 + 回填 5（4 行 + rd1 注记行 verbatim）+ redo 注记行"
     );
     delete_chat_log(&key);
+}
+
+// —— B76 keep_files（保留文件变更选项，2026-12-31）——
+
+/// B76 turn 模式：keep_files=true → 只截断对话，文件保留不动 +
+/// 检查点索引保留 + redo 行回填对称不碰文件。与 false 臂（文件滚回
+/// v1，既有 83 处调用点全覆盖）形成两形态对照。
+#[test]
+fn e3_keep_files_turn_mode_preserves_files_and_redo_symmetric() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (al, key, dir) = stage_two_turns("e3-keep-files-turn").await;
+        let al = Arc::new(al);
+        let code = dir.path().join("ws/code.txt");
+        assert_eq!(std::fs::read_to_string(&code).unwrap(), "v3");
+
+        let r = al
+            .rewind_to_message(&key, 0, false, None, true)
+            .await
+            .unwrap();
+        assert_eq!(r["keep_files"], true, "{r}");
+        assert_eq!(r["file_restore"], "skipped", "{r}");
+        assert!(r["restore_turn"].is_null(), "keep_files 无锚: {r}");
+        let note = r["file_restore_note"].as_str().unwrap_or("");
+        assert!(
+            note.contains("keep_files"),
+            "note 必须是自主决策文案而非降级注记: {note}"
+        );
+        assert_eq!(
+            read_chat_log(&key, 100, None).1,
+            3,
+            "对话照常截断（kept 2 + 回退注记行）"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&code).unwrap(),
+            "v3",
+            "文件按用户选择保留不动"
+        );
+        // 检查点索引保留（退役臂按锚缺席跳过）——截断区间再 rewind 时
+        // 110 号诚实跳过语义兜底。
+        assert!(
+            al.checkpoint_list().iter().any(|c| c.turn == 2),
+            "检查点索引保留: {:?}",
+            al.checkpoint_list()
+        );
+        // redo 对称：行回填、文件不碰。
+        let _rd = al.redo_rewind(&key).await.unwrap();
+        assert_eq!(
+            read_chat_log(&key, 100, None).1,
+            5,
+            "redo 行回填（4 消息 + redo 注记行）"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&code).unwrap(),
+            "v3",
+            "redo 不碰文件（BUG-20261113-143 对称语义）"
+        );
+        delete_chat_log(&key);
+    });
+}
+
+/// B76 before 模式（重新生成场景）：keep_files=true 同享——保留提问
+/// 截掉回复，文件按用户选择保留（不滚回提问前）。
+#[test]
+fn e3_keep_files_before_mode_preserves_files() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (al, key, dir) = stage_two_turns("e3-keep-files-before").await;
+        let al = Arc::new(al);
+        let code = dir.path().join("ws/code.txt");
+
+        // index 2 = turn 2 的 user 行：before 截掉 turn 2（保留提问前的
+        // turn 1），keep_files=true → code.txt 保留 v3（false 臂会滚回 v2）。
+        let r = al
+            .rewind_before_message(&key, 2, false, None, true)
+            .await
+            .unwrap();
+        assert_eq!(r["keep_files"], true, "{r}");
+        assert_eq!(r["file_restore"], "skipped", "{r}");
+        assert_eq!(
+            read_chat_log(&key, 100, None).1,
+            3,
+            "turn 2 已截（kept 2 + 回退注记行）"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&code).unwrap(),
+            "v3",
+            "文件保留 turn 2 末态"
+        );
+        delete_chat_log(&key);
+    });
 }

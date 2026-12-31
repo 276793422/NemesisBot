@@ -77,6 +77,7 @@ fn usage(completion_tokens: i64) -> Option<crate::loop_executor::ObserverUsageIn
         cached_tokens: None,
         cache_creation_tokens: None,
         cache_read_tokens: None,
+        reasoning_tokens: None,
     })
 }
 

@@ -648,6 +648,19 @@ impl Default for AssetsConfig {
         }
     }
 }
+
+/// cron 调度器段（`config.json` 的 `cron` 段；None = 全默认——停机补跑
+/// 宽限 300s）。typed 字段化防 set_field round-trip 丢键（plugins/browser
+/// 段同款纪律）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CronConfig {
+    /// 停机补跑宽限窗秒：持久化 next_run 过点时长 ≤ 此窗 → 重启后补跑
+    /// 一次（多拍合一）；超窗不补；0 = 关闭补跑。None = 内置默认 300。
+    #[serde(default)]
+    pub misfire_grace_secs: Option<u64>,
+}
+
 /// Debug/diagnostic switches. Currently only `capture` — the failure-triggered
 /// diagnostic capture sink for the intermittent "context error → session
 /// corruption → LLM no-response" bug. Capture writes only on failure signals,

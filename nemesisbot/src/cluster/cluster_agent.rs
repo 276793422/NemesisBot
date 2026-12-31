@@ -2073,6 +2073,14 @@ fn task_usage_delta(
     before: &nemesis_data::SessionUsageAgg,
     after: &nemesis_data::SessionUsageAgg,
 ) -> serde_json::Value {
+    // B74：reasoning 差值。None 语义保真（「未上报」≠「上报零」）：
+    // after 未上报 → null（窗口内没有新上报行）；before 未上报 → 原样取
+    // after；两侧都有 → 饱和差（削行钳 0）。
+    let reasoning = match (before.reasoning_tokens, after.reasoning_tokens) {
+        (_, None) => None,
+        (None, Some(a)) => Some(a),
+        (Some(b), Some(a)) => Some((a - b).max(0)),
+    };
     serde_json::json!({
         // 负差钳 0（saturating_sub 只防 i64 下溢，不防语义负值——retention
         // 清扫/rollup 削行时 after 可能小于 before）。
@@ -2080,6 +2088,7 @@ fn task_usage_delta(
         "output_tokens": (after.output_tokens - before.output_tokens).max(0),
         "requests": (after.requests - before.requests).max(0),
         "cost_usd": (after.total_cost_usd - before.total_cost_usd).max(0.0),
+        "reasoning_tokens": reasoning,
     })
 }
 
@@ -2095,11 +2104,23 @@ fn task_usage_merge(
     let empty = serde_json::Value::Null;
     let c = carried.unwrap_or(&empty);
     let sat_add = |a: i64, b: i64| a.saturating_add(b);
+    // B74：reasoning 合并——两侧都缺失/null → null（全链未上报不冒充零）；
+    // 任一侧有值 → 缺侧按 0 计入合计（SQL SUM 同语义）。旧 delta 形态
+    // 无该键 = 未上报，兼容。
+    let opt_num = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_i64());
+    let reasoning = match (
+        opt_num(c, "reasoning_tokens"),
+        opt_num(leg, "reasoning_tokens"),
+    ) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
+    };
     serde_json::json!({
         "input_tokens": sat_add(num(c, "input_tokens"), num(leg, "input_tokens")),
         "output_tokens": sat_add(num(c, "output_tokens"), num(leg, "output_tokens")),
         "requests": sat_add(num(c, "requests"), num(leg, "requests")),
         "cost_usd": fnum(c, "cost_usd") + fnum(leg, "cost_usd"),
+        "reasoning_tokens": reasoning,
     })
 }
 

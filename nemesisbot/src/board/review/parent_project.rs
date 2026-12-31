@@ -2770,7 +2770,7 @@ fn run_project_report(deps: &BoardReviewDeps, project_id: i64) -> Result<(), Str
         .read()
         .clone()
         .and_then(|l| l.data_store());
-    let mut usage_rows: Vec<(String, String, i64, i64)> = Vec::new();
+    let mut usage_rows: Vec<(String, String, i64, i64, Option<i64>)> = Vec::new();
     for i in &issues {
         // 与 dossier usage.csv 同口径：只列账本有账的派发（缺账 = 缺行
         // 诚实，不造零行假象）；全部派发不筛 completed（与 dossier 一致）。
@@ -2789,6 +2789,7 @@ fn run_project_report(deps: &BoardReviewDeps, project_id: i64) -> Result<(), Str
                 d.worker_id.clone(),
                 agg.input_tokens,
                 agg.output_tokens,
+                agg.reasoning_tokens,
             ));
         }
     }
@@ -2845,6 +2846,7 @@ fn export_project_dossier(
             nemesis_board::dossier::DossierUsage {
                 input_tokens: agg.input_tokens,
                 output_tokens: agg.output_tokens,
+                reasoning_tokens: agg.reasoning_tokens,
             }
         })
     };

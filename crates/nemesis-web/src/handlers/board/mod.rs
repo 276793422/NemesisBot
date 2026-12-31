@@ -2069,6 +2069,7 @@ impl ModuleHandler for BoardHandler {
                                 nemesis_board::dossier::DossierUsage {
                                     input_tokens: agg.input_tokens,
                                     output_tokens: agg.output_tokens,
+                                    reasoning_tokens: agg.reasoning_tokens,
                                 }
                             })
                         };

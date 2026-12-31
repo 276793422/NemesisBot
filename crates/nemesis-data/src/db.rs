@@ -3,7 +3,7 @@
 use rusqlite::Connection;
 use std::path::Path;
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS request_logs (
@@ -120,7 +120,15 @@ CREATE TABLE IF NOT EXISTS tool_usage_stats (
 );
 "#;
 
-/// 门面迁移链（v1-v4 数组化；语义与原散装 if 链等价：每步原子
+/// v4 → v5（B74 usage 记账补全）：`request_logs` 补 `reasoning_tokens`
+/// 可空列。**可空是语义不是偷懒**：NULL = provider 未上报（旧数据/不支持
+/// reasoning 的 lane），0 = 上报真零——两者可区分。无 NOT NULL DEFAULT 0
+/// 是刻意（那会把「未上报」刷成「上报零」，可区分性归零）。
+const SCHEMA_V5: &str = r#"
+ALTER TABLE request_logs ADD COLUMN reasoning_tokens INTEGER;
+"#;
+
+/// 门面迁移链（v1-v5 数组化；语义与原散装 if 链等价：每步原子
 /// migrate_step + 成功日志 `[DataStore] {note}`，门面按序跳过已应用步）。
 static DATA_MIGRATIONS: &[nemesis_utils::sqlite_preflight::Migration] = &[
     nemesis_utils::sqlite_preflight::Migration {
@@ -142,6 +150,11 @@ static DATA_MIGRATIONS: &[nemesis_utils::sqlite_preflight::Migration] = &[
         version: 4,
         sql: SCHEMA_V4,
         log_note: "Schema v4 applied (tool_usage_stats)",
+    },
+    nemesis_utils::sqlite_preflight::Migration {
+        version: 5,
+        sql: SCHEMA_V5,
+        log_note: "Schema v5 applied (request_logs.reasoning_tokens nullable)",
     },
 ];
 

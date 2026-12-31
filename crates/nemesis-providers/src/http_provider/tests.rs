@@ -810,6 +810,7 @@ fn test_stream_chunk_with_finish() {
             cached_tokens: None,
             cache_creation_tokens: None,
             cache_read_tokens: None,
+            reasoning_tokens: None,
         }),
         reasoning_content: None,
     };
@@ -1790,6 +1791,7 @@ fn test_stream_chunk_serialization_with_all_fields() {
             cached_tokens: Some(5),
             cache_creation_tokens: None,
             cache_read_tokens: Some(5),
+            reasoning_tokens: None,
         }),
         reasoning_content: Some("thinking process".to_string()),
     };

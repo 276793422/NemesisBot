@@ -178,6 +178,36 @@ pub fn reserved_prefix_hit(name: &str) -> Option<&'static str> {
         .find(|p| name.starts_with(p))
 }
 
+/// 停机补跑（misfire catch-up）默认宽限窗毫秒：5 分钟。网关停机期间错过
+/// 的周期触发（cron/every），重启后若「持久化 next_run 已过点但过点时长
+/// ≤ 宽限窗」→ 保旧值补跑一次（多拍合并为一拍，对齐调度器 misfire 惯例）；
+/// 超窗不补（停机期间的长程错过不自动补演）。
+pub const DEFAULT_MISFIRE_GRACE_MS: u64 = 300_000;
+
+/// misfire 补跑判定（纯函数，[`CronService::recompute_next_runs`] 消费的
+/// 单一真相源）：`grace_ms == 0` = 关；只认 `cron`/`every` 周期作业
+/// （`at` 单发不走此路径——停机过点的单发由既有 disarmed-at 保留子句与
+/// 单发停摆语义负责，保守不扩）；持久化 next_run `Some(t)` 且 `t <= now`
+/// 且 `now - t <= grace` = 补跑（保旧值，armed 后首个 tick 触发一次）。
+/// None / 未来值 / 过点超窗 = 不补。过点时长用受检减法：荒诞陈旧值
+/// （极端时间戳）减法溢出 = 视为远超窗，诚实不补。
+fn misfire_catch_up(
+    next_run: Option<i64>,
+    schedule_kind: &str,
+    now_ms: i64,
+    grace_ms: u64,
+) -> bool {
+    if grace_ms == 0 || (schedule_kind != "cron" && schedule_kind != "every") {
+        return false;
+    }
+    match next_run {
+        Some(t) if t <= now_ms => now_ms
+            .checked_sub(t)
+            .is_some_and(|delta| delta as u64 <= grace_ms),
+        _ => false,
+    }
+}
+
 /// Cron service.
 pub struct CronService {
     store_path: String,
@@ -208,6 +238,10 @@ pub struct CronService {
     /// `start()` 必在 tokio 运行时内被调用（gateway 装配链），此处捕获
     /// Handle；detached 线程入口 enter()。未 start = None = 维持旧行为。
     exec_runtime: Arc<Mutex<Option<tokio::runtime::Handle>>>,
+    /// misfire 补跑宽限窗毫秒（B75）。`start()` → `recompute_next_runs`
+    /// 扫描时消费；gateway 装配经 [`Self::set_misfire_grace_secs`] 注入
+    /// （config `cron.misfire_grace_secs`，None = 内置默认）。
+    misfire_grace_ms: std::sync::atomic::AtomicU64,
     /// 测试钩子（仅 test 构建）：下一次落盘强制失败（一次性）——
     /// 并发交错红证用。
     #[cfg(test)]
@@ -338,6 +372,7 @@ impl CronService {
             load_poisoned: Arc::new(Mutex::new(false)),
             pending_arm: Arc::new(Mutex::new(true)),
             exec_runtime: Arc::new(Mutex::new(None)),
+            misfire_grace_ms: std::sync::atomic::AtomicU64::new(DEFAULT_MISFIRE_GRACE_MS),
             #[cfg(test)]
             persist_fail_next: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -366,6 +401,18 @@ impl CronService {
     /// Whether the startup gate is still closed.
     pub fn is_disarmed(&self) -> bool {
         *self.pending_arm.lock()
+    }
+
+    /// 注入 misfire 补跑宽限窗（秒；`None` = 回落内置默认
+    /// [`DEFAULT_MISFIRE_GRACE_MS`]，0 = 关闭补跑）。单一默认源在 cron
+    /// crate——gateway 传 Option，缺省语义不散落两处。必须在
+    /// [`Self::start`] 之前调用（start 内 recompute_next_runs 消费）。
+    pub fn set_misfire_grace_secs(&self, secs: Option<u64>) {
+        let ms = secs
+            .unwrap_or(DEFAULT_MISFIRE_GRACE_MS)
+            .saturating_mul(1000);
+        self.misfire_grace_ms
+            .store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Start the cron service.
@@ -1549,9 +1596,37 @@ impl CronService {
     fn recompute_next_runs(&self) {
         let now_ms = Local::now().timestamp_millis();
         let disarmed = self.is_disarmed();
+        let grace_ms = self
+            .misfire_grace_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
         let mut store = self.store.lock();
         for job in &mut store.jobs {
             if job.enabled {
+                // B75 停机补跑：周期作业（cron/every）的持久化 next_run
+                // 已过点且在宽限窗内 → 保旧值不重算，armed 后首个 1s tick
+                // 经既有 collect_and_reset_due 正常触发（多拍合一），执行
+                // 后 post-execution 分支推进到未来 + 落盘——补跑复用全部
+                // 既有触发机器（账本/panic 隔离/history），零新触发路径。
+                // 双重启幂等：首次触发消费旧值（置未来+落盘），第二次启动
+                // 见未来值不再补。超窗 = 旧形态静默跳过（重算到未来）。
+                if misfire_catch_up(
+                    job.state.next_run_at_ms,
+                    &job.schedule.kind,
+                    now_ms,
+                    grace_ms,
+                ) {
+                    info!(
+                        "[Cron] Misfire catch-up: name={}, id={}, missed_at={} — will fire once after arm",
+                        job.name,
+                        job.id,
+                        job.state
+                            .next_run_at_ms
+                            .and_then(chrono::DateTime::from_timestamp_millis)
+                            .map(|d| d.to_string())
+                            .unwrap_or_default(),
+                    );
+                    continue;
+                }
                 job.state.next_run_at_ms = compute_next_run(&job.schedule, now_ms);
                 // while DISARMED, a past-due one-shot "at" job keeps its
                 // stale due time instead of being recomputed to None — an

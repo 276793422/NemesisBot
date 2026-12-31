@@ -124,7 +124,10 @@ async fn ws9_rewind_writes_last_rewind_meta() {
     ws9_seed_turns(&key, 4);
 
     // 回退到第 0 行（turn 1 user 行）：保留 turn 1，遗弃 3 轮 / 6 行。
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["removed_count"], 6, "{out}");
 
     let meta = read_session_meta_full(&key).expect("谱系写入应产生 meta");
@@ -140,7 +143,7 @@ async fn ws9_rewind_writes_last_rewind_meta() {
     assert_eq!(total, 5, "kept 2 + 回退注记行 + 新 2 行");
     let _ = rows;
     let out = al
-        .rewind_to_message(&key, total - 1, false, None)
+        .rewind_to_message(&key, total - 1, false, None, false)
         .await
         .unwrap();
     assert_eq!(out["removed_count"], 0, "{out}");
@@ -175,7 +178,10 @@ async fn ws9_rewind_purges_branch_summary_and_never_calls_small_model() {
     // 预置已有摘要（模拟此前 fork 生成）——rewind 的 purge 必须清掉它。
     crate::chat_log::write_session_branch_summary(&key, "旧摘要标记OLD");
 
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["removed_count"], 6, "{out}");
 
     // 分支摘要撤除（2026-11-24）：rewind 是删除语义——小模型零调用
@@ -209,7 +215,10 @@ async fn ws9_rewind_without_small_model_honestly_skips() {
     delete_chat_log(&key);
     ws9_seed_turns(&key, 4);
 
-    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    let out = al
+        .rewind_to_message(&key, 0, false, None, false)
+        .await
+        .unwrap();
     assert_eq!(out["removed_count"], 6, "回退本体不受影响: {out}");
 
     let meta = read_session_meta_full(&key).expect("谱系照写");

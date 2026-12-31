@@ -164,11 +164,12 @@ fn test_project_export_records_inbox_usage() {
     std::fs::create_dir_all(&inbox).unwrap();
     std::fs::write(inbox.join("01.AI.Request.raw.json"), "{}").unwrap();
 
-    // 用量闭包：task-a1 有账，task-b2 无账（缺行诚实）。
+    // 用量闭包：task-a1 有账（带 reasoning），task-b2 无账（缺行诚实）。
     let usage_of = |tid: &str| {
         (tid == "task-a1").then_some(DossierUsage {
             input_tokens: 100,
             output_tokens: 20,
+            reasoning_tokens: Some(30),
         })
     };
 
@@ -195,9 +196,9 @@ fn test_project_export_records_inbox_usage() {
             .join("01.AI.Request.raw.json")
             .is_file()
     );
-    // usage.csv：task-a1 有账（120），task-b2 无账缺行。
+    // usage.csv：task-a1 有账（120；reasoning 列 = 30），task-b2 无账缺行。
     let csv = std::fs::read_to_string(root.join("usage.csv")).unwrap();
-    assert!(csv.contains("task-a1,node-w,100,20,120"), "csv: {csv}");
+    assert!(csv.contains("task-a1,node-w,100,20,120,30"), "csv: {csv}");
     assert!(!csv.contains("task-b2"));
     // timeline.md 含项目档案事件 + README 含项目名。
     let tl = std::fs::read_to_string(root.join("timeline.md")).unwrap();
@@ -408,6 +409,7 @@ fn test_usage_csv_escapes_hostile_worker_id() {
         (tid == "task-c1").then_some(DossierUsage {
             input_tokens: 100,
             output_tokens: 20,
+            reasoning_tokens: None,
         })
     };
     let outcome =
@@ -417,7 +419,8 @@ fn test_usage_csv_escapes_hostile_worker_id() {
     assert_eq!(csv.lines().count(), 2, "csv: {csv}");
     assert_eq!(
         csv.lines().nth(1).unwrap(),
-        "task-c1,\"bad,\"\"quote\"\" name\",100,20,120"
+        // reasoning None = 空单元格（未上报≠上报零，与 B74 语义一致）。
+        "task-c1,\"bad,\"\"quote\"\" name\",100,20,120,"
     );
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&ws);

@@ -152,6 +152,12 @@ pub struct ToolsConfig {
     /// message 工具（中途回复投递，`tools.message` 段）。
     #[serde(default)]
     pub message: MessageToolsConfig,
+    /// background_start detach 开关（`tools.background_detach`，2026-12-31
+    /// 跨重启存活）：true = 模型可起「gateway 重启后仍存活、下次启动被
+    /// 收养」的后台任务。默认 false（保守——常驻进程面默认不给模型）。
+    /// 关闸时模型请求 detach 诚实拒绝（工具不静默降级）。
+    #[serde(default)]
+    pub background_detach: bool,
 }
 
 /// message 工具配置（`tools.message` 段，2026-12-07）。工具语义 =

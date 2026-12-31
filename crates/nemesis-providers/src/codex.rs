@@ -694,6 +694,13 @@ fn parse_codex_response(data: &serde_json::Value) -> LLMResponse {
             .unwrap_or(0)
             .clamp(0, prompt_raw.max(0));
         let prompt = prompt_raw - cached;
+        // Responses API 的 output_tokens 含 output_tokens_details.reasoning_tokens
+        // （子集语义，B74）——缺报 None，负报钳 0。
+        let reasoning = u
+            .get("output_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(|v| v.as_i64())
+            .map(|v| v.max(0));
         Some(UsageInfo {
             prompt_tokens: prompt,
             completion_tokens: completion,
@@ -702,6 +709,7 @@ fn parse_codex_response(data: &serde_json::Value) -> LLMResponse {
             cached_tokens: Some(cached),
             cache_creation_tokens: None,
             cache_read_tokens: Some(cached),
+            reasoning_tokens: reasoning,
         })
     } else {
         None

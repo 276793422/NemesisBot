@@ -128,6 +128,7 @@ fn success_envelope_usage_optional() {
         cached_tokens: None,
         cache_creation_tokens: None,
         cache_read_tokens: None,
+        reasoning_tokens: None,
     };
     let with = success_envelope("done", "testai-1.1", Some(&usage));
     let v: serde_json::Value = serde_json::from_str(&with).unwrap();
@@ -156,6 +157,7 @@ fn ledger_row_session_key_shape_and_estimated_note() {
         cached_tokens: None,
         cache_creation_tokens: None,
         cache_read_tokens: None,
+        reasoning_tokens: None,
     };
     // 实测 usage 行 + 无 usage 行（estimated 注记）各一条。
     write_plugin_llm_ledger(

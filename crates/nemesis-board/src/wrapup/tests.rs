@@ -177,7 +177,7 @@ fn full_project_renders_all_six_sections() {
         )
         .unwrap();
 
-    let usage = vec![("task-a".to_string(), "node-a".to_string(), 100, 50)];
+    let usage = vec![("task-a".to_string(), "node-a".to_string(), 100, 50, None)];
     let report = render_project_report(&store, project.id, &usage).unwrap();
 
     // ① 表格 + 系统备注。

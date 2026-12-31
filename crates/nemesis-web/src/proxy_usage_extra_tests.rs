@@ -92,6 +92,7 @@ fn test_records_success_row() {
         cached_tokens: None,
         cache_creation_tokens: Some(10),
         cache_read_tokens: Some(20),
+        reasoning_tokens: None,
     };
     record_proxy_usage(
         Some(ds.as_ref()),
@@ -140,6 +141,7 @@ fn test_cache_read_falls_back_to_cached_tokens() {
         cached_tokens: Some(7),
         cache_creation_tokens: None,
         cache_read_tokens: None,
+        reasoning_tokens: None,
     };
     record_proxy_usage(
         Some(ds.as_ref()),

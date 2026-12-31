@@ -234,6 +234,7 @@ fn cap_usage() -> Option<crate::loop_executor::ObserverUsageInfo> {
         cached_tokens: None,
         cache_creation_tokens: None,
         cache_read_tokens: None,
+        reasoning_tokens: None,
     })
 }
 

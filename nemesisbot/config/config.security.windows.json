@@ -221,6 +221,138 @@
       {
         "pattern": "clear-content*",
         "action": "ask"
+      },
+      {
+        "pattern": "rm -f -r*",
+        "action": "ask"
+      },
+      {
+        "pattern": "rm -f --recursive*",
+        "action": "ask"
+      },
+      {
+        "pattern": "rm --force --recursive*",
+        "action": "ask"
+      },
+      {
+        "pattern": "rm --interactive=never*",
+        "action": "ask"
+      },
+      {
+        "pattern": "rm -d*",
+        "action": "ask"
+      },
+      {
+        "pattern": "sudo rm *",
+        "action": "ask"
+      },
+      {
+        "pattern": "ri *",
+        "action": "ask"
+      },
+      {
+        "pattern": "schtasks /create *",
+        "action": "ask"
+      },
+      {
+        "pattern": "schtasks /change *",
+        "action": "ask"
+      },
+      {
+        "pattern": "sc stop *",
+        "action": "ask"
+      },
+      {
+        "pattern": "sc config *",
+        "action": "ask"
+      },
+      {
+        "pattern": "net stop*",
+        "action": "ask"
+      },
+      {
+        "pattern": "net user *",
+        "action": "ask"
+      },
+      {
+        "pattern": "taskkill /f *",
+        "action": "ask"
+      },
+      {
+        "pattern": "stop-process*",
+        "action": "ask"
+      },
+      {
+        "pattern": "pkill -9*",
+        "action": "ask"
+      },
+      {
+        "pattern": "killall*",
+        "action": "ask"
+      },
+      {
+        "pattern": "curl -t*",
+        "action": "ask"
+      },
+      {
+        "pattern": "bash",
+        "action": "ask"
+      },
+      {
+        "pattern": "sh",
+        "action": "ask"
+      },
+      {
+        "pattern": "wget *",
+        "action": "ask"
+      },
+      {
+        "pattern": "scp *",
+        "action": "ask"
+      },
+      {
+        "pattern": "nc -e*",
+        "action": "ask"
+      },
+      {
+        "pattern": "certutil*-urlcache*",
+        "action": "ask"
+      },
+      {
+        "pattern": "bitsadmin*",
+        "action": "ask"
+      },
+      {
+        "pattern": "ssh -r*",
+        "action": "ask"
+      },
+      {
+        "pattern": "reg delete *",
+        "action": "ask"
+      },
+      {
+        "pattern": "reg add *",
+        "action": "ask"
+      },
+      {
+        "pattern": "regedit*",
+        "action": "ask"
+      },
+      {
+        "pattern": "format.com *",
+        "action": "ask"
+      },
+      {
+        "pattern": "vssadmin resize *",
+        "action": "ask"
+      },
+      {
+        "pattern": "wevtutil ue *",
+        "action": "ask"
+      },
+      {
+        "pattern": "bcdedit*",
+        "action": "ask"
       }
     ],
     "spawn": [

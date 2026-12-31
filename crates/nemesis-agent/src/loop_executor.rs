@@ -31,6 +31,9 @@ pub struct ObserverUsageInfo {
     pub cache_creation_tokens: Option<i64>,
     /// Cache read tokens (Anthropic).
     pub cache_read_tokens: Option<i64>,
+    /// Reasoning tokens（B74；completion_tokens 子集非加法项）。
+    /// `None` = provider 未上报（与 0 = 真零可区分）。
+    pub reasoning_tokens: Option<i64>,
 }
 
 /// An event emitted by the observer system.

@@ -172,6 +172,7 @@ fn organ_usage_row(session_key: &str, input: i64, output: i64) -> nemesis_data::
         cache_read_cost_usd: 0.0,
         first_token_ms: None,
         session_key: session_key.to_string(),
+        reasoning_tokens: None,
     }
 }
 

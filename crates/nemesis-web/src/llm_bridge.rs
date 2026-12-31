@@ -212,6 +212,7 @@ fn provider_response_to_agent(
                 cached_tokens: u.cached_tokens,
                 cache_creation_tokens: u.cache_creation_tokens,
                 cache_read_tokens: u.cache_read_tokens,
+                reasoning_tokens: u.reasoning_tokens,
             }),
         raw_request_body: resp.raw_request_body,
         raw_response_body: resp.raw_response_body,
@@ -540,6 +541,7 @@ impl nemesis_agent::r#loop::LlmProvider for ProviderAdapter {
                 cached_tokens: u.cached_tokens,
                 cache_creation_tokens: u.cache_creation_tokens,
                 cache_read_tokens: u.cache_read_tokens,
+                reasoning_tokens: u.reasoning_tokens,
             }),
             raw_request_body: None,
             raw_response_body: None,
@@ -723,6 +725,7 @@ impl nemesis_forge::reflector_llm::LLMCaller for ForgeProviderBridge {
                                     cached_tokens: u.cached_tokens,
                                     cache_creation_tokens: u.cache_creation_tokens,
                                     cache_read_tokens: u.cache_read_tokens,
+                                    reasoning_tokens: u.reasoning_tokens,
                                 }
                             }),
                         })

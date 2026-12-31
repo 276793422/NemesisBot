@@ -39,6 +39,7 @@ fn log(session_key: &str, input: i64, cache_read: i64, output: i64, cost: f64) -
         total_cost_usd: cost,
         status_code: 200,
         session_key: session_key.to_string(),
+        reasoning_tokens: None,
         ..Default::default()
     }
 }

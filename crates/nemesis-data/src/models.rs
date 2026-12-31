@@ -43,6 +43,13 @@ pub struct RequestLog {
     /// 会话键（`direct-…` / `rpc:…` / cron / heartbeat 等），过滤与聚合用。
     #[serde(default)]
     pub session_key: String,
+    /// Reasoning tokens（B74；OpenAI completion_tokens_details /
+    /// Responses output_tokens_details）。`None` = provider 未上报
+    /// （DB 列 NULL），`Some(0)` = 上报真零——可区分。语义：completion
+    /// 的**子集**（非加法项），预算/成本数学不读它，只补存储/展示。
+    /// 结构位次在尾（与 SELECT 列序一致，row_to_log 按位取列）。
+    #[serde(default)]
+    pub reasoning_tokens: Option<i64>,
 }
 
 /// 请求明细查询过滤器（请求明细 tab；时间范围/分页之外的正交条件）。
@@ -167,6 +174,11 @@ pub struct SessionUsageAgg {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub total_cost_usd: f64,
+    /// Reasoning tokens 合计（B74）。`None` = 窗口内**没有任何行**上报
+    /// （SQL SUM 全 NULL → None——「未上报」不冒充「上报零」）；有任一行
+    /// 上报即为合计值（未上报行按 0 计入合计——SQL SUM 语义）。
+    #[serde(default)]
+    pub reasoning_tokens: Option<i64>,
 }
 
 /// 单模型的工具健康聚合（P2B `models.health`，根修配套）。

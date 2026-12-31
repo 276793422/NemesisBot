@@ -309,6 +309,9 @@ fn write_aux_ledger_row(
         cache_creation_cost_usd,
         cache_read_cost_usd,
     ) = pricing;
+    // B74：reasoning 透传（usage 缺失/未上报 = None，与 token 列全 0 的
+    // estimated 行可区分）。
+    let reasoning_tokens = usage.and_then(|u| u.reasoning_tokens);
     let log = nemesis_data::RequestLog {
         id: 0,
         trace_id: format!(
@@ -335,6 +338,7 @@ fn write_aux_ledger_row(
         cache_read_cost_usd,
         first_token_ms: None,
         session_key: ledger.session_key.unwrap_or("").to_string(),
+        reasoning_tokens,
     };
     if let Err(e) = ds.insert_request_log(&log) {
         tracing::warn!(

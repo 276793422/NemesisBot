@@ -1950,7 +1950,7 @@ mod swarm_g4 {
 // ---------- 二期：task_usage_delta 纯差值 ----------
 
 /// after - before 饱和减法：负差（retention 清扫/rollup 削行）钳 0，
-/// cost 允许浮点直减。
+/// cost 允许浮点直减。B74：reasoning 差值三态（None 保真 / before 缺 / 有差）。
 #[test]
 fn task_usage_delta_saturates_and_carries_cost() {
     let before = nemesis_data::SessionUsageAgg {
@@ -1958,18 +1958,21 @@ fn task_usage_delta_saturates_and_carries_cost() {
         input_tokens: 1000,
         output_tokens: 200,
         total_cost_usd: 0.5,
+        reasoning_tokens: None,
     };
     let after = nemesis_data::SessionUsageAgg {
         requests: 8,
         input_tokens: 1500,
         output_tokens: 350,
         total_cost_usd: 0.8,
+        reasoning_tokens: Some(90),
     };
     let d: serde_json::Value = super::task_usage_delta(&before, &after);
     assert_eq!(d["input_tokens"], 500);
     assert_eq!(d["output_tokens"], 150);
     assert_eq!(d["requests"], 3);
     assert!((d["cost_usd"].as_f64().unwrap() - 0.3).abs() < 1e-9);
+    assert_eq!(d["reasoning_tokens"], 90, "before 未上报 → 原样取 after");
 
     // 削行场景：after < before → 饱和 0，不 panic 不回绕。
     let shrunk = nemesis_data::SessionUsageAgg {
@@ -1977,11 +1980,44 @@ fn task_usage_delta_saturates_and_carries_cost() {
         input_tokens: 10,
         output_tokens: 5,
         total_cost_usd: 0.0,
+        reasoning_tokens: Some(2),
     };
     let d2: serde_json::Value = super::task_usage_delta(&before, &shrunk);
     assert_eq!(d2["input_tokens"], 0);
     assert_eq!(d2["output_tokens"], 0);
     assert_eq!(d2["requests"], 0);
+    // before 未上报（None）→ 原样取 after（没有可减基线，不套数值列公式）。
+    assert_eq!(d2["reasoning_tokens"], 2);
+
+    // 两侧都有 reasoning 的削行 → 饱和差钳 0（数值列同公式）。
+    let both_before = nemesis_data::SessionUsageAgg {
+        requests: 5,
+        input_tokens: 1000,
+        output_tokens: 200,
+        total_cost_usd: 0.5,
+        reasoning_tokens: Some(30),
+    };
+    let d2b: serde_json::Value = super::task_usage_delta(&both_before, &shrunk);
+    assert_eq!(d2b["reasoning_tokens"], 0, "reasoning 削行同样钳 0");
+
+    // after 未上报（全 None 行）→ null（不冒充上报零）。
+    let none_after = nemesis_data::SessionUsageAgg {
+        requests: 2,
+        input_tokens: 20,
+        output_tokens: 5,
+        total_cost_usd: 0.0,
+        reasoning_tokens: None,
+    };
+    let d3: serde_json::Value = super::task_usage_delta(&before, &none_after);
+    assert!(d3["reasoning_tokens"].is_null());
+
+    // 两侧都有 → 饱和差。
+    let both_before = nemesis_data::SessionUsageAgg {
+        reasoning_tokens: Some(30),
+        ..before.clone()
+    };
+    let d4: serde_json::Value = super::task_usage_delta(&both_before, &after);
+    assert_eq!(d4["reasoning_tokens"], 60);
 }
 
 // ---------- 二期多跳账：task_usage_merge（异步多跳根修）----------
@@ -2011,6 +2047,30 @@ fn task_usage_merge_accumulates_and_tolerates_missing() {
     let m3 = super::task_usage_merge(Some(&carried), &serde_json::json!({}));
     assert_eq!(m3["input_tokens"], 100);
     assert!((m3["cost_usd"].as_f64().unwrap() - 0.1).abs() < 1e-9);
+}
+
+/// B74：reasoning 多跳合并——两侧 null → null（不冒充零）；任一侧有值
+/// → 缺侧按 0 计入合计；两侧都有 → 饱和加法。
+#[test]
+fn task_usage_merge_reasoning_null_vs_sum_b74() {
+    let carried_some = serde_json::json!({
+        "input_tokens": 100, "output_tokens": 20, "requests": 2, "cost_usd": 0.1,
+        "reasoning_tokens": 10
+    });
+    let leg_some = serde_json::json!({
+        "input_tokens": 50, "output_tokens": 30, "requests": 1, "cost_usd": 0.2,
+        "reasoning_tokens": 5
+    });
+    let m = super::task_usage_merge(Some(&carried_some), &leg_some);
+    assert_eq!(m["reasoning_tokens"], 15, "两侧都有 → 合计");
+
+    // carried 有值、leg 旧形态无键 → 缺侧按 0。
+    let m2 = super::task_usage_merge(Some(&carried_some), &serde_json::json!({}));
+    assert_eq!(m2["reasoning_tokens"], 10);
+
+    // 两侧都无 → null（全链未上报不冒充零）。
+    let m3 = super::task_usage_merge(Some(&serde_json::json!({})), &serde_json::json!({}));
+    assert!(m3["reasoning_tokens"].is_null());
 }
 
 // -- （真机日志）：turn 终态判定 -----------------------------
@@ -2487,6 +2547,7 @@ fn budget_usage_row(session_key: &str, input: i64, output: i64) -> nemesis_data:
         cache_read_cost_usd: 0.0,
         first_token_ms: None,
         session_key: session_key.to_string(),
+        reasoning_tokens: None,
     }
 }
 

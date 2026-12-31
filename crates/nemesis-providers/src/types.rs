@@ -71,6 +71,13 @@ pub struct UsageInfo {
     /// Cache read tokens (Anthropic: cache_read_input_tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_tokens: Option<i64>,
+    /// Reasoning tokens（OpenAI chat/completions: completion_tokens_details.
+    /// reasoning_tokens；Responses API: output_tokens_details.reasoning_tokens）。
+    /// `None` = provider 未上报（与 0 = 真零可区分）。语义：已包含在
+    /// completion_tokens 内（子集，非加法项）——预算/成本数学不变，
+    /// 只补存储/展示/可区分性。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<i64>,
 }
 
 /// 图像细节档（OpenAI vision 计费档位；透传，None = 服务端 auto）。

@@ -206,7 +206,8 @@
     },
     "exec": {
       "max_timeout_secs": 0
-    }
+    },
+    "background_detach": false
   },
   "heartbeat": {
     "enabled": true,
@@ -308,5 +309,6 @@
     "plan": {
       "allow_out_of_env_criteria": false
     }
-  }
+  },
+  "cron": { "misfire_grace_secs": 300 }
 }

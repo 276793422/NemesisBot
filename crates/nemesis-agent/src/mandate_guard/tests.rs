@@ -152,6 +152,8 @@ fn agg(input: i64, output: i64) -> nemesis_data::SessionUsageAgg {
         input_tokens: input,
         output_tokens: output,
         total_cost_usd: 0.0,
+        // B74：reasoning 不进预算数学（output 子集）——None 恒定即可。
+        reasoning_tokens: None,
     }
 }
 

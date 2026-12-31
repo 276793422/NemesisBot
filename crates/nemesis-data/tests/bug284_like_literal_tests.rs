@@ -34,6 +34,7 @@ fn log(model: &str, session_key: &str) -> RequestLog {
         provider_type: "test".to_string(),
         status_code: 200,
         session_key: session_key.to_string(),
+        reasoning_tokens: None,
         ..Default::default()
     }
 }

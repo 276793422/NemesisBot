@@ -212,6 +212,7 @@ impl CodexCliProvider {
                             cached_tokens: Some(cached),
                             cache_creation_tokens: None,
                             cache_read_tokens: Some(cached),
+                            reasoning_tokens: None,
                         });
                     }
                 }

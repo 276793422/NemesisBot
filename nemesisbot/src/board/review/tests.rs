@@ -3402,6 +3402,7 @@ fn e1_token_dimension_aggregates_worker_usage() {
         cache_read_cost_usd: 0.0,
         first_token_ms: None,
         session_key: key.to_string(),
+        reasoning_tokens: None,
     };
     // 账本键 worker 段 = 运行时节点 id（与回调 _rpc.from 同形态），
     // 刻意 ≠ 派发行的 peer 名——精确键在此 fixture 下必须失配。
@@ -3489,6 +3490,7 @@ async fn e1_token_breach_gate_matrix_through_moderator_loop() {
         cache_read_cost_usd: 0.0,
         first_token_ms: None,
         session_key: "cluster_rpc:node-b/tok-gate-1".to_string(),
+        reasoning_tokens: None,
     })
     .unwrap();
 
@@ -8159,6 +8161,7 @@ async fn sweep_chain_token_usage_ds_sums_root_and_child_tasks() {
         cache_read_cost_usd: 0.0,
         first_token_ms: None,
         session_key: format!("cluster_rpc:node-b/{task}"),
+        reasoning_tokens: None,
     };
     ds.insert_request_log(&mk_log("tok-root-1", 150, 50))
         .unwrap();

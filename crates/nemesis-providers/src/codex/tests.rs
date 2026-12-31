@@ -125,6 +125,36 @@ fn test_parse_codex_response_no_details_cache_defaults_zero() {
 }
 
 #[test]
+fn test_parse_codex_response_reasoning_tokens_b74() {
+    // B74：output_tokens_details.reasoning_tokens 透传（output_tokens 子集，
+    // 非加法项——缺报 None 与 0 真零可区分）。
+    let data = serde_json::json!({
+        "output": [],
+        "usage": {
+            "input_tokens": 1000,
+            "output_tokens": 50,
+            "output_tokens_details": {"reasoning_tokens": 32}
+        }
+    });
+    let resp = parse_codex_response(&data);
+    let usage = resp.usage.expect("usage present");
+    assert_eq!(usage.reasoning_tokens, Some(32));
+    assert_eq!(usage.completion_tokens, 50);
+}
+
+#[test]
+fn test_parse_codex_response_reasoning_tokens_absent() {
+    // 缺 output_tokens_details → reasoning_tokens None（未上报，非真零）。
+    let data = serde_json::json!({
+        "output": [],
+        "usage": {"input_tokens": 1000, "output_tokens": 50}
+    });
+    let resp = parse_codex_response(&data);
+    let usage = resp.usage.expect("usage present");
+    assert_eq!(usage.reasoning_tokens, None);
+}
+
+#[test]
 fn test_parse_codex_response_function_call() {
     let data = serde_json::json!({
         "output": [

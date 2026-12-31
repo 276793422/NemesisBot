@@ -935,6 +935,7 @@ pub fn default_config() -> Config {
             },
             image_gen: ImageGenConfig::default(),
             message: MessageToolsConfig::default(),
+            background_detach: false,
         },
         heartbeat: HeartbeatConfig {
             enabled: true,
@@ -982,6 +983,7 @@ pub fn default_config() -> Config {
         browser: None,
         goals: None,
         assets: None,
+        cron: None,
     }
 }
 /// Load MCP configuration from a separate config.mcp.json file.

@@ -137,8 +137,8 @@ impl DataStore {
                  latency_ms, status_code, error_message, is_streaming, created_at,
                  pricing_model, input_cost_usd, output_cost_usd,
                  cache_creation_cost_usd, cache_read_cost_usd,
-                 first_token_ms, session_key)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+                 first_token_ms, session_key, reasoning_tokens)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
             params![
                 log.trace_id,
                 log.model,
@@ -160,6 +160,7 @@ impl DataStore {
                 log.cache_read_cost_usd,
                 log.first_token_ms,
                 log.session_key,
+                log.reasoning_tokens,
             ],
         )
         .map_err(|e| format!("insert_request_log: {e}"))?;
@@ -196,10 +197,10 @@ impl DataStore {
                      latency_ms, status_code, error_message, is_streaming, created_at,
                      pricing_model, input_cost_usd, output_cost_usd,
                      cache_creation_cost_usd, cache_read_cost_usd,
-                     first_token_ms, session_key)
-                SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20
+                     first_token_ms, session_key, reasoning_tokens)
+                SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21
                 WHERE NOT EXISTS (
-                    SELECT 1 FROM request_logs WHERE trace_id = ?21
+                    SELECT 1 FROM request_logs WHERE trace_id = ?22
                 )",
                 params![
                     log.trace_id,
@@ -222,6 +223,7 @@ impl DataStore {
                     log.cache_read_cost_usd,
                     log.first_token_ms,
                     log.session_key,
+                    log.reasoning_tokens,
                     log.trace_id,
                 ],
             )
@@ -486,7 +488,7 @@ impl DataStore {
                     latency_ms, status_code, error_message, is_streaming, created_at,
                     pricing_model, input_cost_usd, output_cost_usd,
                     cache_creation_cost_usd, cache_read_cost_usd,
-                    first_token_ms, session_key
+                    first_token_ms, session_key, reasoning_tokens
              FROM request_logs
              WHERE {where_clause}
              ORDER BY created_at DESC, id DESC
@@ -531,7 +533,7 @@ impl DataStore {
                         latency_ms, status_code, error_message, is_streaming, created_at,
                         pricing_model, input_cost_usd, output_cost_usd,
                         cache_creation_cost_usd, cache_read_cost_usd,
-                        first_token_ms, session_key
+                        first_token_ms, session_key, reasoning_tokens
                  FROM request_logs WHERE id = ?1",
             )
             .map_err(|e| format!("prepare get_request_log: {e}"))?;
@@ -565,6 +567,7 @@ impl DataStore {
             input_tokens: 0,
             output_tokens: 0,
             total_cost_usd: 0.0,
+            reasoning_tokens: None,
         })
     }
 
@@ -577,7 +580,8 @@ impl DataStore {
                     COUNT(*),
                     COALESCE(SUM(input_tokens + cache_creation_tokens + cache_read_tokens), 0),
                     COALESCE(SUM(output_tokens), 0),
-                    COALESCE(SUM(total_cost_usd), 0.0)
+                    COALESCE(SUM(total_cost_usd), 0.0),
+                    SUM(reasoning_tokens)
                  FROM request_logs WHERE session_key = ?1",
             )
             .map_err(|e| format!("prepare aggregate_session_usage: {e}"))?;
@@ -587,6 +591,9 @@ impl DataStore {
                 input_tokens: row.get(1)?,
                 output_tokens: row.get(2)?,
                 total_cost_usd: row.get(3)?,
+                // 无 COALESCE 是刻意：窗口内无任何行上报 → SQL NULL → None
+                // （「未上报」不冒充「上报零」）；有任一行上报即合计。
+                reasoning_tokens: row.get(4)?,
             })
         })
         .map_err(|e| format!("aggregate_session_usage: {e}"))
@@ -616,6 +623,7 @@ impl DataStore {
             input_tokens: 0,
             output_tokens: 0,
             total_cost_usd: 0.0,
+            reasoning_tokens: None,
         })
     }
 
@@ -637,7 +645,8 @@ impl DataStore {
                     COUNT(*),
                     COALESCE(SUM(input_tokens + cache_creation_tokens + cache_read_tokens), 0),
                     COALESCE(SUM(output_tokens), 0),
-                    COALESCE(SUM(total_cost_usd), 0.0)
+                    COALESCE(SUM(total_cost_usd), 0.0),
+                    SUM(reasoning_tokens)
                  FROM request_logs WHERE session_key LIKE ?1 ESCAPE '\\'",
             )
             .map_err(|e| format!("prepare aggregate_session_usage_by_task: {e}"))?;
@@ -647,6 +656,9 @@ impl DataStore {
                 input_tokens: row.get(1)?,
                 output_tokens: row.get(2)?,
                 total_cost_usd: row.get(3)?,
+                // 无 COALESCE 是刻意：窗口内无任何行上报 → SQL NULL → None
+                // （「未上报」不冒充「上报零」）；有任一行上报即合计。
+                reasoning_tokens: row.get(4)?,
             })
         })
         .map_err(|e| format!("aggregate_session_usage_by_task: {e}"))
@@ -663,6 +675,7 @@ impl DataStore {
             input_tokens: 0,
             output_tokens: 0,
             total_cost_usd: 0.0,
+            reasoning_tokens: None,
         })
     }
 
@@ -675,7 +688,8 @@ impl DataStore {
                     COUNT(*),
                     COALESCE(SUM(input_tokens + cache_creation_tokens + cache_read_tokens), 0),
                     COALESCE(SUM(output_tokens), 0),
-                    COALESCE(SUM(total_cost_usd), 0.0)
+                    COALESCE(SUM(total_cost_usd), 0.0),
+                    SUM(reasoning_tokens)
                  FROM request_logs WHERE created_at >= ?1",
             )
             .map_err(|e| format!("prepare aggregate_usage_since: {e}"))?;
@@ -685,6 +699,9 @@ impl DataStore {
                 input_tokens: row.get(1)?,
                 output_tokens: row.get(2)?,
                 total_cost_usd: row.get(3)?,
+                // 无 COALESCE 是刻意：窗口内无任何行上报 → SQL NULL → None
+                // （「未上报」不冒充「上报零」）；有任一行上报即合计。
+                reasoning_tokens: row.get(4)?,
             })
         })
         .map_err(|e| format!("aggregate_usage_since: {e}"))
@@ -1141,6 +1158,7 @@ fn row_to_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestLog> {
         cache_read_cost_usd: row.get(18)?,
         first_token_ms: row.get(19)?,
         session_key: row.get(20)?,
+        reasoning_tokens: row.get(21)?,
     })
 }
 

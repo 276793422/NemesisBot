@@ -141,6 +141,7 @@ fn sample_log(trace: &str, model: &str, cost: f64, tokens: i64, ts: i64) -> Requ
         cache_read_cost_usd: 0.0,
         first_token_ms: None,
         session_key: "sess-a".to_string(),
+        reasoning_tokens: None,
     }
 }
 

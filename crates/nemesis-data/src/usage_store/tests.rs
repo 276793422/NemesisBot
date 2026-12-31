@@ -132,6 +132,7 @@ fn get_request_log_hit_and_miss() {
         cache_read_cost_usd: 0.0,
         first_token_ms: None,
         session_key: "agent:main:s1".to_string(),
+        reasoning_tokens: None,
     };
     store.insert_request_log(&log).expect("insert");
 
@@ -176,6 +177,7 @@ fn w4_log(model: &str, created_at: i64, session_key: &str, status: i32) -> crate
         cache_read_cost_usd: 0.0,
         first_token_ms: Some(12),
         session_key: session_key.to_string(),
+        reasoning_tokens: None,
     }
 }
 
@@ -500,6 +502,81 @@ fn session_aggregates_exact_and_task_suffix() {
         .expect("task agg");
     assert_eq!(task.requests, 2);
     assert_eq!(task.input_tokens, (100 + 10 + 30) * 2);
+    let _ = std::fs::remove_file(path);
+}
+
+/// B74 reasoning 聚合语义：NULL 不冒充 0。
+/// - 窗口内**没有任何行上报**（全 NULL）→ `reasoning_tokens: None`；
+/// - 混合（None + Some(0) + Some(32)）→ Some(合计)=Some(32)
+///   （未上报行按 0 计入——SQL SUM 语义）；
+/// - 全 Some → 精确合计；
+/// - 无行 → None（不是 Some(0)）。
+///
+/// 三个聚合入口（session / by_task / usage_since）同口径。
+#[test]
+fn reasoning_agg_null_vs_zero_semantics_b74() {
+    let (store, path) = open_store("b74_agg");
+    // usage_since 断言需要真实时间窗（created_at 秒级，窗口 now-60）。
+    let now = chrono::Utc::now().timestamp();
+
+    // s-all-null：两行都未上报 → None。
+    store
+        .insert_request_log(&w4_log("m/a", now - 50, "s-all-null", 200))
+        .unwrap();
+    store
+        .insert_request_log(&w4_log("m/a", now - 49, "s-all-null", 200))
+        .unwrap();
+    let none_agg = store
+        .aggregate_session_usage("s-all-null")
+        .expect("all-null agg");
+    assert_eq!(none_agg.requests, 2);
+    assert_eq!(
+        none_agg.reasoning_tokens, None,
+        "全未上报窗口 = None（不冒充上报零）"
+    );
+
+    // s-mixed：None + Some(0) + Some(32) → Some(32)。
+    let mut mixed0 = w4_log("m/b", now - 40, "s-mixed", 200);
+    mixed0.reasoning_tokens = None;
+    let mut mixed1 = w4_log("m/b", now - 39, "s-mixed", 200);
+    mixed1.reasoning_tokens = Some(0);
+    let mut mixed2 = w4_log("m/b", now - 38, "s-mixed", 200);
+    mixed2.reasoning_tokens = Some(32);
+    store.insert_request_log(&mixed0).unwrap();
+    store.insert_request_log(&mixed1).unwrap();
+    store.insert_request_log(&mixed2).unwrap();
+    let mixed_agg = store.aggregate_session_usage("s-mixed").expect("mixed agg");
+    assert_eq!(mixed_agg.requests, 3);
+    assert_eq!(
+        mixed_agg.reasoning_tokens,
+        Some(32),
+        "混合窗口 = 合计（未上报行按 0 计入）"
+    );
+
+    // 全 Some → 精确合计（by_task 入口同口径）。
+    let mut t1 = w4_log("m/c", now - 30, "cluster_rpc:w1/t-b74", 200);
+    t1.reasoning_tokens = Some(7);
+    let mut t2 = w4_log("m/c", now - 29, "cluster_rpc:w2/t-b74", 200);
+    t2.reasoning_tokens = Some(5);
+    store.insert_request_log(&t1).unwrap();
+    store.insert_request_log(&t2).unwrap();
+    let task_agg = store
+        .aggregate_session_usage_by_task("t-b74")
+        .expect("task agg");
+    assert_eq!(task_agg.reasoning_tokens, Some(12));
+
+    // usage_since：窗口含上面全部 7 行（混合 + 全 Some + 全 None）→ 32+12=44。
+    let since_agg = store.aggregate_usage_since(now - 60).expect("since agg");
+    assert_eq!(since_agg.requests, 7);
+    assert_eq!(since_agg.reasoning_tokens, Some(44));
+
+    // 无行 → None（不是 Some(0)）。
+    let empty_since = store
+        .aggregate_usage_since(now + 3600)
+        .expect("empty since agg");
+    assert_eq!(empty_since.requests, 0);
+    assert_eq!(empty_since.reasoning_tokens, None);
+
     let _ = std::fs::remove_file(path);
 }
 
@@ -962,6 +1039,7 @@ fn dedup_insert_skips_duplicate_trace_id() {
         cache_read_cost_usd: 0.0,
         first_token_ms: None,
         session_key: format!("cluster_rpc:node-a/{trace_id}"),
+        reasoning_tokens: None,
     };
 
     // 首插：落账。

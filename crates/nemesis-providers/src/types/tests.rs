@@ -273,6 +273,7 @@ fn test_llm_response_with_tool_calls_serialization() {
             cached_tokens: None,
             cache_creation_tokens: None,
             cache_read_tokens: None,
+            reasoning_tokens: None,
         }),
         reasoning_content: None,
         extra: HashMap::new(),
@@ -294,6 +295,7 @@ fn test_usage_info_serialization() {
         cached_tokens: None,
         cache_creation_tokens: None,
         cache_read_tokens: None,
+        reasoning_tokens: None,
     };
     let json = serde_json::to_string(&usage).unwrap();
     let deserialized: UsageInfo = serde_json::from_str(&json).unwrap();
@@ -469,6 +471,7 @@ fn test_llm_response_serialization() {
             cached_tokens: None,
             cache_creation_tokens: None,
             cache_read_tokens: None,
+            reasoning_tokens: None,
         }),
         reasoning_content: None,
         extra: HashMap::new(),

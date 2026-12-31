@@ -47,13 +47,14 @@ fn full_log(trace: &str, model: &str, session: &str, status: i32, ts: i64) -> Re
         cache_read_cost_usd: 0.0,
         first_token_ms: None,
         session_key: session.to_string(),
+        reasoning_tokens: None,
     }
 }
 
 /// v1 库（旧 schema + 旧行）打开 → 沿迁移链逐级升级到当前版本
 /// （v1→v2→…→SCHEMA_VERSION）：v2 新列存在、旧行保留且新字段为默认值。
-/// P2B 起 SCHEMA_VERSION=3（tool_validation_stats）——断言跟随当前版本
-/// （v4 起含 tool_usage_stats）。
+/// P2B 起 SCHEMA_VERSION=3（tool_validation_stats）、v4 加 tool_usage_stats、
+/// v5（B74）加 request_logs.reasoning_tokens 可空列——断言跟随当前版本。
 #[test]
 fn migration_v1_to_v2_preserves_rows_and_adds_columns() {
     let db_path = temp_db_path("migrate");
@@ -87,12 +88,12 @@ fn migration_v1_to_v2_preserves_rows_and_adds_columns() {
 
     let store = DataStore::open(&db_path).expect("v1 → 当前版本 migration must succeed");
 
-    // 版本到当前 SCHEMA_VERSION（迁移链逐级走完，v4 起含 tool_usage_stats）。
+    // 版本到当前 SCHEMA_VERSION（迁移链逐级走完；v5 = B74 reasoning_tokens）。
     let version: i32 = Connection::open(&db_path)
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
 
     // 旧行保留 + 新字段默认值（迁移只加列，不回填历史）。
     let (logs, total) = store
@@ -103,6 +104,8 @@ fn migration_v1_to_v2_preserves_rows_and_adds_columns() {
     assert_eq!(logs[0].pricing_model, "");
     assert_eq!(logs[0].session_key, "");
     assert_eq!(logs[0].first_token_ms, None);
+    // B74：旧行 reasoning 列为 NULL → 读回 None（「未上报」≠「上报零」）。
+    assert_eq!(logs[0].reasoning_tokens, None);
 
     // 迁移后可正常写入新字段行。
     store
@@ -238,6 +241,8 @@ fn log_filter_dimensions() {
 }
 
 /// 详情往返：get_request_log 全字段（含 v2 新列）与写入一致；不存在 → None。
+/// B74：reasoning 三态往返——None（NULL）/ Some(0)（真零）/ Some(32)
+/// 逐一可区分（NULL 不冒充 0）。
 #[test]
 fn get_request_log_roundtrip() {
     let db_path = temp_db_path("detail");
@@ -255,6 +260,19 @@ fn get_request_log_roundtrip() {
     assert_eq!(got.first_token_ms, Some(320));
     assert_eq!(got.error_message.as_deref(), Some("oops"));
     assert!((got.input_cost_usd - 0.001).abs() < 1e-9);
+    assert_eq!(got.reasoning_tokens, None, "未上报 = NULL = None");
+
+    // Some(0) 与 Some(32) 与 None 三态互不冒充。
+    let mut zero = full_log("detail-zero", "glm-4.7", "direct-c", 200, 5001);
+    zero.reasoning_tokens = Some(0);
+    store.insert_request_log(&zero).unwrap();
+    let mut pos = full_log("detail-pos", "glm-4.7", "direct-c", 200, 5002);
+    pos.reasoning_tokens = Some(32);
+    store.insert_request_log(&pos).unwrap();
+    let z = store.get_request_log(2).unwrap().expect("zero row");
+    assert_eq!(z.reasoning_tokens, Some(0), "上报真零 ≠ None");
+    let p = store.get_request_log(3).unwrap().expect("pos row");
+    assert_eq!(p.reasoning_tokens, Some(32));
 
     assert!(store.get_request_log(999).unwrap().is_none());
 

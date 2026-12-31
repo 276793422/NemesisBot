@@ -289,12 +289,33 @@ pub(crate) async fn init_agent(
     // 完成唤醒已摘除（2026-11-22 拍板：完成推送定性流程 bug）——后台任务
     // 退出不再回灌任何入站消息；要终态就 background_output(wait_secs) 或轮询。
     let background_registry = std::sync::Arc::new(
-        nemesis_agent::BackgroundProcessRegistry::new().with_log_dir(
-            common::workspace_path(&home)
-                .join("logs")
-                .join("background"),
-        ),
+        nemesis_agent::BackgroundProcessRegistry::new()
+            .with_log_dir(
+                common::workspace_path(&home)
+                    .join("logs")
+                    .join("background"),
+            )
+            // detach 跨重启存活（2026-12-31）：persist 记录文件
+            // logs/background/registry.json + config 总闸
+            // tools.background_detach（默认关）。开闸时启动期收养上次
+            // gateway 留下的 detach 任务（探活+指纹双检）。
+            .with_detach(
+                common::workspace_path(&home)
+                    .join("logs")
+                    .join("background")
+                    .join("registry.json"),
+                cfg.tools.background_detach,
+            ),
     );
+    if cfg.tools.background_detach {
+        let adopted = background_registry.adopt_persisted().await;
+        if adopted > 0 {
+            info!(
+                adopted,
+                "[Gateway] adopted detached background jobs from previous run"
+            );
+        }
+    }
     // BUG-20261205-004：estop 联动——急停 = 全部 B4 后台任务收杀（对齐
     // PTY/delegate/exec_tree/vm_display 先例；watcher 首任务 start 时
     // lazy spawn，release 不动作）。

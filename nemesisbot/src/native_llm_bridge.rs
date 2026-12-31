@@ -376,6 +376,8 @@ fn write_plugin_llm_ledger(
         cache_creation_cost_usd,
         cache_read_cost_usd,
     ) = pricing;
+    // B74：reasoning 透传（usage 缺失/未上报 = None）。
+    let reasoning_tokens = usage.and_then(|u| u.reasoning_tokens);
     let log = RequestLog {
         id: 0,
         trace_id: format!("aux-plugin_llm-{}", chrono::Local::now().timestamp_millis()),
@@ -398,6 +400,7 @@ fn write_plugin_llm_ledger(
         cache_read_cost_usd,
         first_token_ms: None,
         session_key,
+        reasoning_tokens,
     };
     if let Err(e) = ds.insert_request_log(&log) {
         tracing::warn!(target: "native_plugin", "[native_llm_bridge] plugin llm 账本行写入失败: {e}");

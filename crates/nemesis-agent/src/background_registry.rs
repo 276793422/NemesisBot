@@ -39,6 +39,17 @@
 //! gateway 装配形态（`log_dir` 注入）另有**落盘 tee**（2026-11-22）：每任务
 //! 输出双写 append-only 镜像文件（完整历史），内存窗口 + 盘上全量分工——
 //! 环绕后的早期输出从文件兜（read_file/grep 可达），见 [`TeeFile`]。
+//!
+//! detach 跨重启存活（2026-12-31）：`start_detached_with_origin` 起的进程
+//! stdout/stderr 直写 tee 文件句柄（无管道 = gateway 死后无 EPIPE）、
+//! `kill_on_drop(false)`、注册表 Drop / `kill_all` 豁免——进程显式声明
+//! 「不随注册表死」。持久化收养记录 `{log_dir}/registry.json`（只 persist
+//! detach 任务，默认关零漂移）；gateway 重启后 [`BackgroundProcessRegistry::adopt_persisted`]
+//! 按 pid 探活 + 命令行指纹复核收养：输出从镜像文件回灌（`log_offset`
+//! 跳文件头保 offset 坐标连续）+ file-tail 泵续读 + 收养监督（无 Child
+//! 句柄形态：探活轮询 + 树杀）。急停不豁免（engage 照杀 detach 任务，
+//! 急停语义 = 全收）。持久化不含 secrets 掩码池 / 会话锚——收养后
+//! secrets 遮蔽与会话盘点面丢失（诚实边界）。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -117,6 +128,79 @@ impl JobStatus {
             "success": self.success,
             "killed": self.killed,
         })
+    }
+}
+
+/// detach 任务的持久化收养记录（`{log_dir}/registry.json` 单条，2026-12-31）。
+/// 只 persist detach 任务（默认关零漂移）——非 detach 任务生命周期 =
+/// 注册表进程，盘上无记录。`log_offset` = 镜像文件里**子进程输出起始字节**
+/// （TeeFile 头注记长度）——收养回灌从该偏移读，内存 `produced` 坐标与
+/// 重启前连续（`background_output` 的 offset 分页跨重启有效）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PersistedJob {
+    pub id: u64,
+    pub pid: u32,
+    pub cmd: String,
+    pub cwd: String,
+    pub started_at_unix_ms: u64,
+    pub log_path: String,
+    pub log_offset: u64,
+}
+
+/// `registry.json` envelope（cron store 同款惯例：version + jobs 数组）。
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct PersistedRegistry {
+    version: u32,
+    jobs: Vec<PersistedJob>,
+}
+
+/// 读收养记录：文件缺席 = 空表（首启常态）；解析失败 = 空表 + warn
+/// （坏文件不阻断 gateway 启动，下次 persist 变更时整体重写自愈）。
+fn persist_load(path: &Path) -> Vec<PersistedJob> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(r) => r,
+        Err(_) => return Vec::new(),
+    };
+    match serde_json::from_str::<PersistedRegistry>(&raw) {
+        Ok(d) if d.version == 1 => d.jobs,
+        Ok(_) => {
+            tracing::warn!(
+                path = %path.display(),
+                "[BackgroundRegistry] persist file has unknown version — ignoring"
+            );
+            Vec::new()
+        }
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "[BackgroundRegistry] persist file unreadable — ignoring (rewritten on next change)"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// 原子写收养记录全集（空集也写——最后一个 detach 任务死亡后留空清单，
+/// 防下一次重启收养幽灵）。
+fn persist_store(path: &Path, jobs: &[PersistedJob]) {
+    let data = PersistedRegistry {
+        version: 1,
+        jobs: jobs.to_vec(),
+    };
+    match serde_json::to_string_pretty(&data) {
+        Ok(json) => {
+            if let Err(e) =
+                nemesis_utils::write_file_atomic(&path.to_string_lossy(), json.as_bytes(), 0o600)
+            {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "[BackgroundRegistry] persist write failed — adopt-on-restart degraded for this change"
+                );
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "[BackgroundRegistry] persist serialize failed"),
     }
 }
 
@@ -286,6 +370,39 @@ impl TeeFile {
         &self.path
     }
 
+    /// 克镜像文件的独立 append 句柄（detach 形态专用，2026-12-31）：child
+    /// stdout/stderr 各持一份直写（append 模式每次 write 原子追加，双句柄
+    /// 同文件字节级交错不撕裂单条 write——与 pump 合流语义一致）。
+    fn try_clone_handle(&self) -> std::io::Result<std::fs::File> {
+        match self.file.lock() {
+            Ok(f) => f.try_clone(),
+            Err(_) => Err(std::io::Error::other("tee file mutex poisoned")),
+        }
+    }
+
+    /// 当前文件字节长度（detach 形态记录 `log_offset` 用——头注记写完后
+    /// 调用，得到的值 = 子进程输出在文件中的起始偏移）。
+    fn byte_len(&self) -> u64 {
+        match self.file.lock() {
+            Ok(f) => f.metadata().map(|m| m.len()).unwrap_or(0),
+            Err(_) => 0,
+        }
+    }
+
+    /// 收养守卫重建（detach 收养专用，2026-12-31）：为上一进程留下的镜像
+    /// 文件重建 TTL 活跃守卫 + append 句柄载体。本句柄**不写**（子进程经
+    /// 继承句柄继续写）——只当守卫与路径的载体（条目 keepalive 持 Arc，
+    /// 防 7 天 TTL 清扫误删活任务镜像）。
+    fn adopt_guard(path: PathBuf) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new().append(true).open(&path)?;
+        Ok(Self {
+            file: std::sync::Mutex::new(file),
+            path: path.clone(),
+            warn_once: AtomicBool::new(false),
+            _active: nemesis_utils::active_files::ActiveFile::acquire(path),
+        })
+    }
+
     /// 追加原始字节（best-effort 写穿：IO 失败警告一次后静默）。
     fn append(&self, data: &[u8]) {
         if data.is_empty() {
@@ -413,6 +530,14 @@ struct JobEntry {
     /// background 类目）。None = 基线 start() 路径（无会话归属——不进任何
     /// 会话的盘点，delegate 等系统面任务不出现在看板）。
     origin: Option<JobOrigin>,
+    /// detach 跨重启存活形态（2026-12-31）：注册表 Drop / `kill_all` 对本
+    /// 条目豁免（进程显式声明「不随注册表死」，靠 `registry.json` 收养记录
+    /// 在下一次 gateway 启动时收养）。急停不豁免（engage 照置旗）。
+    detached: bool,
+    /// tee 句柄 keepalive（detach 专用）：子进程直写形态下没有 pump 持
+    /// Arc——条目持一份防 ActiveFile 守卫提前退场（7 天 TTL 清扫误删活任务
+    /// 镜像——Unix unlink 不受打开句柄阻挡）。非 detach 恒 None（pump 持）。
+    _tee_keepalive: Option<Arc<TeeFile>>,
 }
 
 impl JobEntry {
@@ -433,6 +558,7 @@ fn background_job_row(
     started_at_unix: u64,
     running: bool,
     steerable: bool,
+    detached: bool,
     total_bytes: Option<u64>,
     dropped_bytes: Option<u64>,
     status_json: Option<serde_json::Value>,
@@ -444,6 +570,7 @@ fn background_job_row(
         "started_at_unix": started_at_unix,
         "running": running,
         "steerable": steerable,
+        "detached": detached,
         "total_bytes": total_bytes,
         "dropped_bytes": dropped_bytes,
     });
@@ -453,6 +580,43 @@ fn background_job_row(
         }
     }
     row
+}
+
+/// `registry.json` 读-改-写串行闸（Arc 共享：death-cleaner 任务的生命周期
+/// 独立于注册表——任务死亡时 registry 可能已被 drop，清理器必须还能落盘）。
+/// 路径 None = persist 关闭（detach 整体不可用——测试/基线形态）。
+/// 单写者语义：registry.json 只由本 gateway 进程写（跨进程无锁，与配置
+/// 写入「不做跨进程锁」惯例一致）；进程内并发（death-cleaner 并发收档、
+/// 收档与 spawn push 撞窗）经本 Mutex **全程持锁**互斥——锁跨整个
+/// load→闭包→store，后写者基于先写者的最新盘面，不会互相复活条目。
+#[derive(Debug)]
+struct PersistHandle {
+    path: parking_lot::Mutex<Option<PathBuf>>,
+}
+
+impl PersistHandle {
+    fn off() -> Arc<Self> {
+        Arc::new(Self {
+            path: parking_lot::Mutex::new(None),
+        })
+    }
+
+    fn mutate<F>(&self, mutate: F)
+    where
+        F: FnOnce(&mut Vec<PersistedJob>) -> bool,
+    {
+        // guard 绑定存活到函数尾：锁窗口 = load→闭包→store 全程（只护
+        // path clone 的话两个 cleaner 并发 retain 会丢更新——先删条目
+        // 被后写快照复活）。persist IO 低频，持锁代价可接受。
+        let guard = self.path.lock();
+        let Some(path) = guard.clone() else {
+            return;
+        };
+        let mut jobs = persist_load(&path);
+        if mutate(&mut jobs) {
+            persist_store(&path, &jobs);
+        }
+    }
 }
 
 /// 网关级后台进程注册表。
@@ -476,6 +640,12 @@ pub struct BackgroundProcessRegistry {
     estop: parking_lot::RwLock<Option<Arc<crate::estop::EstopState>>>,
     /// estop watcher lazy-spawn 一次性守卫（delegate_registry 同款先例）。
     estop_watcher_spawned: AtomicBool,
+    /// detach 跨重启存活总闸（2026-12-31，config `tools.background_detach`）：
+    /// false = `start_detached_with_origin` 诚实拒绝。默认关（零漂移）。
+    detach_enabled: AtomicBool,
+    /// 收养记录文件读-改-写串行闸（路径在闸内；death-cleaner 持 Arc 克隆
+    /// ——registry drop 后清理器仍能落盘）。
+    persist: Arc<PersistHandle>,
 }
 
 impl Default for BackgroundProcessRegistry {
@@ -490,13 +660,23 @@ impl Drop for BackgroundProcessRegistry {
         // Arc 克隆、生命周期独立于注册表）≤SUPERVISE_INTERVAL 内收尸。
         // runtime 关停路径由 Child 的 kill_on_drop(true) 兜底。tee 镜像
         // 文件不删——盘上日志是档案（本机制的意义所在）。
+        // detach 条目豁免（2026-12-31）：跨重启存活是特性本体——Drop 不置
+        // 旗，进程经 registry.json 收养记录在下一次 gateway 启动时被收养。
         if let Ok(jobs) = self.jobs.try_lock() {
+            let mut raised = 0usize;
+            let mut skipped_detached = 0usize;
             for job in jobs.values() {
+                if job.detached {
+                    skipped_detached += 1;
+                    continue;
+                }
                 job.kill_flag.store(true, Ordering::Relaxed);
+                raised += 1;
             }
             debug!(
-                count = jobs.len(),
-                "[BackgroundRegistry] dropped — kill flags raised for all jobs"
+                raised,
+                skipped_detached,
+                "[BackgroundRegistry] dropped — kill flags raised (detached exempt)"
             );
         }
     }
@@ -517,6 +697,8 @@ impl BackgroundProcessRegistry {
             log_dir: None,
             estop: parking_lot::RwLock::new(None),
             estop_watcher_spawned: AtomicBool::new(false),
+            detach_enabled: AtomicBool::new(false),
+            persist: PersistHandle::off(),
         }
     }
 
@@ -524,6 +706,18 @@ impl BackgroundProcessRegistry {
     /// append-only 镜像文件，见 [`TeeFile`]）。
     pub fn with_log_dir(mut self, dir: PathBuf) -> Self {
         self.log_dir = Some(dir);
+        self
+    }
+
+    /// detach 跨重启存活装配（2026-12-31）：注入收养记录文件路径 + 开关。
+    /// gateway 装配点传 `<workspace>/logs/background/registry.json` 与
+    /// config `tools.background_detach`；headless/测试不注入 = detach
+    /// 诚实拒绝。开关关 = persist 面零动作（已有记录不读不清——保守：
+    /// 关闸不等于抹账，用户重开闸后旧记录仍可收养）。
+    pub fn with_detach(self, persist_path: PathBuf, enabled: bool) -> Self {
+        // 内部可变性（Mutex + Atomic）：接收者绑定无需 mut。
+        *self.persist.path.lock() = Some(persist_path);
+        self.detach_enabled.store(enabled, Ordering::Relaxed);
         self
     }
 
@@ -611,6 +805,7 @@ impl BackgroundProcessRegistry {
                     .unwrap_or(0),
                 running,
                 job.steerable,
+                job.detached,
                 Some(buf.produced),
                 Some(buf.dropped),
                 status.as_ref().map(|s| s.to_json()),
@@ -670,6 +865,7 @@ impl BackgroundProcessRegistry {
                     .unwrap_or(0),
                 running,
                 job.steerable,
+                job.detached,
                 total_bytes,
                 dropped_bytes,
                 status_json,
@@ -688,8 +884,16 @@ impl BackgroundProcessRegistry {
         cwd: &str,
         steerable: bool,
     ) -> Result<serde_json::Value, String> {
-        self.start_inner(command, cwd, steerable, None, Arc::new(Vec::new()), None)
-            .await
+        self.start_inner(
+            command,
+            cwd,
+            steerable,
+            None,
+            Arc::new(Vec::new()),
+            None,
+            false,
+        )
+        .await
     }
 
     /// [`Self::start`] 的 env 槽形态（vault 计划方案 A，2026-11-11）：
@@ -715,7 +919,37 @@ impl BackgroundProcessRegistry {
         env: Option<&[(String, String)]>,
         secrets: Arc<Vec<String>>,
         origin: Option<JobOrigin>,
+        detach: bool,
     ) -> Result<serde_json::Value, String> {
+        // detach 闸（2026-12-31）：总闸关 / persist 路径缺席 / log_dir 缺席
+        // 各自诚实拒绝——detach 的输出面是收养回灌的真相源（tee 文件），三
+        // 者缺一不可。置于满员淘汰之前（不为一个将被拒绝的请求腾位置）。
+        if detach {
+            if !self.detach_enabled.load(Ordering::Relaxed) {
+                return Err("background detach is not enabled — set \
+                     \"tools\": { \"background_detach\": true } in config.json to \
+                     allow jobs that survive gateway restarts"
+                    .to_string());
+            }
+            if self.persist.path.lock().is_none() {
+                return Err(
+                    "background detach unavailable: this registry has no persist \
+                     path (detach requires the gateway assembly)"
+                        .to_string(),
+                );
+            }
+            if self.log_dir.is_none() {
+                return Err(
+                    "background detach unavailable: no log dir injected (the child \
+                     writes stdout/stderr to a log file directly, no pipes)"
+                        .to_string(),
+                );
+            }
+        }
+        // detach 恒不可 steer：新 gateway 进程拿不到旧 stdin 句柄，活管道
+        // 语义跨重启不成立（工具 schema 注记诚实）。
+        let steerable = steerable && !detach;
+
         // 满员处理：先淘汰最旧的已完成任务；全在跑才拒绝。
         {
             let mut jobs = self.jobs.lock().await;
@@ -741,27 +975,79 @@ impl BackgroundProcessRegistry {
             }
         }
 
-        let mut child = build_platform_shell(command)
-            .current_dir(cwd)
-            // 显式 env 槽在 sanitize 之后追加（build_platform_shell 内置
-            // sanitize——声明意图语义，同 exec 工具族）。
-            .envs(env.iter().flat_map(|pairs| pairs.iter().cloned()))
-            .stdin(if steerable {
-                // 活管道——保留写半端供 background_steer 注入。
-                std::process::Stdio::piped()
-            } else {
-                std::process::Stdio::null()
-            })
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            // 任务条目/监督任务都销毁时强杀子进程——孤儿进程兜底。
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("Failed to start background command: {}", e))?;
-        let pid = child.id();
-        // job_id 先于 pump 装配分配：tee 文件名需要它（bg_{millis}_{id}.log）。
-        // spawn 失败路径不回收（id 序列出现空洞）——id 是不透明句柄，无害。
+        // job_id 先于 spawn 分配：detach 形态 tee 文件名需要在 spawn 前就位
+        // （bg_{millis}_{id}.log——child 直写句柄在 spawn 时传入）。spawn 失败
+        // 路径不回收（id 序列出现空洞）——id 是不透明句柄，无害。
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+
+        // detach 形态 tee 预建（头注记 + TTL 簿记 + log_offset 坐标），child
+        // stdout/stderr 各克隆一份 append 句柄直写——无管道 = gateway 死后
+        // 无 EPIPE/SIGPIPE，进程可跨重启存活。tee 建失败 = 诚实 Err（非
+        // detach 形态的「降级内存缓冲」在这里不成立：tee 文件是收养回灌的
+        // 真相源，缺席 = 重启后输出全丢，不可接受）。
+        let mut detach_stdio: Option<(std::fs::File, std::fs::File)> = None;
+        let mut detach_keepalive: Option<Arc<TeeFile>> = None;
+        let mut detach_log_offset = 0u64;
+        let mut log_path: Option<PathBuf> = None;
+        if detach {
+            let dir = self.log_dir.as_ref().expect("detach gate verified log_dir");
+            match TeeFile::create(dir, id, command, cwd) {
+                Ok(t) => {
+                    let out = t
+                        .try_clone_handle()
+                        .map_err(|e| format!("background detach: clone stdout handle: {e}"))?;
+                    let err = t
+                        .try_clone_handle()
+                        .map_err(|e| format!("background detach: clone stderr handle: {e}"))?;
+                    detach_log_offset = t.byte_len();
+                    log_path = Some(t.path().to_path_buf());
+                    detach_keepalive = Some(Arc::new(t));
+                    detach_stdio = Some((out, err));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "background detach requires the tee log file (the child \
+                         writes to it directly and adoption backfills from it): \
+                         create failed: {e}"
+                    ));
+                }
+            }
+        }
+
+        let mut child = {
+            let mut c = build_platform_shell(command);
+            c.current_dir(cwd)
+                // 显式 env 槽在 sanitize 之后追加（build_platform_shell 内置
+                // sanitize——声明意图语义，同 exec 工具族）。
+                .envs(env.iter().flat_map(|pairs| pairs.iter().cloned()));
+            match detach_stdio {
+                Some((out, err)) => {
+                    // detach：stdin 恒 null（不可 steer）；句柄直写；
+                    // kill_on_drop(false)——Child 句柄丢弃不点火强杀，跨重启
+                    // 存活由本特性本体保证（注册表 Drop / kill_all 豁免，
+                    // 急停例外照收）。
+                    c.stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::from(out))
+                        .stderr(std::process::Stdio::from(err))
+                        .kill_on_drop(false);
+                }
+                None => {
+                    c.stdin(if steerable {
+                        // 活管道——保留写半端供 background_steer 注入。
+                        std::process::Stdio::piped()
+                    } else {
+                        std::process::Stdio::null()
+                    })
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    // 任务条目/监督任务都销毁时强杀子进程——孤儿进程兜底。
+                    .kill_on_drop(true);
+                }
+            }
+            c.spawn()
+                .map_err(|e| format!("Failed to start background command: {}", e))?
+        };
+        let pid = child.id();
 
         let output = Arc::new(Mutex::new(OutputBuffer::new(self.max_output)));
         let status: Arc<Mutex<Option<JobStatus>>> = Arc::new(Mutex::new(None));
@@ -774,34 +1060,43 @@ impl BackgroundProcessRegistry {
 
         // 输出落盘 tee（2026-11-22）：log_dir 注入形态创建 append-only 镜像
         // 文件；创建失败诚实降级 = 无 tee（内存缓冲语义不变，warn 一次）。
-        let (tee, log_path) = match self.log_dir.as_ref() {
-            Some(dir) => match TeeFile::create(dir, id, command, cwd) {
-                Ok(t) => {
-                    let p = t.path().to_path_buf();
-                    (Some(Arc::new(t)), Some(p))
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        job = id,
-                        error = %e,
-                        "[BackgroundRegistry] tee file create failed — output stays memory-only"
-                    );
-                    (None, None)
-                }
-            },
-            None => (None, None),
+        // detach 形态已在 spawn 前预建（keepalive 挂条目防 ActiveFile 守卫
+        // 提前退场）——本块只服务非 detach 路径。
+        let tee = if detach {
+            detach_keepalive
+        } else {
+            match self.log_dir.as_ref() {
+                Some(dir) => match TeeFile::create(dir, id, command, cwd) {
+                    Ok(t) => {
+                        log_path = Some(t.path().to_path_buf());
+                        Some(Arc::new(t))
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            job = id,
+                            error = %e,
+                            "[BackgroundRegistry] tee file create failed — output stays memory-only"
+                        );
+                        None
+                    }
+                },
+                None => None,
+            }
         };
 
         // 同 exec 的管道必须由独立任务并发排干——否则长输出
         // 写满 ~64KB 管道缓冲会把子进程卡死在 write 上。stdout/stderr 合流
         // 追加进同一缓冲（保持产出顺序交错，与终端观感一致）；tee 在场时
         // 双写落盘（append-only 完整镜像）。JoinHandle 直接丢弃——任务随
-        // 管道 EOF 自行退出。
+        // 管道 EOF 自行退出。detach 形态 stdout/stderr 是 None（句柄直写）
+        // → spawn_pump 空管道直返（无泵、无双写——child 本身就是写者）。
         spawn_pump(child.stdout.take(), output.clone(), tee.clone());
         spawn_pump(child.stderr.take(), output.clone(), tee.clone());
 
         // 监督任务：轮询 try_wait（微秒级持锁）→ 记录终态；见 kill 旗标先
         // 树杀。不持锁跨 await，background_output 的读路径永不被阻塞。
+        // detach 形态照用（Child 句柄在册、kill_on_drop(false) 不影响
+        // try_wait/停止阶梯；kill 旗标由 kill()/estop 置，Drop 豁免）。
         let child = Arc::new(Mutex::new(child));
         // estop 联动 watcher lazy spawn（BUG-20261205-004）：首个任务
         // start 时一次性装配（守卫幂等；未 attach = no-op）。
@@ -816,28 +1111,72 @@ impl BackgroundProcessRegistry {
         // payload 用落盘路径的显示串（log_path 本体随 JobEntry 入册）。
         let log_path_display = log_path.as_ref().map(|p| p.to_string_lossy().to_string());
 
+        let started_now = std::time::SystemTime::now();
         self.jobs.lock().await.insert(
             id,
             JobEntry {
                 cmd: command.to_string(),
                 cwd: cwd.to_string(),
-                started_at: std::time::SystemTime::now(),
-                output,
-                status,
+                started_at: started_now,
+                output: output.clone(),
+                status: status.clone(),
                 log_path,
                 kill_flag,
                 stdin,
                 steerable,
                 secrets,
                 origin,
+                detached: detach,
+                _tee_keepalive: if detach { tee } else { None },
             },
         );
         debug!(
             job = id,
             pid = pid.map(|p| p as u64),
             steerable,
+            detach,
             "[BackgroundRegistry] started"
         );
+
+        // detach persist（2026-12-31）：spawn 成功 + 入册后写收养记录（只
+        // persist detach 任务——默认关零漂移）。写入失败的 warn 在
+        // persist_store 内部——降级 = 本次任务重启后不被收养（诚实边界）。
+        if detach {
+            let rec = PersistedJob {
+                id,
+                pid: pid.expect("freshly spawned child always has a pid"),
+                cmd: command.to_string(),
+                cwd: cwd.to_string(),
+                started_at_unix_ms: started_now
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0),
+                log_path: log_path_display.clone().unwrap_or_default(),
+                log_offset: detach_log_offset,
+            };
+            self.persist.mutate(|jobs| {
+                jobs.push(rec);
+                true
+            });
+            // 死亡收档：任务到达终态即从 registry.json 移除该条（盘上不再
+            // 有活进程记录；重启后不会收养已死进程）。清理器持 persist Arc
+            // 克隆——registry drop 后仍能落盘。
+            let status_c = Arc::clone(&status);
+            let persist = Arc::clone(&self.persist);
+            tokio::spawn(async move {
+                loop {
+                    if status_c.lock().await.is_some() {
+                        break;
+                    }
+                    sleep(SUPERVISE_INTERVAL).await;
+                }
+                persist.mutate(|jobs| {
+                    let before = jobs.len();
+                    jobs.retain(|j| j.id != id);
+                    before != jobs.len()
+                });
+            });
+        }
 
         let mut note = "poll background_output with job_id (+offset) to read output; \
                          background_kill to stop"
@@ -859,6 +1198,13 @@ impl BackgroundProcessRegistry {
         // ——内存环形窗口环绕后，早期输出从文件兜）。
         if let Some(p) = log_path_display {
             payload["log_path"] = serde_json::json!(p);
+        }
+        if detach {
+            payload["detached"] = serde_json::json!(true);
+            payload["note"] = serde_json::json!(
+                "detached job: survives gateway restarts (adopted by the next \
+                 gateway start); steering unavailable; full output in log_path"
+            );
         }
         Ok(payload)
     }
@@ -915,6 +1261,9 @@ impl BackgroundProcessRegistry {
             // steerable 随 output 面透出：UI 详情态据此决定是否渲染 stdin
             // 注入框（与 start()/list() 同源，不另设查询命令）。
             "steerable": job.steerable,
+            // detach 形态透出（2026-12-31）：重启收养的任务照常四动词，
+            // 但 steer 恒拒（无 stdin）——消费方据本字段诚实分流。
+            "detached": job.detached,
             "started_at_unix": job
                 .started_at
                 .duration_since(std::time::UNIX_EPOCH)
@@ -979,7 +1328,24 @@ impl BackgroundProcessRegistry {
         env: Option<&[(String, String)]>,
         secrets: Arc<Vec<String>>,
     ) -> Result<serde_json::Value, String> {
-        self.start_inner(command, cwd, steerable, env, secrets, origin)
+        self.start_inner(command, cwd, steerable, env, secrets, origin, false)
+            .await
+    }
+
+    /// detach 形态起点（2026-12-31 跨重启存活）：spawn 时 stdout/stderr 直
+    /// 写 tee 文件（无管道），注册表 Drop / kill_all 均豁免，条目写进
+    /// `{log_dir}/registry.json` 供下次 gateway 启动收养。`steerable` 恒
+    /// false（新进程拿不到旧 stdin 句柄）。前提：gateway 装配已
+    /// [`Self::with_detach`] 且 config 总闸开——否则诚实 Err。
+    pub async fn start_detached_with_origin(
+        &self,
+        command: &str,
+        cwd: &str,
+        origin: Option<JobOrigin>,
+        env: Option<&[(String, String)]>,
+        secrets: Arc<Vec<String>>,
+    ) -> Result<serde_json::Value, String> {
+        self.start_inner(command, cwd, false, env, secrets, origin, true)
             .await
     }
 
@@ -1105,6 +1471,8 @@ impl BackgroundProcessRegistry {
                 steerable: false,
                 secrets: Arc::clone(&secrets),
                 origin,
+                detached: false,
+                _tee_keepalive: None,
             },
         );
         debug!(
@@ -1318,6 +1686,13 @@ impl BackgroundProcessRegistry {
             let jobs = self.jobs.lock().await;
             let mut victims = 0usize;
             for job in jobs.values() {
+                // detach 条目豁免（2026-12-31）：kill_all 服务于「本进程要
+                // 死了，清理我起的子进程」；detach = 显式声明「不随注册表
+                // 死」——收养记录留给下次启动（两个计数循环都要豁免：置旗
+                // 与等终态计数都不算它，否则豁免条目会拖死等窗）。
+                if job.detached {
+                    continue;
+                }
                 // try_lock 失败（监督任务正在记终态）按在跑保守计——置旗
                 // 对已终态任务无害（监督任务已返回，无人再读它）。
                 if job.status.try_lock().map(|s| s.is_none()).unwrap_or(true) {
@@ -1335,7 +1710,9 @@ impl BackgroundProcessRegistry {
             let running = {
                 let jobs = self.jobs.lock().await;
                 jobs.values()
-                    .filter(|j| j.status.try_lock().map(|s| s.is_none()).unwrap_or(true))
+                    .filter(|j| {
+                        !j.detached && j.status.try_lock().map(|s| s.is_none()).unwrap_or(true)
+                    })
                     .count()
             };
             if running == 0 {
@@ -1353,6 +1730,160 @@ impl BackgroundProcessRegistry {
             sleep(Duration::from_millis(100)).await;
         }
     }
+
+    /// 收养上次 gateway 留下的 detach 任务（2026-12-31 跨重启存活的启动侧
+    /// 一半）。gateway 装配点在服务就绪前调用一次（async）：读
+    /// `registry.json`，逐条「pid 探活 + 命令行指纹复核」双检——活进程同
+    /// id 入册（id 空间 `fetch_max` 让位）+ 日志回灌（从 `log_offset` 读，
+    /// 内存 `produced` 坐标与重启前连续）+ file-tail 泵 + 收养监督（无
+    /// Child 句柄形态，探活轮询收档）；死进程 / 指纹不符 = 删记录 + warn
+    /// （**拍板偏差**：不插 failed 行——收养形态终态 exit_code 不可知，
+    /// 造一条假终态污染 list 面；诚实边界 = 该任务从账面上消失，只剩
+    /// warn 日志与 tee 镜像档案）。
+    ///
+    /// 返回收养条数（gateway info 日志用）。总闸关 / persist 路径缺席 =
+    /// 0（no-op；关闸不读不清——保守，重开闸后旧记录仍可收养）。
+    pub async fn adopt_persisted(&self) -> usize {
+        if !self.detach_enabled.load(Ordering::Relaxed) {
+            return 0;
+        }
+        let Some(persist_path) = self.persist.path.lock().clone() else {
+            return 0;
+        };
+        let records = persist_load(&persist_path);
+        if records.is_empty() {
+            return 0;
+        }
+        let mut adopted = 0usize;
+        for rec in records {
+            // 活性检：pid 已死（gateway 停机期间自然退完）= 无可收养。
+            if !pid_alive(rec.pid) {
+                tracing::warn!(
+                    job = rec.id,
+                    pid = rec.pid,
+                    "[BackgroundRegistry] adopt skipped: pid not alive — dropping record"
+                );
+                self.persist.mutate(|jobs| {
+                    let before = jobs.len();
+                    jobs.retain(|j| j.id != rec.id);
+                    before != jobs.len()
+                });
+                continue;
+            }
+            // 指纹复核：PID 复用窗口内同 pid 可能已是无关进程——实际命令行
+            // 不含记录的 cmd 串 = 拒收（保守：宁可漏收养，不收养错进程）。
+            if !probe_cmdline(rec.pid, &rec.cmd).await {
+                tracing::warn!(
+                    job = rec.id,
+                    pid = rec.pid,
+                    "[BackgroundRegistry] adopt skipped: cmdline fingerprint mismatch \
+                     (pid reuse?) — dropping record"
+                );
+                self.persist.mutate(|jobs| {
+                    let before = jobs.len();
+                    jobs.retain(|j| j.id != rec.id);
+                    before != jobs.len()
+                });
+                continue;
+            }
+            // id 撞册防御（同 id 已在册 / 记录内重复）：跳过 + 删多余记录。
+            if self.jobs.lock().await.contains_key(&rec.id) {
+                tracing::warn!(
+                    job = rec.id,
+                    "[BackgroundRegistry] adopt skipped: id already registered — dropping record"
+                );
+                self.persist.mutate(|jobs| {
+                    let before = jobs.len();
+                    jobs.retain(|j| j.id != rec.id);
+                    before != jobs.len()
+                });
+                continue;
+            }
+            let log_path = PathBuf::from(&rec.log_path);
+            // 日志回灌：从 log_offset（子进程输出起始字节）读到 EOF → 内存
+            // 缓冲。文件缺席 = 回灌跳过（warn；进程活着照常收养——输出
+            // 可见性降级，不炸收养）。
+            let output = Arc::new(Mutex::new(OutputBuffer::new(self.max_output)));
+            match std::fs::File::open(&log_path) {
+                Ok(mut f) => {
+                    use std::io::{Read, Seek, SeekFrom};
+                    if f.seek(SeekFrom::Start(rec.log_offset)).is_ok() {
+                        let mut backfill = Vec::new();
+                        let _ = f.read_to_end(&mut backfill);
+                        if !backfill.is_empty() {
+                            output.lock().await.append(&backfill);
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    job = rec.id,
+                    path = %log_path.display(),
+                    error = %e,
+                    "[BackgroundRegistry] adopted log file unreadable — backfill skipped"
+                ),
+            }
+            // TTL 活跃守卫重建：子进程仍经继承句柄写镜像——收养条目持守卫
+            // 防清扫误删活镜像（句柄载体不写，子进程才是写者）。
+            let keepalive = match TeeFile::adopt_guard(log_path.clone()) {
+                Ok(t) => Some(Arc::new(t)),
+                Err(_) => None,
+            };
+            let status: Arc<Mutex<Option<JobStatus>>> = Arc::new(Mutex::new(None));
+            let kill_flag = Arc::new(AtomicBool::new(false));
+            self.jobs.lock().await.insert(
+                rec.id,
+                JobEntry {
+                    cmd: rec.cmd.clone(),
+                    cwd: rec.cwd.clone(),
+                    started_at: std::time::UNIX_EPOCH
+                        + std::time::Duration::from_millis(rec.started_at_unix_ms),
+                    output: output.clone(),
+                    status: status.clone(),
+                    log_path: Some(log_path.clone()),
+                    kill_flag: kill_flag.clone(),
+                    stdin: Arc::new(Mutex::new(None)),
+                    steerable: false,
+                    secrets: Arc::new(Vec::new()),
+                    origin: None,
+                    detached: true,
+                    _tee_keepalive: keepalive,
+                },
+            );
+            // id 空间让位：后续新 start 不得撞收养 id（fetch_max 单调）。
+            self.next_id.fetch_max(rec.id + 1, Ordering::Relaxed);
+            // file-tail 泵：轮询镜像文件新字节 → 内存缓冲（子进程是 tee
+            // 写者，泵只喂内存不双写文件）；终态后做最后一轮排干再退场。
+            tokio::spawn(file_tail_pump(log_path, output, status.clone()));
+            // 收养监督：无 Child 句柄——pid 探活轮询 + kill 旗标走 detach
+            // 停止阶梯（外部 kill 指令形态）。
+            tokio::spawn(supervise_detached(rec.pid, status.clone(), kill_flag));
+            // 死亡收档：终态即删 registry.json 条目（与 start_inner 侧
+            // 同款清理器；persist Arc 克隆跨注册表 drop 存活）。
+            let status_c = Arc::clone(&status);
+            let persist = Arc::clone(&self.persist);
+            let rid = rec.id;
+            tokio::spawn(async move {
+                loop {
+                    if status_c.lock().await.is_some() {
+                        break;
+                    }
+                    sleep(SUPERVISE_INTERVAL).await;
+                }
+                persist.mutate(|jobs| {
+                    let before = jobs.len();
+                    jobs.retain(|j| j.id != rid);
+                    before != jobs.len()
+                });
+            });
+            adopted += 1;
+            tracing::info!(
+                job = rec.id,
+                pid = rec.pid,
+                "[BackgroundRegistry] adopted detached job from previous gateway run"
+            );
+        }
+        adopted
+    }
 }
 
 /// estop engage 沿的旗标提升（BUG-20261205-004）：对全部在跑任务置
@@ -1367,6 +1898,159 @@ async fn raise_kill_flags(jobs: &Mutex<HashMap<u64, JobEntry>>) -> usize {
         }
     }
     n
+}
+
+// ---------------------------------------------------------------------------
+// detach 收养（2026-12-31）：探活 / 指纹 / 收养监督 / file-tail 泵
+// ---------------------------------------------------------------------------
+
+/// pid 探活（收养双检第一臂 + 收养监督轮询原语）。零 spawn 轻量实现：
+/// - Windows：`OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`——句柄拿
+///   到 = 活；拿不到 = 死（或 SYSTEM 级拒访——本机制只收养自产同用户
+///   进程，不存在拒访面）。
+/// - Unix：`kill(pid, 0)`——0 = 活；ESRCH = 死；EPERM = 活（存在但非
+///   本用户，照常收养监督——kill 旗标臂的信号会失败，阶梯再兜）。
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            CloseHandle(h);
+            true
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // safety: kill 是纯 syscall；pid 0 信号（探测语义）无副作用。
+        unsafe {
+            libc::kill(pid as libc::pid_t, 0) == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+    }
+}
+
+/// 命令行指纹复核（收养双检第二臂）：实际进程命令行含记录的 cmd 串才
+/// 认领（防 PID 复用收养错进程）。一次性调用（收养时各一条），进程
+/// spawn 成本可接受：
+/// - Windows：PowerShell `Get-CimInstance`（Win11 26300 已移除 wmic；
+///   `stop` 类运维脚本同款）。15s 护栏（慢机 PowerShell 启动不挂收养）。
+/// - Unix：`/proc/{pid}/cmdline`（NUL 分隔，读不出 = 死/无权 = 不认领）。
+async fn probe_cmdline(pid: u32, cmd: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let script =
+            format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine");
+        let mut c = tokio::process::Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let out = match tokio::time::timeout(Duration::from_secs(15), c.output()).await {
+            Ok(Ok(o)) => o,
+            _ => return false, // 超时/失败 = 复核不通过（保守拒收）
+        };
+        let cmdline = String::from_utf8_lossy(&out.stdout);
+        cmdline.contains(cmd)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let raw = match std::fs::read(format!("/proc/{pid}/cmdline")) {
+            Ok(r) => r,
+            Err(_) => return false,
+        };
+        let cmdline = String::from_utf8_lossy(&raw).replace('\0', " ");
+        cmdline.contains(cmd)
+    }
+}
+
+/// 收养任务的停止阶梯（无 Child 句柄形态）：优雅停（Windows=树杀强杀
+/// / Unix=进程组 SIGTERM）→ 宽限窗内 pid 探活轮询 → 超窗强杀升级。
+/// 无 `start_kill` 兜底（没有句柄可直杀）——阶梯指令 + 探活判死已闭环；
+/// PID 复用窗口（进程死后 pid 被复用导致探活恒真）是平台固有竞态，量级
+/// 毫秒且与 [`tree_kill`] 同级不做缓解。
+async fn stop_detached_ladder(pid: u32) {
+    graceful_stop(pid).await;
+    let deadline = tokio::time::Instant::now() + STOP_GRACE;
+    while pid_alive(pid) && tokio::time::Instant::now() < deadline {
+        sleep(Duration::from_millis(100)).await;
+    }
+    if pid_alive(pid) {
+        force_kill(pid).await;
+    }
+}
+
+/// 收养任务的监督任务（对照 [`supervise`] 的无句柄形态）：kill 旗标 →
+/// [`stop_detached_ladder`]；pid 探活判死收档。**退出码不可知**（无
+/// Child 句柄可 try_wait）——终态诚实记 `exit_code: None` + `success:
+/// false`（未知 ≠ 成功；`killed` 旗标如实）。自然退完的收养任务同形态
+/// （消费方读 `exit_code: null + killed: false` 可分辨未知终态）。
+async fn supervise_detached(
+    pid: u32,
+    status: Arc<Mutex<Option<JobStatus>>>,
+    kill_flag: Arc<AtomicBool>,
+) {
+    let mut kill_sent = false;
+    loop {
+        if kill_flag.load(Ordering::Relaxed) && !kill_sent {
+            kill_sent = true;
+            stop_detached_ladder(pid).await;
+        }
+        if !pid_alive(pid) {
+            *status.lock().await = Some(JobStatus {
+                exit_code: None,
+                success: false,
+                killed: kill_flag.load(Ordering::Relaxed),
+            });
+            return;
+        }
+        sleep(SUPERVISE_INTERVAL).await;
+    }
+}
+
+/// 收养任务的 file-tail 泵：短开短关轮询镜像文件新字节 → 内存输出缓冲
+/// （**不双写文件**——子进程经继承句柄才是 tee 写者，泵只喂内存）。
+/// 排干顺序保证：先读后查终态——监督任务判死置终态后泵再做最后一轮
+/// 排干（进程死了文件即终局，不会漏尾字节）。文件消失（守卫在册不该
+/// 发生；防御臂）= 泵空转至终态退场。
+async fn file_tail_pump(
+    path: PathBuf,
+    output: Arc<Mutex<OutputBuffer>>,
+    status: Arc<Mutex<Option<JobStatus>>>,
+) {
+    let mut offset: u64 = 0;
+    let mut warned = false;
+    loop {
+        match std::fs::File::open(&path) {
+            Ok(mut f) => {
+                use std::io::{Read, Seek, SeekFrom};
+                warned = false;
+                if f.seek(SeekFrom::Start(offset)).is_ok() {
+                    let mut chunk = Vec::new();
+                    if f.read_to_end(&mut chunk).is_ok() && !chunk.is_empty() {
+                        offset += chunk.len() as u64;
+                        output.lock().await.append(&chunk);
+                    }
+                }
+            }
+            Err(_) if !warned => {
+                warned = true;
+                tracing::warn!(
+                    path = %path.display(),
+                    "[BackgroundRegistry] adopted log file gone — tail pump idle"
+                );
+            }
+            Err(_) => {}
+        }
+        if status.lock().await.is_some() {
+            return;
+        }
+        sleep(SUPERVISE_INTERVAL).await;
+    }
 }
 
 /// 监督任务：轮询 try_wait → 记录终态；见 kill 旗标跑一次停止阶梯
@@ -1738,6 +2422,9 @@ impl Tool for BackgroundStartTool {
          background_output wait_secs (max 30) when you deliberately want to block \
          for the exit code; do not loop it with sleeps. Pass steerable=true to keep \
          a live stdin pipe and inject input later with background_steer. \
+         Pass detach=true for a job that survives gateway restarts (adopted by the \
+         next gateway start; steering unavailable; requires the gateway-side \
+         background_detach switch, otherwise rejected). \
          Credentials/secrets go via the env parameter as vault:<alias> references \
          — never in the command string (it is echoed back in job listings)."
             .to_string()
@@ -1750,6 +2437,7 @@ impl Tool for BackgroundStartTool {
                 "command": {"type": "string", "description": "Shell command to run in the background"},
                 "cwd": {"type": "string", "description": "Working directory (default: workspace root; confined to the workspace and its allowed extra dirs)"},
                 "steerable": {"type": "boolean", "description": "Keep a live stdin pipe so the job can receive input via background_steer (default false)"},
+                "detach": {"type": "boolean", "description": "Survive gateway restarts: the job keeps running and is adopted by the next gateway start (default false; requires config tools.background_detach=true; steering unavailable)"},
                 "env": env_slot_schema()
             },
             "required": ["command"]
@@ -1808,20 +2496,37 @@ impl Tool for BackgroundStartTool {
                 session_key: context.session_key.clone(),
             })
         };
-        let payload = self
-            .registry
-            .start_with_origin(
-                command,
-                &cwd,
-                steerable,
-                origin,
-                env_pairs.as_deref(),
-                // vault 计划 P2++（2026-11-11）：本调用 dispatch 注入池
-                // 原样捕获进 JobEntry——任务回显的凭据真值在 output()
-                // 读出面就地遮蔽（空池零成本直通）。
-                context.secrets.clone(),
-            )
-            .await?;
+        // detach 分流（2026-12-31 跨重启存活）：detach=true 且 steerable=true
+        // 时后者被注册表层静默压掉（收养形态无 stdin）——schema 注记诚实，
+        // 不额外报错（参数组合的语义压平在闸内一次说清，见 start 响应 note）。
+        let detach = val.get("detach").and_then(|v| v.as_bool()).unwrap_or(false);
+        let payload = if detach {
+            self.registry
+                .start_detached_with_origin(
+                    command,
+                    &cwd,
+                    origin,
+                    env_pairs.as_deref(),
+                    // vault 计划 P2++：同 start_with_origin——回显遮蔽池
+                    // 原样捕获（收养后新进程无池，诚实边界见模块文档）。
+                    context.secrets.clone(),
+                )
+                .await?
+        } else {
+            self.registry
+                .start_with_origin(
+                    command,
+                    &cwd,
+                    steerable,
+                    origin,
+                    env_pairs.as_deref(),
+                    // vault 计划 P2++（2026-11-11）：本调用 dispatch 注入池
+                    // 原样捕获进 JobEntry——任务回显的凭据真值在 output()
+                    // 读出面就地遮蔽（空池零成本直通）。
+                    context.secrets.clone(),
+                )
+                .await?
+        };
         Ok(payload.to_string())
     }
 }

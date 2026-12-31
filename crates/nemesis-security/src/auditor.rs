@@ -89,6 +89,8 @@ const INTERPRETER_DANGEROUS_STRUCTURES: &[&str] = &[
     "removedirectory", // .NET Directory.Delete/RemoveDirectory 族
     "deltree",         // 经典递归删除
     "rimraf",          // node 生态递归删除包（`require('rimraf')` / `npx rimraf`）
+    "unlink glob",     // perl -e 批量删文件（unlink glob <*>；B48）
+    "rm_rf",           // Ruby FileUtils.rm_rf 递归删树（B48）
 ];
 
 // ---------------------------------------------------------------------------

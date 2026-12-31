@@ -358,9 +358,16 @@ impl AgentLoop {
         message_index: usize,
         force: bool,
         anchor_content: Option<&str>,
+        keep_files: bool,
     ) -> Result<serde_json::Value, String> {
         self.under_history_gate(session_key, "回退", || {
-            self.rewind_to_message_inner(session_key, message_index, force, anchor_content)
+            self.rewind_to_message_inner(
+                session_key,
+                message_index,
+                force,
+                anchor_content,
+                keep_files,
+            )
         })
         .await
     }
@@ -371,6 +378,7 @@ impl AgentLoop {
         message_index: usize,
         force: bool,
         anchor_content: Option<&str>,
+        keep_files: bool,
     ) -> Result<serde_json::Value, String> {
         // jsonl 重写窗口登记（守卫持至函数退出）——必须在行快照读取
         // **之前**开启：窗口开启前绕闸追加的行（busy 回绝留痕 / snooze
@@ -419,6 +427,7 @@ impl AgentLoop {
             message_index,
             force,
             "rewind_to_message",
+            keep_files,
         )
         .await
     }
@@ -460,8 +469,16 @@ impl AgentLoop {
             .rposition(crate::chat_log::is_user_turn_boundary)
             .ok_or_else(|| "会话没有可撤销的轮次".to_string())?;
         // 回执/谱系引用的下标 = cut 本身（被撤销轮的 user 行原下标）。
-        self.rewind_from_cut(session_key, &rows, cut, cut, false, "rewind_last_turn")
-            .await
+        self.rewind_from_cut(
+            session_key,
+            &rows,
+            cut,
+            cut,
+            false,
+            "rewind_last_turn",
+            false,
+        )
+        .await
     }
 
     /// 行动代理 （收官-15）WSAPI 撤销入口：会话闸
@@ -497,9 +514,16 @@ impl AgentLoop {
         message_index: usize,
         force: bool,
         anchor_content: Option<&str>,
+        keep_files: bool,
     ) -> Result<serde_json::Value, String> {
         self.under_history_gate(session_key, "回退", || {
-            self.rewind_before_message_inner(session_key, message_index, force, anchor_content)
+            self.rewind_before_message_inner(
+                session_key,
+                message_index,
+                force,
+                anchor_content,
+                keep_files,
+            )
         })
         .await
     }
@@ -510,6 +534,7 @@ impl AgentLoop {
         message_index: usize,
         force: bool,
         anchor_content: Option<&str>,
+        keep_files: bool,
     ) -> Result<serde_json::Value, String> {
         // jsonl 重写窗口登记（同 rewind_to_message_inner——必须在行快照
         // 读取之前开启，见其注释）。
@@ -557,6 +582,7 @@ impl AgentLoop {
             message_index,
             force,
             "rewind_before_message",
+            keep_files,
         )
         .await
     }
@@ -566,7 +592,8 @@ impl AgentLoop {
     /// `cut` 是保留/截断分界（`rows[..cut]` 保留、`rows[cut..]` 移除）、
     /// `report_index` 是回执与回退谱系引用的消息下标、`entry` 是真实入口
     /// 名（审计链 tool_name 用——三入口共享机体，硬编码单入口名对另两
-    /// 入口失真）。调用方负责 busy 检查与边界检查。
+    /// 入口失真）；`keep_files`=true 时文件恢复面整体跳过（只截断对话，
+    /// 见 restore_turn 处注释）。调用方负责 busy 检查与边界检查。
     async fn rewind_from_cut(
         &self,
         session_key: &str,
@@ -575,6 +602,7 @@ impl AgentLoop {
         report_index: usize,
         force: bool,
         entry: &'static str,
+        keep_files: bool,
     ) -> Result<serde_json::Value, String> {
         // jsonl 重写窗口契约：调用方必须在行快照读取**之前**登记
         // （`history_rewrite_begin`）——本函数以调用方读到的快照整文件
@@ -586,11 +614,19 @@ impl AgentLoop {
         // 文件恢复锚：cut 起第一个带 checkpoint_turn 标记的行（第一个仍在
         // 的 checkpoint turn）——恢复到它 begin 之前 = index 所在 turn 完成
         // 时的文件态。None = 之后没有 checkpoint turn（或全是无标记旧行）。
-        let restore_turn = rows[cut.min(rows.len())..].iter().find_map(|r| {
-            r.get("checkpoint_turn")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as usize)
-        });
+        // keep_files（B76 保留文件变更选项）：显式 None = 强制走「只截断
+        // 对话不回滚文件」的既有无锚臂（冲突预检/空闲期新文件保护/forward
+        // 载体捕获/文件恢复/检查点退役全部按锚缺席自然跳过，redo 对称
+        // 行回填文件不碰——BUG-20261113-143 加固过的语义，零新增分支）。
+        let restore_turn = if keep_files {
+            None
+        } else {
+            rows[cut.min(rows.len())..].iter().find_map(|r| {
+                r.get("checkpoint_turn")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+            })
+        };
         let removed: Vec<serde_json::Value> = rows[cut..].to_vec();
 
         // 冲突预检——restore 锚之后各 turn 封印
@@ -927,6 +963,10 @@ impl AgentLoop {
             }
         } else if restore_turn.is_some() {
             file_note = Some("checkpoint store 未挂载，文件未回滚".to_string());
+        } else if cut < rows.len() && keep_files {
+            // B76 keep_files：用户显式选择保留文件变更——非「没得回滚」
+            // 的降级注记，是自主决策的回执文案。
+            file_note = Some("keep_files：只截断对话，工作区文件按用户选择保留不动".to_string());
         } else if cut < rows.len() {
             file_note = Some(
                 "之后没有 checkpoint 标记（旧行或无 store），只截断对话不回滚文件".to_string(),
@@ -1177,6 +1217,7 @@ impl AgentLoop {
             // 见注记行批次：回退→重问→再回退常见流中移除集合混旧注记）。
             "removed_messages": rewind_removed_rows,
             "restore_turn": restore_turn,
+            "keep_files": keep_files,
             "file_restore": file_restore,
             "file_restore_note": file_note,
             // BUG-20261217-017：部分退役窗口未回滚路径（file_restore=partial
