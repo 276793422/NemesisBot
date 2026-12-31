@@ -302,10 +302,14 @@ fn test_resume_opcode_constants_align_with_protocol() {
 
 /// Bind 127.0.0.1:0，对每个进来的请求回同一份固定 HTTP 响应，直到 listener
 /// 被 drop（telegram spawn_status_mock 同族，无新 dev-dep）。
-fn spawn_gateway_mock(status_line: &'static str, body: &'static str) -> u16 {
+fn spawn_gateway_mock(status_line: &str, body: &str) -> u16 {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
+    // &str 入参在测试体内转 String（thread::spawn 要求 'static；既有
+    // &'static str 字面量调用点不受影响）。
+    let status_line = status_line.to_string();
+    let body = body.to_string();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
@@ -463,4 +467,118 @@ async fn test_peer_metadata_group_and_direct() {
         .expect("DM 应解析");
     assert_eq!(inbound2.metadata.get("peer_kind").unwrap(), "direct");
     assert_eq!(inbound2.metadata.get("peer_id").unwrap(), "u-9");
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261231-015 回归锁：心跳看门狗判决不得依赖网络写（半开死链自毙）
+// ---------------------------------------------------------------------------
+
+/// 本地 gateway WS 服务器：接受连接 → 完成 WS 握手 → 发 HELLO
+/// （heartbeat_interval=1000ms，钳位下限之上）→ 之后保持沉默（不回
+/// ACK、不 Close、不 Ping、不再读）。对每个新连接重复同一行为。连接
+/// 计数供测试轮询；accepted 流保活在任务局部 Vec 直到 runtime 关停
+/// （drop = 关 socket = 客户端读到 Close → 与「沉默断链」行为不符，
+/// 会让旧逻辑也触发重连出假绿）。
+async fn spawn_silent_gateway() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count2 = count.clone();
+    tokio::spawn(async move {
+        let mut keep_alive = Vec::new();
+        loop {
+            let Ok((sock, _)) = listener.accept().await else {
+                break;
+            };
+            count2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let ws = tokio_tungstenite::accept_async(sock).await;
+            let Ok(mut ws) = ws else {
+                continue;
+            };
+            let hello = serde_json::json!({
+                "op": 10,
+                "d": {"heartbeat_interval": 1000, "_trace": ["test-silent-gateway"]}
+            });
+            let _ = ws
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    hello.to_string().into(),
+                ))
+                .await;
+            // 保活不读不写不关——测试 runtime 关停时随任务一起回收。
+            keep_alive.push(ws);
+        }
+    });
+    (port, count)
+}
+
+/// BUG-20261231-015 回归锁①（端到端）：网关沉默（心跳零 ACK、零 Close、
+/// 零 Ping）时看门狗必须触发重连。修复前判决路径 `close()` 写 Close 帧
+/// 后裸 return：活而静默的服务器上写必成功、任务静默退出无人观测，
+/// tungstenite 客户端 ClosedByUs 态仍可读、服务器无帧 → ws_rx 永久
+/// Pending → should_reconnect 永不置位 → 永久静默饥饿（生产触发面：
+/// NAT 表项过期/服务器掉电的真实形态就是这类无 FIN/RST 死链）。
+/// 修复后判决经 watch 带外通道递交主循环 → break → 重连。
+/// 期望时间线：connect≈0s → tick1(1s) 发心跳无 ACK → tick2(2s) 判决 →
+/// 退避 1s → 第二连接 ≈3-4s；10s 窗口给慢机余量。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_watchdog_forces_reconnect_on_silent_server_without_acks() {
+    let (ws_port, conns) = spawn_silent_gateway().await;
+    let mock = spawn_gateway_mock(
+        "HTTP/1.1 200 OK",
+        &format!(r#"{{"url":"ws://127.0.0.1:{ws_port}"}}"#),
+    );
+    let config = DiscordConfig {
+        token: "test-token".to_string(),
+        api_base: format!("http://127.0.0.1:{mock}/api"),
+        ..Default::default()
+    };
+    let (tx, _rx) = broadcast::channel(16);
+    let ch = DiscordChannel::new_with_client(
+        config,
+        tx,
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+    )
+    .unwrap();
+    ch.start().await.unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if conns.load(std::sync::atomic::Ordering::Relaxed) >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    ch.stop().await.unwrap();
+    let n = conns.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        n >= 2,
+        "网关沉默（零 ACK/零 Close/零 Ping）时看门狗必须触发重连；实测连接数={n}（1=永久静默饥饿）"
+    );
+}
+
+/// BUG-20261231-015 回归锁②：楔死传输上的网关写必须被超时界截断——
+/// 64B 容量 duplex + 服务半部永不读：帧头+部分载荷占满缓冲后写永久
+/// Pending，bounded_gateway_send 须在界内返回 false（onebot b016 同款
+/// 楔死手法；界 300ms，真实墙钟断言 <5s）。
+#[tokio::test]
+async fn bounded_gateway_send_times_out_on_wedged_transport() {
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    let (client_io, server_io) = tokio::io::duplex(64);
+    let ws =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+    let (mut sink, _rx) = ws.split();
+    // 服务半部拆出后永不读不写 → 客户端侧 64B 缓冲塞满即楔死。
+    let (_never_read, _never_write) = tokio::io::split(server_io);
+    let big = tokio_tungstenite::tungstenite::Message::Text("x".repeat(4096).into());
+    let start = std::time::Instant::now();
+    let ok =
+        super::bounded_gateway_send(&mut sink, big, std::time::Duration::from_millis(300)).await;
+    assert!(!ok, "楔死传输上的写必须超时失败");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "界 300ms 实测 {:?}——超时界必须真实生效",
+        start.elapsed()
+    );
 }

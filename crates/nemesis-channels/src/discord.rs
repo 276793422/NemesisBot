@@ -117,6 +117,13 @@ fn build_resume_payload(token: &str, session_id: &str, seq: u64) -> serde_json::
 const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
 const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// 网关写超时界（BUG-20261231-015；onebot WS_SEND_TIMEOUT_SECS=10 家族值）。
+const GATEWAY_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 停机轮询粒度（base::ws_message_or_stop 同款 200ms 家族值——discord
+/// 自管 select 后就地取同值）。
+const STOP_POLL_TICK: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// Default gateway intents:
 /// GUILDS (1) | GUILD_MESSAGES (512) | DIRECT_MESSAGES (4096) = 4613
 const DEFAULT_INTENTS: u64 = 4613;
@@ -482,25 +489,40 @@ impl DiscordChannel {
                 let mut heartbeat_handle: Option<tokio::task::JoinHandle<()>> = None;
                 let heartbeat_acked = Arc::new(AtomicBool::new(true));
 
+                // BUG-20261231-015：会话级心跳判决通道。watch（保留终值，
+                // 主循环迟到读取可见）而非 Notify（notify_waiters 只唤醒
+                // 已注册等待者——判决下达时主循环正在处理消息 → 通知丢失
+                // → 重连永久丢失）。每个外层会话新建，无跨会话残留。
+                let (heartbeat_kill_tx, mut heartbeat_kill_rx) = tokio::sync::watch::channel(false);
+
                 // Inner message loop
                 let should_reconnect = 'inner: loop {
-                    // BUG-20261127-018：stop() 即时生效——健康长连接上
-                    // ws_rx.next() 可无限挂起，纯旗标检查只在重连决策点
-                    // （should_reconnect break 后），stop() 置位后旧会话
-                    // 继续收发直到连接自然断开（禁用通道后入站消息继续
-                    // 喂 agent；随后 start() 再起第二条会话 → 双会话重复
-                    // 入站）。200ms 粒度轮询家族原语（nostr/mattermost
-                    // 同款语义，base.rs 单一实现）。
-                    let msg = match crate::base::ws_message_or_stop(
-                        &mut ws_rx, &running, &epoch, loop_epoch,
-                    )
-                    .await
-                    {
-                        // stop() 置位或代际失配：不重连，外层检查即退
-                        // （重连决策点不再执行）。
-                        // 流结束/错误是 Item(None/Err)，照旧走下方重连臂。
-                        crate::base::WsWait::Stopped => break 'inner false,
-                        crate::base::WsWait::Item(item) => item,
+                    // BUG-20261231-015：三臂 select（心跳判决带外通道 /
+                    // 流 / 停机轮询）。不再走 base::ws_message_or_stop 双
+                    // 臂形态：半开死链上 ws_rx 永久 Pending（tungstenite
+                    // ClosedByUs 态仍可读、服务器无帧无 FIN → 永挂），看
+                    // 门狗判决必须经带外通道唤醒主循环，且判据链绝不依赖
+                    // socket 写（半开死链上任何写都挂死——判决写网络 =
+                    // 看门狗自毙）。停机臂沿用 200ms 粒度家族语义
+                    // （BUG-20261127-018）。
+                    let msg = tokio::select! {
+                        biased;
+                        _ = heartbeat_kill_rx.changed() => {
+                            if *heartbeat_kill_rx.borrow_and_update() {
+                                warn!(
+                                    "[DiscordChannel] heartbeat watchdog verdict: forcing reconnect"
+                                );
+                                break 'inner true;
+                            }
+                            continue;
+                        }
+                        item = ws_rx.next() => item,
+                        _ = tokio::time::sleep(STOP_POLL_TICK) => {
+                            if !*running.read() || !epoch.is_current(loop_epoch) {
+                                break 'inner false;
+                            }
+                            continue;
+                        }
                     };
                     // 解包 Option<Result<..>> → Message（原第一级 match 臂不变）
                     let msg = match msg {
@@ -560,6 +582,7 @@ impl DiscordChannel {
                             let hb_seq = sequence.clone();
                             let hb_acked = heartbeat_acked.clone();
                             let hb_running = running.clone();
+                            let hb_kill_tx = heartbeat_kill_tx.clone();
                             heartbeat_handle = Some(tokio::spawn(async move {
                                 let mut ticker = tokio::time::interval(
                                     std::time::Duration::from_millis(interval),
@@ -580,7 +603,15 @@ impl DiscordChannel {
                                         warn!(
                                             "[DiscordChannel] heartbeat not ACKed, forcing reconnect"
                                         );
-                                        let _ = hb_sink.lock().await.close().await;
+                                        // BUG-20261231-015：判决绝不写网络——
+                                        // 半开死链上 close() 写 Close 帧挂死
+                                        // （零窗口对端永久 / 丢包路径等重传窗
+                                        // 口分钟级）= 看门狗自毙、verdict 永不
+                                        // 送达。经 watch 带外通道递交，重连拆
+                                        // 解由外层 abort + split 半部 drop 完
+                                        // 成（网关按断连处理，RESUME 凭据仍可
+                                        // 补投断线窗口内消息）。
+                                        let _ = hb_kill_tx.send(true);
                                         return;
                                     }
 
@@ -592,18 +623,23 @@ impl DiscordChannel {
                                             error!(
                                                 "[DiscordChannel] heartbeat serialize failed: {e}"
                                             );
+                                            let _ = hb_kill_tx.send(true);
                                             return;
                                         }
                                     };
-                                    if hb_sink
-                                        .lock()
-                                        .await
-                                        .send(tokio_tungstenite::tungstenite::Message::Text(
-                                            text.into(),
-                                        ))
-                                        .await
-                                        .is_err()
-                                    {
+                                    // BUG-20261231-015：心跳写经超时界——
+                                    // 任务退出必须可观测（kill 判决），不许
+                                    // 挂死在半开死链上无声消失。
+                                    let mut sink = hb_sink.lock().await;
+                                    let sent = bounded_gateway_send(
+                                        &mut *sink,
+                                        tokio_tungstenite::tungstenite::Message::Text(text.into()),
+                                        GATEWAY_SEND_TIMEOUT,
+                                    )
+                                    .await;
+                                    drop(sink);
+                                    if !sent {
+                                        let _ = hb_kill_tx.send(true);
                                         return;
                                     }
                                     debug!("[DiscordChannel] heartbeat sent (seq={:?})", seq);
@@ -642,16 +678,20 @@ impl DiscordChannel {
                                 })
                             };
 
-                            if let Err(e) = ws_tx
-                                .lock()
-                                .await
-                                .send(tokio_tungstenite::tungstenite::Message::Text(
-                                    serde_json::to_string(&hello_reply).unwrap().into(),
-                                ))
-                                .await
-                            {
+                            // BUG-20261231-015：握手写同走超时界（刚拨通的
+                            // 连接缓冲为空、写基本即时；界是防御性兜底——
+                            // accept 后即零窗口的病态服务器同样存在）。
+                            let hello_msg = tokio_tungstenite::tungstenite::Message::Text(
+                                serde_json::to_string(&hello_reply).unwrap().into(),
+                            );
+                            let mut sink = ws_tx.lock().await;
+                            let sent =
+                                bounded_gateway_send(&mut *sink, hello_msg, GATEWAY_SEND_TIMEOUT)
+                                    .await;
+                            drop(sink);
+                            if !sent {
                                 error!(
-                                    "[DiscordChannel] failed to send {}: {e}",
+                                    "[DiscordChannel] failed to send {}",
                                     if resuming { "RESUME" } else { "IDENTIFY" }
                                 );
                                 break 'inner true;
@@ -716,13 +756,23 @@ impl DiscordChannel {
                         opcode::HEARTBEAT => {
                             let seq = *sequence.read().await;
                             let hb = build_heartbeat_payload(seq);
-                            let _ = ws_tx
-                                .lock()
-                                .await
-                                .send(tokio_tungstenite::tungstenite::Message::Text(
-                                    serde_json::to_string(&hb).unwrap().into(),
-                                ))
-                                .await;
+                            // BUG-20261231-015：服务器点名心跳的应答写同走
+                            // 超时界——半开死链上无界写会挂死主循环（与
+                            // 心跳任务同病），失败按断连处理走重连。
+                            let hb_msg = tokio_tungstenite::tungstenite::Message::Text(
+                                serde_json::to_string(&hb).unwrap().into(),
+                            );
+                            let mut sink = ws_tx.lock().await;
+                            let sent =
+                                bounded_gateway_send(&mut *sink, hb_msg, GATEWAY_SEND_TIMEOUT)
+                                    .await;
+                            drop(sink);
+                            if !sent {
+                                warn!(
+                                    "[DiscordChannel] HEARTBEAT reply send failed, forcing reconnect"
+                                );
+                                break 'inner true;
+                            }
                             heartbeat_acked.store(false, Ordering::Relaxed);
                         }
 
@@ -949,6 +999,35 @@ impl Channel for DiscordChannel {
 /// HELLO 再触发同款 panic = 永久断连循环。
 fn sanitize_heartbeat_interval_ms(raw: Option<u64>) -> u64 {
     raw.unwrap_or(45_000).max(1_000)
+}
+
+/// BUG-20261231-015：网关写路径统一超时界。半开死链（对端消失无 FIN/RST
+/// ——NAT 表项过期/服务器掉电/中间设备静默丢包）上的写永不完成：正常
+/// 丢包路径要等重传超时（分钟级），零窗口对端写永久挂起。所有网关写
+/// （心跳 / HEARTBEAT 应答 / HELLO IDENTIFY/RESUME）一律经本函数上界。
+/// 返回 false = 失败或超时，调用方触发重连。锁获取不在界内：心跳侧写
+/// 已上界，ws_tx 锁最长被持有 GATEWAY_SEND_TIMEOUT，主循环侧锁获取至多
+/// 等同一时长（写竞争面唯一）。
+async fn bounded_gateway_send<S>(
+    sink: &mut S,
+    msg: tokio_tungstenite::tungstenite::Message,
+    max_wait: std::time::Duration,
+) -> bool
+where
+    S: futures::Sink<tokio_tungstenite::tungstenite::Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    match tokio::time::timeout(max_wait, sink.send(msg)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            warn!("[DiscordChannel] gateway send failed: {e}");
+            false
+        }
+        Err(_) => {
+            warn!("[DiscordChannel] gateway send timed out ({max_wait:?}), treating as dead link");
+            false
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
