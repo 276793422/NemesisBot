@@ -2350,6 +2350,40 @@ fn interpreter_payload_bundled_wrapper_forms_seen_beneath_allow_wrapper() {
 }
 
 #[test]
+fn interpreter_payload_quoted_or_sloppy_deny_pattern_still_hits() {
+    // BUG-20261231-022：内层载荷网的 pattern 侧此前只 lowercase，不剥引号/
+    // 不并空白——外层桶匹配已修的同族手写 shell 拟形 deny 规则
+    // （`rm "-rf" *`）在内层网依旧是静默死规则，载荷形态整体逃逸到 allow。
+    let auditor = auditor_with_rules(
+        OperationType::ProcessExec,
+        vec![rule("bash *", "allow"), rule("rm \"-rf\" *", "deny")],
+    );
+    let (allowed, err, _) =
+        auditor.request_permission(&exec_request("qp1", "bash -c 'rm -rf /data'"));
+    assert!(!allowed, "quoted deny pattern must catch the payload form");
+    assert!(
+        err.unwrap().contains("interpreter payload"),
+        "audit reason must mark the inner-payload path"
+    );
+
+    // 空白拟形同族：多余空白 deny 规则同一归一化修复覆盖。
+    let auditor = auditor_with_rules(
+        OperationType::ProcessExec,
+        vec![rule("sh *", "allow"), rule("rm  -rf   *", "deny")],
+    );
+    let (allowed, err, _) =
+        auditor.request_permission(&exec_request("qp2", "sh -ec 'rm -rf /data'"));
+    assert!(
+        !allowed,
+        "sloppy-whitespace deny pattern must catch the payload form"
+    );
+    assert!(
+        err.unwrap().contains("interpreter payload"),
+        "audit reason must mark the inner-payload path"
+    );
+}
+
+#[test]
 fn git_exec_forms_block_rule_allow_arm() {
     // 出厂 `git *` allow 规则全量归约放行——「读命令之名、行进程执行之实」
     // 的形态必须降级人工卡（flag_hit），日常操作零误伤。

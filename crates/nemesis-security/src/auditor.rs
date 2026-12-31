@@ -2645,7 +2645,14 @@ fn interpreter_payload_hit(
                         continue;
                     }
                     if rule_resource_applies(rule, req)
-                        && matcher::glob_contains(&rule.pattern.to_lowercase(), payload)
+                        && matcher::glob_contains(
+                            // BUG-20261231-022：pattern 侧与外层桶匹配
+                            // （exec_rule_bucket_match）同管道归一化——只
+                            // lowercase 不剥引号/不并空白，手写 shell 拟形
+                            // deny 规则在内层网依旧是静默死规则 fail-open。
+                            &matcher::normalize_exec_command(&rule.pattern),
+                            payload,
+                        )
                     {
                         inner_hit = Some((
                             normalize_decision(&rule.action),
