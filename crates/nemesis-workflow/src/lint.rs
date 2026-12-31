@@ -183,7 +183,9 @@ fn lint_node_timeout(node: &crate::types::NodeDef, warnings: &mut Vec<String>) {
 /// 合并）。容器语义对齐执行器：parallel 是 nodes 优先 branches 兜底，
 /// loop 只认 nodes。BUG-20270101-002 同族追加：子节点 timeout 活配置
 /// 的解析预警（BUG-20261129-007 的 lint_node_timeout 只走顶层，子节点
-/// 面在本函数走查——与死字段共用同一容器语义与遍历）。
+/// 面在本函数走查——与死字段共用同一容器语义与遍历）。BUG-20270101-005
+/// 再补形态错型面：子节点 timeout 非字符串 / retry_count 非数字（顶层
+/// typed 字段会 parse 报错、子节点 raw JSON 双静默）。
 fn lint_composite_child_fields(node: &crate::types::NodeDef, warnings: &mut Vec<String>) {
     const DEAD_FIELDS: [&str; 2] = ["depends_on", "is_terminal"];
     if !matches!(node.node_type.as_str(), "loop" | "parallel") {
@@ -244,18 +246,42 @@ fn lint_composite_child_fields(node: &crate::types::NodeDef, warnings: &mut Vec<
     // 毫秒/天）静默落 None = 单次尝试无超时墙钟，零报错。与 007 同款点名
     // + 解析形态清单；零时长（"0"/"0s"）是成功解析 + 刻意不限语义，不预警。
     let mut timeout_offenders: Vec<String> = Vec::new();
+    // BUG-20270101-005：非字符串/非数字形态面——顶层 NodeDef 字段是严格
+    // typed（timeout: Option<String> / retry_count: usize），同形态在顶层
+    // 是 parse 响亮报错；内联子节点是 raw JSON 无 schema，消费侧
+    // get_config_node_list 只认 as_str / as_u64，其余形态静默落 None
+    // （timeout = 不限时、retry_count = 0 重试），零信号。BUG-20270101-002
+    // 补子节点 lint 时同样只查 as_str 形态，数字/字符串错型仍是双静默。
+    let mut timeout_shape_offenders: Vec<String> = Vec::new();
+    let mut retry_shape_offenders: Vec<String> = Vec::new();
     for child in children {
         let Some(obj) = child.as_object() else {
             continue;
         };
-        let Some(t) = obj.get("timeout").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if crate::types::parse_duration(t).is_none() {
-            timeout_offenders.push(format!(
-                "{}（timeout={t:?}）",
-                obj.get("id").and_then(|v| v.as_str()).unwrap_or("(无id)")
-            ));
+        let child_id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("(无id)");
+        match obj.get("timeout") {
+            None => {}
+            Some(t) => match t.as_str() {
+                Some(s) => {
+                    if crate::types::parse_duration(s).is_none() {
+                        timeout_offenders.push(format!("{}（timeout={s:?}）", child_id));
+                    }
+                }
+                None => {
+                    // null 例外：YAML `timeout:`（显式置空）在顶层 Option<String>
+                    // 是合法 None、子节点同形态落 None 零行为分歧——不预警。
+                    if !t.is_null() {
+                        timeout_shape_offenders.push(format!("{}（timeout={t}）", child_id));
+                    }
+                }
+            },
+        }
+        if let Some(rc) = obj.get("retry_count")
+            && rc.as_u64().is_none()
+            && !rc.is_null()
+        {
+            // null 同 timeout 例外：子节点行为 = 缺失默认 0，零分歧不预警。
+            retry_shape_offenders.push(format!("{}（retry_count={rc}）", child_id));
         }
     }
     if !timeout_offenders.is_empty() {
@@ -267,6 +293,27 @@ fn lint_composite_child_fields(node: &crate::types::NodeDef, warnings: &mut Vec<
             node.id,
             node.node_type,
             timeout_offenders.join("、")
+        ));
+    }
+    if !timeout_shape_offenders.is_empty() {
+        warnings.push(format!(
+            "节点 {}（{}）内联子节点 {} 的 timeout 是非字符串形态（数字/布尔等）——\
+             消费侧只认字符串，该值被静默忽略、子节点不限时运行；顶层同形态会直接 \
+             parse 报错，复合子节点无 schema 校验，请写成字符串形态（\"90\" 或 \
+             \"30s\"/\"5m\"/\"1h\"）",
+            node.id,
+            node.node_type,
+            timeout_shape_offenders.join("、")
+        ));
+    }
+    if !retry_shape_offenders.is_empty() {
+        warnings.push(format!(
+            "节点 {}（{}）内联子节点 {} 的 retry_count 是非数字形态（字符串等）——\
+             消费侧只认数字，该值被静默忽略、按 0 重试执行（首败即终）；顶层同形态会 \
+             直接 parse 报错，复合子节点无 schema 校验，请写成数字形态（retry_count: 3）",
+            node.id,
+            node.node_type,
+            retry_shape_offenders.join("、")
         ));
     }
 }

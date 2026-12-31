@@ -687,6 +687,66 @@ fn l_composite_child_unparsable_timeout_warns() {
 }
 
 #[test]
+fn l_composite_child_nonstring_shapes_warn() {
+    // BUG-20270101-005：子节点 timeout 非字符串 / retry_count 非数字——
+    // 消费侧（get_config_node_list 的 as_str / as_u64）静默落 None
+    // （timeout=不限时、retry_count=0 重试），顶层同形态是 parse 响亮报错
+    // （NodeDef 严格 typed）；lint 必须补信号，且不得误伤合法形态子节点。
+    let loop_node = node(
+        "lp",
+        "loop",
+        serde_json::json!({
+            "mode": "counter",
+            "nodes": [
+                {"id": "c1", "node_type": "delay", "config": {"seconds": 0},
+                 "timeout": 90, "retry_count": "3"},
+                {"id": "c2", "node_type": "delay", "config": {"seconds": 0},
+                 "timeout": "30s", "retry_count": 2},
+                {"id": "c3", "node_type": "delay", "config": {"seconds": 0},
+                 "timeout": null, "retry_count": null}
+            ]
+        }),
+    );
+    let w = wf(
+        vec![loop_node],
+        vec![TriggerConfig {
+            trigger_type: "cron".into(),
+            config: HashMap::new(),
+        }],
+    );
+    let warnings = lint(&w);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    let t_warn = warnings
+        .iter()
+        .find(|x| x.contains("非字符串形态"))
+        .expect("timeout 非字符串形态预警缺失");
+    assert!(
+        t_warn.contains("lp") && t_warn.contains("c1") && t_warn.contains("90"),
+        "timeout 形态预警必须点名复合节点/子节点/原文值: {t_warn}"
+    );
+    assert!(
+        !t_warn.contains("c2"),
+        "合法字符串 timeout 子节点不得误伤: {t_warn}"
+    );
+    assert!(
+        !t_warn.contains("c3"),
+        "null timeout（显式置空，顶层合法 None）不得误伤: {t_warn}"
+    );
+    let r_warn = warnings
+        .iter()
+        .find(|x| x.contains("非数字形态"))
+        .expect("retry_count 非数字形态预警缺失");
+    assert!(
+        r_warn.contains("c1") && r_warn.contains("\"3\""),
+        "retry_count 形态预警必须点名子节点与原文值: {r_warn}"
+    );
+    assert!(
+        !r_warn.contains("c3"),
+        "null retry_count（缺失默认等价）不得误伤: {r_warn}"
+    );
+}
+
+#[test]
 fn l_composite_child_clean_and_toplevel_fields_no_warning() {
     // 干净子节点（只有 id/node_type/config）零预警；顶层复合节点自身带
     // retry_count/timeout 是 scheduler 生效的合法配置，不得误伤（反向锚）。
