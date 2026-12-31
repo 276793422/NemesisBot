@@ -730,6 +730,67 @@ fn test_write_migrated_config_no_temp_residue_and_idempotent() {
     assert!(residue.is_empty(), "no temp residue, got {residue:?}");
 }
 
+/// BUG-20261231-017 回归锁：重跑同一迁移（源未变）时既有 config 与本次合并
+/// 产物字节相同 → 幂等短路跳过 backup+write。旧形态（活体 R7010 P32/P42
+/// 复现）config 臂 backup_file 无条件跑，把「上一跑产物」顶成 .bak，首跑
+/// 留下的「迁移前原始备份」永久丢失——persona 臂 / copy_dir_recursive 的
+/// BUG-20261205-039 同族漏网。
+#[test]
+fn test_write_migrated_config_rerun_preserves_original_bak() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    let bak = tmp.path().join("config.json.bak");
+    let orig = r#"{"model_list":null,"channels":{"web":{"enabled":true,"port":9999}}}"#;
+    std::fs::write(&cfg, orig).unwrap();
+
+    let incoming = serde_json::json!({
+        "model_list": [{"model_name": "m", "model": "p/m", "api_key": "k"}],
+        "channels": {"qq": {"enabled": false}},
+        "gateway": {"port": 18790}
+    });
+
+    // 首跑：合并写盘，.bak = 用户迁移前原始内容。
+    assert!(write_migrated_config(&cfg, &incoming).unwrap());
+    let first_out = std::fs::read_to_string(&cfg).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&bak).unwrap(),
+        orig,
+        "首跑 .bak 必须是用户迁移前原始内容"
+    );
+
+    // 重跑（源未变）：短路——.bak 不被上一跑产物顶掉（旧形态必红）。
+    assert!(write_migrated_config(&cfg, &incoming).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(&bak).unwrap(),
+        orig,
+        "重跑不得把 .bak 顶成上一跑迁移输出（BUG-20261231-017）"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&cfg).unwrap(),
+        first_out,
+        "短路路径产物内容不变"
+    );
+
+    // 源真变化：内容不同 → 照常备份+写盘（.bak = 上一跑产物，备份语义成立）。
+    let incoming2 = serde_json::json!({
+        "model_list": [{"model_name": "m2", "model": "p/m2", "api_key": "k2"}],
+        "gateway": {"port": 18790}
+    });
+    assert!(write_migrated_config(&cfg, &incoming2).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(&bak).unwrap(),
+        first_out,
+        "源真变化时 .bak = 上一跑产物（备份语义仍成立）"
+    );
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    let models = written["model_list"].as_array().unwrap();
+    assert!(
+        models.iter().any(|m| m["model_name"] == "m2"),
+        "变化源正常落地: {models:?}"
+    );
+}
+
 #[test]
 fn test_copy_dir_recursive_empty_source() {
     let tmp = TempDir::new().unwrap();

@@ -122,22 +122,25 @@ fn resolve_persona_src(openclaw_home: &Path, name: &str) -> Option<PathBuf> {
 /// 落盘统一走 `write_file_atomic`（唯一临时名 + rename），
 /// 半路崩溃不再留半截 config.json。
 /// 返回 `Ok(true)` = 与既有配置合并过；`Ok(false)` = 全新写入（或既有文件
-/// 不是合法 JSON，警告后由迁移值覆盖，.bak 已兜底）。
+/// 不是合法 JSON，警告后由迁移值覆盖，.bak 由函数内备份兜底）。
+/// 覆盖前备份 + BUG-20261231-017 幂等短路（重跑同源迁移时既有内容与合并
+/// 产物字节相同 → 跳过备份+写盘，保住首跑的「迁移前原始备份」）都在
+/// 函数内完成——短路判定必须先于备份，职责不可再拆回调用方。
 fn write_migrated_config(cfg_path: &Path, incoming: &serde_json::Value) -> Result<bool> {
     let mut merged = incoming.clone();
     let mut merged_with_existing = false;
+    let mut existing_content: Option<String> = None;
     if cfg_path.exists() {
-        let existing_content =
-            nemesis_utils::fsutil::read_config_string(cfg_path).map_err(|e| {
-                anyhow::anyhow!("reading existing config {}: {}", cfg_path.display(), e)
-            })?;
-        match serde_json::from_str::<serde_json::Value>(&existing_content) {
+        let content = nemesis_utils::fsutil::read_config_string(cfg_path).map_err(|e| {
+            anyhow::anyhow!("reading existing config {}: {}", cfg_path.display(), e)
+        })?;
+        match serde_json::from_str::<serde_json::Value>(&content) {
             // BUG-20261123-038 同族：合法 JSON 但顶层非对象（手改坏
             // `[...]`/`"..."`/标量）不进合并——预填 `existing["model_list"] =
             // ...` 的 is_none() 守卫对非对象恒真会 IndexMut panic，且即便
             // 不炸，merge 后的非对象形态也会把迁移模型整体静默丢掉（违反
             // 「模型跟着迁移走」承诺）。与「不是合法 JSON」同命运：警告 +
-            // 迁移值覆盖（.bak 由调用方兜底）。
+            // 迁移值覆盖（.bak 由函数内备份兜底）。
             Ok(mut existing) if existing.is_object() => {
                 // merge_config 契约是「只并入既有结构，不补建
                 // 缺失键」（crate 覆盖测试钉死）。最小化既有配置（无 model_list
@@ -171,9 +174,28 @@ fn write_migrated_config(cfg_path: &Path, incoming: &serde_json::Value) -> Resul
                 println!("  Warning: existing config is not valid JSON, overwritten (backup kept)");
             }
         }
+        existing_content = Some(content);
     }
     let json = serde_json::to_string_pretty(&merged)
         .map_err(|e| anyhow::anyhow!("serializing migrated config: {e}"))?;
+    // BUG-20261231-017 幂等短路：重跑同一迁移（源未变）时既有内容与本次合并
+    // 产物字节相同 → 跳过 backup+write。旧形态 backup_file 无条件把「上一跑
+    // 产物」顶成 .bak，首跑留下的「迁移前原始备份」永久丢失（persona 臂 /
+    // copy_dir_recursive 的 BUG-20261205-039 同族漏网）。非对象/非法 JSON
+    // 路径与该短路互斥（pretty JSON 不可能字节等于非对象/非法文本），
+    // 照常走下方备份+覆盖。短路判定必须先于备份——否则 .bak 在写盘前
+    // 就被顶掉。
+    if existing_content.as_deref() == Some(json.as_str()) {
+        println!(
+            "  Config already up to date (rerun with unchanged source); existing backup preserved"
+        );
+        return Ok(merged_with_existing);
+    }
+    // BUG-20261123-027 纪律：覆盖既有 config 前先备份（原 Step 6 调用方语义
+    // 挪入——备份必须能被 017 短路拦住，职责随短路一并归位）。
+    if cfg_path.exists() {
+        backup_file(cfg_path)?;
+    }
     // BUG-20261228-092：迁移合并产物含 api_key，0600 对齐 canonical 写点纪律。
     nemesis_utils::file::write_file_atomic(&cfg_path.to_string_lossy(), json.as_bytes(), 0o600)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -611,11 +633,6 @@ pub fn run(options: MigrateOptions, local: bool) -> Result<()> {
         let cfg_path = common::config_path(&nemesis_home);
         let config_dir = cfg_path.parent().unwrap();
         let _ = std::fs::create_dir_all(config_dir);
-
-        // Backup existing config
-        if cfg_path.exists() {
-            backup_file(&cfg_path)?;
-        }
 
         match convert_config_with_crate(&openclaw_home) {
             Ok((new_config, warnings)) => {
