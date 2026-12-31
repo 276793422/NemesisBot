@@ -236,6 +236,9 @@ function patchMainConfig(): void {
   // security 键不动。
   const security = (config.security ?? {}) as Record<string, unknown>
   security.preinstall_scan = { enabled: true }
+  // BUG-20261231-012：关周期基线扫描——startup 轮读真机 ACL 状态，宽授权
+  // checkout 目录会往态势时间线插行，破坏 secov-situation 确定性计数。
+  security.baseline = { enabled: false }
   config.security = security
 
   // message 工具注册总闸（2026-12-07 中途回复接线批）：缺省 false 不注册，

@@ -8,6 +8,10 @@
  *   前置要求：nemesisbot 二进制已构建（E2E_BIN 或 target/{release,debug}）。
  * - 前端走 gateway 服务嵌入的 static/——改了 web/ 源码后需先 `npm run build`
  *   再构建 nemesisbot（或接受测的是上次构建进去的 UI）。CI 顺序已保证。
+ * - CI 同形二进制 = debug + `--features security-compliance`：feedback-transparency /
+ *   secov-endpoint / secov-situation / security-alert 四 spec 的数据面依赖
+ *   compliance 模块在场。二进制解析 debug-first（env.ts，BUG-20261231-011），
+ *   要测 release 形态用 E2E_BIN 显式指路。
  */
 import { defineConfig } from '@playwright/test'
 import path from 'node:path'

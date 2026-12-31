@@ -11,10 +11,13 @@ import { fileURLToPath } from 'node:url'
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 
 function firstExistingBin(): string {
+  // BUG-20261231-011：debug-first = CI 同形缺省——四 compliance 依赖 spec
+  // 见 playwright.config.ts 注记；release-first 会在双二进制俱全的 dev 机
+  // 静默选中缺模块的 release → 四 spec 假红。显式 E2E_BIN 仍最高优先。
   const candidates = [
     process.env.E2E_BIN,
-    path.join(repoRoot, 'target', 'release', 'nemesisbot.exe'),
     path.join(repoRoot, 'target', 'debug', 'nemesisbot.exe'),
+    path.join(repoRoot, 'target', 'release', 'nemesisbot.exe'),
   ].filter((p): p is string => !!p)
   for (const p of candidates) {
     if (fs.existsSync(p)) return p
