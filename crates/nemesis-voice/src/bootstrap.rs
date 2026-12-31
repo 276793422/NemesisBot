@@ -256,6 +256,17 @@ fn download_runtime_libs(
     staging_dir: &Path,
     progress: &ProgressSink,
 ) -> Result<()> {
+    // BUG-20270101-003：同族串行闸 + 齐备复查——调用方（run_in_dir_with_progress
+    // 的 all_present 检查）与本次下载之间无原子性，不同模型变体的安装并发各过
+    // 各的 install_locks 键都汇到本叶子；后者拿闸时前者多半已解压完毕，复查
+    // 命中即零 HTTP 跳过（闸机制详见 model.rs DOWNLOAD_GATE 注释）。
+    let _gate = crate::model::acquire_download_gate();
+    if REQUIRED_LIBS.iter().all(|lib| exe_dir.join(lib).exists()) {
+        tracing::info!(
+            "[setup] Runtime libraries completed by concurrent installer, skipping download."
+        );
+        return Ok(());
+    }
     let exe_dir = exe_dir.to_path_buf();
     let proxy_url = proxy_url.to_string();
     let staging_dir = staging_dir.to_path_buf();
@@ -595,6 +606,19 @@ async fn try_download_and_extract(
 ///
 #[cfg(all(target_os = "windows", feature = "download"))]
 pub fn download_aec_lib(dst_dir: &Path, proxy_url: &str, staging_dir: &Path) -> Result<PathBuf> {
+    // BUG-20270101-003：同族串行闸 + 齐备复查。cmd_install_aec（web 层）无任
+    // 何闸，双击/多标签并发直通本叶子；原存在性检查从下载线程内上移到拿闸后
+    // （单一谓词、时机提前到写路径之前，语义不变）。闸机制详见 model.rs
+    // DOWNLOAD_GATE 注释。
+    let _gate = crate::model::acquire_download_gate();
+    let lib_path = dst_dir.join(AEC_LIB_FILENAME);
+    if lib_path.exists() {
+        tracing::info!(
+            "[aec] {} already present, skipping download.",
+            AEC_LIB_FILENAME
+        );
+        return Ok(lib_path);
+    }
     let dst_dir = dst_dir.to_path_buf();
     let proxy_url = proxy_url.to_string();
     let staging_dir = staging_dir.to_path_buf();
@@ -606,14 +630,6 @@ pub fn download_aec_lib(dst_dir: &Path, proxy_url: &str, staging_dir: &Path) -> 
             .context("Failed to create tokio runtime")?;
 
         fs::create_dir_all(&dst_dir)?;
-        let lib_path = dst_dir.join(AEC_LIB_FILENAME);
-        if lib_path.exists() {
-            tracing::info!(
-                "[aec] {} already present, skipping download.",
-                AEC_LIB_FILENAME
-            );
-            return Ok(lib_path);
-        }
 
         let urls = [format!(
             "https://github.com/thewh1teagle/aec/releases/download/v{}/{}",

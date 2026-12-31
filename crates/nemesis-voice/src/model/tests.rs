@@ -1938,3 +1938,73 @@ fn download_file_resume_part_larger_than_remote_restarts_full() {
         assert!(!part_check.exists());
     });
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20270101-003 —— 下载串行闸（check-then-download 竞态）
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "download")]
+#[test]
+fn download_gate_survives_poisoned_holder() {
+    // 毒锁不扩散：持有者 panic 后下一次获取照常成功（一次下载失败不该让
+    // 后续安装永久锁死——与 tts.rs Drop 的 poison-ignoring 同纪律）。
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _g = DOWNLOAD_GATE.lock().unwrap();
+        panic!("poison the download gate");
+    }));
+    let _g = acquire_download_gate();
+}
+
+#[test]
+fn download_model_files_concurrent_same_model_single_http_and_intact_file() {
+    with_runtime(|| async {
+        let server = MockServer::start().await;
+        // 300ms 延迟保证缺陷态下两个写者的存在性检查都落在对方 rename 之前
+        // （交错窗口确定打开），绿灯态下闸等待有实际时长。
+        Mock::given(method("GET"))
+            .and(path("/repo/resolve/main/model.onnx"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("CONCURRENT-MODEL-BYTES")
+                    .set_delay(std::time::Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+
+        let server_uri = server.uri();
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("stt").join("m");
+        let t1 = target.clone();
+        let t2 = target.clone();
+        let f1 = files("model.onnx", "model.onnx");
+        let f2 = files("model.onnx", "model.onnx");
+
+        // 复刻跨锁族并发对（web 层 install_locks 按变体键 ≠ engine gate ≠
+        // speaker 启动无闸）：两个 std 线程同时进同一模型的下载臂。修复后
+        // 后者拿闸 → 齐备复查命中 → 零 HTTP 跳过；缺陷态两者交错写同一 .part。
+        let (tx1, rx1) = tokio::sync::oneshot::channel();
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        let uri1 = server_uri.clone();
+        let uri2 = server_uri.clone();
+        std::thread::spawn(move || {
+            let _ = tx1.send(download_model_files(&uri1, "m", "repo", &f1, &t1, ""));
+        });
+        std::thread::spawn(move || {
+            let _ = tx2.send(download_model_files(&uri2, "m", "repo", &f2, &t2, ""));
+        });
+        let (r1, r2) = tokio::join!(rx1, rx2);
+        r1.unwrap().unwrap();
+        r2.unwrap().unwrap();
+
+        // 全周期恰一次 GET（get_remote_size 的 HEAD 探测 404 不计入）；
+        // 最终文件是完整正确字节而非两个写者的交错产物。
+        let reqs = server.received_requests().await.unwrap();
+        let gets = reqs.iter().filter(|r| r.method.as_str() == "GET").count();
+        assert_eq!(gets, 1, "并发下载必须塌缩为一次 HTTP GET");
+        assert_eq!(
+            std::fs::read(target.join("model.onnx")).unwrap(),
+            b"CONCURRENT-MODEL-BYTES"
+        );
+        assert!(!target.join("model.onnx.part").exists());
+    });
+}

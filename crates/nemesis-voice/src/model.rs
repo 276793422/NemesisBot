@@ -564,6 +564,29 @@ fn ensure_model_core(cfg: &AppConfig, source: &ModelSource) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// BUG-20270101-003：模型/运行库/AEC 三类下载的进程内全局串行闸。三个下载
+/// 叶子（`download_model_files` / `bootstrap::download_runtime_libs` /
+/// `bootstrap::download_aec_lib`）都是无原子性的 check-then-download，而调用
+/// 方分属 web 层互不覆盖的锁族（install_locks 按模型变体键 / stt/tts engine
+/// gate / speaker 启动无闸 / install_aec 无闸）：同进程并发对（设置页安装 ∥
+/// 语音管线首启、双击安装）会同时进下载臂——两个写者交错写同一 `.part`
+/// （append 模式各自推进文件指针），每写者的字节对账各自通过，rename 改名
+/// 成功（std 打开带 FILE_SHARE_DELETE）→ 交错产物以正确字节数落为最终文件，
+/// 而齐备判据（check_model_files / lib exists）是存在性检查 → 垃圾文件被
+/// 永久缓存为「已安装」。拿闸后先做齐备复查（double-check）：并发后者拿到
+/// 闸时前者多半已 rename 完毕 → 零 HTTP 跳过；确实都缺再顺序下载。跨进程
+/// （CLI voice setup ∥ gateway）不在此闸内，属残余面（需工作区级文件锁，
+/// 未做，如实注记）。
+#[cfg(feature = "download")]
+static DOWNLOAD_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 取下载串行闸（毒锁不扩散：持有者 panic 后照常取内值——一次下载失败不该
+/// 让后续安装永久锁死，与 tts.rs Drop 的 poison-ignoring 同纪律）。
+#[cfg(feature = "download")]
+pub(crate) fn acquire_download_gate() -> std::sync::MutexGuard<'static, ()> {
+    DOWNLOAD_GATE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// Download all files for a model from the configured mirror with resume support.
 /// Downloads to `.part` temp files, renames to final name on completion.
 ///
@@ -582,6 +605,28 @@ fn download_model_files(
     target_dir: &Path,
     proxy_url: &str,
 ) -> Result<()> {
+    // BUG-20270101-003：串行闸 + 拿闸后齐备复查——等待期间并发安装可能已把
+    // 同一模型装好（跨锁族并发对，见 DOWNLOAD_GATE 注释），命中即零 HTTP
+    // 跳过；部分齐备（缺个别文件）不命中，照常进下载体按文件跳过续装。
+    // 谓词刻意不用 check_model_files（存在性检查，会把零字节占位当齐备）而
+    // 与下载体的逐文件判定精确同源：exists + size > 0（零字节 = 缺失重下，
+    // 见下方下载体与 zero_byte 既有测试）——复查弱于执行体就会把占位文件
+    // 短路成假成功。
+    let _gate = acquire_download_gate();
+    let all_ready = files.iter().all(|f| {
+        let Some(rel) = sanitize_model_local(&f.local) else {
+            return false;
+        };
+        let p = target_dir.join(rel);
+        p.is_file() && std::fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false)
+    });
+    if all_ready {
+        let msg = format!("{} 已由并行安装完成，跳过下载", model_name);
+        tracing::info!("[{}] {}", model_name, msg);
+        report_progress(&msg);
+        return Ok(());
+    }
+
     let progress_cb = PROGRESS_CB.with(|p| p.borrow_mut().take());
     let mirror_base = mirror_base.to_string();
     let model_name = model_name.to_string();
