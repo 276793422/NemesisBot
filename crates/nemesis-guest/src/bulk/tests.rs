@@ -2,6 +2,8 @@
 //! guest 集成测试 full_chain）。回归锁住在这里：分块账必须按 tar
 //! 实际长度计，头部开销漏算会让大变更集跨 4MiB 边界时截尾。
 
+use base64::Engine as _;
+
 #[test]
 fn read_chunk_plan_boundaries() {
     assert_eq!(super::read_chunk_plan(0), 1, "空 tar 仍要给 1 块（收尾块）");
@@ -536,4 +538,75 @@ async fn bulk_delete_literal_backslash_name_does_not_touch_alias() {
         "改写会把删除落到真嵌套路径（删错文件）"
     );
     assert!(!ws.join("a\\b.rs").exists());
+}
+
+// ---- BUG-20270101-007 回归：bulk 传输孤儿 tar 泄漏（GC 只扫注册表）----
+// 读向：pack_files 在 File::create 之后失败（035 祖先闸 / IO 错 / 收尾
+// flush 失败），半截 tar 不进 TransferMap → gc_stale 不可见，永驻临时
+// 目录；写向：末块 map.remove 之后解包/清场失败，Err 直接上抛跳过清理
+// （状态已出 map，同样 GC 不可见）。两臂失败都必须带走临时 tar。
+
+/// 祖先链接夹具（跨平台）：Windows 用目录 junction（mklink /J 无特权；
+/// junction 的 symlink_metadata().file_type().is_symlink()==true，R7024
+/// 实机探针实证——035 祖先闸照拦）；Unix 用 symlink。
+fn ancestor_link_for_leak_test(ws: &std::path::Path) -> tempfile::TempDir {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(outside.path().join("real")).unwrap();
+    std::fs::write(outside.path().join("real").join("s.txt"), b"topsecret").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path().join("real"), ws.join("link")).unwrap();
+    #[cfg(windows)]
+    {
+        let o = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(ws.join("link"))
+            .arg(outside.path().join("real"))
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "mklink /J 失败: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    outside
+}
+
+#[test]
+fn pack_files_failure_cleans_partial_tar() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _ = ancestor_link_for_leak_test(tmp.path());
+    let out = tmp.path().join("out.tar");
+    let err = super::pack_files(tmp.path(), &["link/s.txt".to_string()], &out).unwrap_err();
+    assert!(err.contains("symlink"), "祖先链接必须 fail-closed: {err}");
+    assert!(
+        !out.exists(),
+        "半截 tar 必须随失败路径清理（GC 只扫注册表，孤儿不可见）"
+    );
+}
+
+#[tokio::test]
+async fn bulk_write_final_extract_failure_cleans_tar() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let transfers = super::new_transfer_map();
+    // 进程级唯一 id：transfer_dir 是进程共享目录，避免并行测试互撞。
+    let id = format!("t-orphan{}", std::process::id());
+    // 1024 字节 0xFF = 非法 tar 首块（checksum 必败）→ extract_tar_safe Err。
+    let garbage = vec![0xFFu8; 1024];
+    let val = serde_json::json!({
+        "transfer": id,
+        "seq": 0,
+        "total": 1,
+        "data": base64::engine::general_purpose::STANDARD.encode(&garbage),
+        "clean": false,
+    });
+    let err = super::bulk_write(&val, ws, &transfers).await.unwrap_err();
+    assert!(err.contains("tar"), "解包失败必须如实上抛: {err}");
+    let tar_path = super::transfer_dir().unwrap().join(format!("{id}.tar"));
+    assert!(
+        !tar_path.exists(),
+        "末块解包失败的临时 tar 必须清理（状态已摘 map，GC 不可见）"
+    );
+    assert!(transfers.lock().await.is_empty(), "失败传输不得留在注册表");
 }

@@ -269,18 +269,25 @@ pub async fn bulk_write(
     // 宿主重传 = 全新 transfer id；clean 消费首块声明的标志）。
     let state = map.remove(id).expect("just checked");
     drop(map);
-    if state.clean {
-        clean_workspace(workspace)?;
-    }
-    let (written, skipped_symlinks) = extract_tar_safe(&state.file, workspace)?;
-    // 解包完成后临时 tar 才可删（先删后解 = 必然失败的顺序）。
-    // BUG-20261118-172：remove_file_resilient 带 thread::sleep 退避
-    // （最坏 ~4.4s），不占 tokio worker——spawn_blocking 移出。
+    // 清场 + 解包收进一个结果——任一 Err 都不能跳过下方临时 tar 清理
+    // （BUG-20270101-007：状态已摘 map，gc_stale 只扫注册表，孤儿 tar
+    // 对 GC 不可见；宿主重传 = 全新 transfer id，本 tar 成死重）。
+    let unpack = (|| -> Result<(usize, usize), String> {
+        if state.clean {
+            clean_workspace(workspace)?;
+        }
+        extract_tar_safe(&state.file, workspace)
+    })();
+    // 解包完成后临时 tar 才可删（先删后解 = 必然失败的顺序）；失败臂
+    // 走同一清理点（统一收口，成功/失败都删）。BUG-20261118-172：
+    // remove_file_resilient 带 thread::sleep 退避（最坏 ~4.4s），不占
+    // tokio worker——spawn_blocking 移出。
     let tar_path = state.file.clone();
     let _ = tokio::task::spawn_blocking(move || {
         nemesis_utils::fsutil::remove_file_resilient(&tar_path)
     })
     .await;
+    let (written, skipped_symlinks) = unpack?;
     Ok(serde_json::json!({
         "written": written,
         "skipped_symlinks": skipped_symlinks,
@@ -564,57 +571,71 @@ fn pack_files(workspace: &Path, rels: &[String], out: &Path) -> Result<PackResul
     let mut sorted: Vec<&String> = rels.iter().collect();
     sorted.sort();
     let f = std::fs::File::create(out).map_err(|e| format!("创建回传 tar 失败: {e}"))?;
-    let mut builder = tar::Builder::new(std::io::BufWriter::new(f));
-    let mut bytes = 0u64;
-    let mut present = Vec::new();
-    for rel in sorted {
-        let src = workspace.join(rel);
-        // BUG-20261202-035：祖先组件 symlink 闸（fail-closed）——祖先链接
-        // 照穿 symlink_metadata 打包边界外内容进 tar 回传宿主。末端 symlink
-        // 保持缺席分类（下方 is_file 臂，BUG-20261202-033）。
-        ensure_no_symlink_ancestors(workspace, Path::new(rel))?;
-        // BUG-20261202-033：symlink_metadata 不解引用——workspace 内
-        // symlink 指向边界外时不得跟随打包（读穿 guest 工作区边界 +
-        // 宿主基线欺骗面）。与写方向 ensure_no_symlink_components /
-        // walk_hash「不跟不落」同纪律：VM 树是纯文件工作树。symlink 按
-        // 缺席分类（宿主 commit 闸见 missing 诚实报错，见
-        // vm_sync::pull_files_to_host 的 missing 臂）。
-        let meta = match std::fs::symlink_metadata(&src) {
-            Ok(m) if m.is_file() => m,
-            _ => continue, // 缺席/symlink/非普通文件 → missing
-        };
-        let mut header = tar::Header::new_gnu();
-        header.set_size(meta.len());
-        header.set_mtime(
-            meta.modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            header.set_mode(meta.permissions().mode() & 0o7777);
+    // BUG-20270101-007：create 之后任何中途失败（035 祖先闸 / IO 错 /
+    // 收尾 flush 失败）都会把半截 tar 留在临时目录——bulk_read 失败路径
+    // 不注册 TransferMap，gc_stale 只扫注册表 → 孤儿 tar 对 GC 不可见，
+    // 宿主对确定性错误重试时逐次放大泄漏。失败即清（漏斗本体自清，未来
+    // 调用方自动继承）。本函数在 spawn_blocking 线程执行，resilient 删除
+    // 的 sleep 退避在此合法（BUG-20261118-172 纪律只限 tokio worker）。
+    let packed = move || -> Result<PackResult, String> {
+        let mut builder = tar::Builder::new(std::io::BufWriter::new(f));
+        let mut bytes = 0u64;
+        let mut present = Vec::new();
+        for rel in sorted {
+            let src = workspace.join(rel);
+            // BUG-20261202-035：祖先组件 symlink 闸（fail-closed）——祖先链接
+            // 照穿 symlink_metadata 打包边界外内容进 tar 回传宿主。末端 symlink
+            // 保持缺席分类（下方 is_file 臂，BUG-20261202-033）。
+            ensure_no_symlink_ancestors(workspace, Path::new(rel))?;
+            // BUG-20261202-033：symlink_metadata 不解引用——workspace 内
+            // symlink 指向边界外时不得跟随打包（读穿 guest 工作区边界 +
+            // 宿主基线欺骗面）。与写方向 ensure_no_symlink_components /
+            // walk_hash「不跟不落」同纪律：VM 树是纯文件工作树。symlink 按
+            // 缺席分类（宿主 commit 闸见 missing 诚实报错，见
+            // vm_sync::pull_files_to_host 的 missing 臂）。
+            let meta = match std::fs::symlink_metadata(&src) {
+                Ok(m) if m.is_file() => m,
+                _ => continue, // 缺席/symlink/非普通文件 → missing
+            };
+            let mut header = tar::Header::new_gnu();
+            header.set_size(meta.len());
+            header.set_mtime(
+                meta.modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                header.set_mode(meta.permissions().mode() & 0o7777);
+            }
+            #[cfg(not(unix))]
+            header.set_mode(0o755);
+            header.set_cksum();
+            let mut src_f =
+                std::fs::File::open(&src).map_err(|e| format!("打开 {rel} 失败: {e}"))?;
+            builder
+                .append_data(&mut header, rel.as_str(), &mut src_f)
+                .map_err(|e| format!("打包 {rel} 失败: {e}"))?;
+            bytes += meta.len();
+            present.push(rel.clone());
         }
-        #[cfg(not(unix))]
-        header.set_mode(0o755);
-        header.set_cksum();
-        let mut src_f = std::fs::File::open(&src).map_err(|e| format!("打开 {rel} 失败: {e}"))?;
-        builder
-            .append_data(&mut header, rel.as_str(), &mut src_f)
-            .map_err(|e| format!("打包 {rel} 失败: {e}"))?;
-        bytes += meta.len();
-        present.push(rel.clone());
+        // finish 只写 tar 尾块；BufWriter 靠 drop 收尾会把最后 ≤8KiB 的 flush
+        // 错误静默吞掉——声明成功但回传 tar 可能截断。into_inner 内含 finish
+        // 并交还 writer，显式 flush 报错后才算打包成功。
+        let mut f = builder
+            .into_inner()
+            .map_err(|e| format!("收尾 tar 失败: {e}"))?;
+        f.flush().map_err(|e| format!("tar 落盘失败: {e}"))?;
+        Ok(PackResult { bytes, present })
+    }();
+    if packed.is_err() {
+        // 句柄已随闭包返回全部关闭；半截 tar 是死重，尽力删除。
+        let _ = nemesis_utils::fsutil::remove_file_resilient(out);
     }
-    // finish 只写 tar 尾块；BufWriter 靠 drop 收尾会把最后 ≤8KiB 的 flush
-    // 错误静默吞掉——声明成功但回传 tar 可能截断。into_inner 内含 finish
-    // 并交还 writer，显式 flush 报错后才算打包成功。
-    let mut f = builder
-        .into_inner()
-        .map_err(|e| format!("收尾 tar 失败: {e}"))?;
-    f.flush().map_err(|e| format!("tar 落盘失败: {e}"))?;
-    Ok(PackResult { bytes, present })
+    packed
 }
 
 /// `{"transfer":id,"seq":N}` → `{"data":b64,"seq":N}`；末块即删临时文件。
