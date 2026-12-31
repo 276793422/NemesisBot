@@ -9,6 +9,15 @@ use std::path::Path;
 use crate::scheduler::topological_sort;
 use crate::types::Workflow;
 
+/// BUG-20261123-031：retry_count 装载期上限。无界 retry_count（手写/三方
+/// 生成的 YAML `retry_count: 1000000000000`）让裸 CLI workflow run（无
+/// gateway 墙钟预算护栏）每节点退避自旋：退避 (attempt+1)*500ms 对 N 次
+/// 重试求和 ~ N²·0.25s，巨值在数学上近似永久挂起，且每次重试都重放节点
+/// 副作用。上限 100 与 loop 节点 safety_cap 同族：重试是瞬态故障手段，
+/// 连续 100 次失败 = 系统性故障，该转人工不是继续烧。顶层与 parallel/loop
+/// 内联复合子节点同判（BUG-20270101-002：子节点值被 B62 共用函数原样消费）。
+pub(crate) const MAX_RETRY_COUNT: usize = 100;
+
 /// Parse a YAML or JSON byte slice into a Workflow definition.
 pub fn parse(data: &[u8]) -> Result<Workflow, String> {
     // YAML 嵌套深度词法闸（BUG-20261110-044 同族接线）：serde_yaml 0.9
@@ -123,15 +132,8 @@ pub fn validate(wf: &Workflow) -> Result<(), String> {
         }
     }
 
-    // BUG-20261123-031：retry_count 必须有上限。无界 retry_count（手写/
-    // 三方生成的 YAML `retry_count: 1000000000000`）让裸 CLI workflow run
-    //（无 gateway 墙钟预算护栏）每节点退避自旋：退避 (attempt+1)*500ms
-    // 对 N 次重试求和 ~ N²·0.25s，巨值在数学上近似永久挂起，且每次重试
-    // 都重放节点副作用。上限 100 与 loop 节点 safety_cap 同族：重试是
-    // 瞬态故障手段，连续 100 次失败 = 系统性故障，该转人工不是继续烧。
-    // 所有注册入口（register_workflow / persist_workflow / UI 实时校验）
-    // 都过本函数，单点闸成立。
-    const MAX_RETRY_COUNT: usize = 100;
+    // 所有注册入口（register_workflow / persist_workflow / UI 实时校验 /
+    // drafts apply）都过本函数，单点闸成立。上限值见模块级 MAX_RETRY_COUNT。
     for n in &wf.nodes {
         if n.retry_count > MAX_RETRY_COUNT {
             return Err(format!(
@@ -140,6 +142,21 @@ pub fn validate(wf: &Workflow) -> Result<(), String> {
                  re-execution)",
                 n.id, n.retry_count, MAX_RETRY_COUNT
             ));
+        }
+    }
+    // BUG-20270101-002（031 同族补齐）：上限闸递归覆盖 parallel/loop 内联
+    // 复合子节点——上面只走顶层 wf.nodes，而内联子节点的 retry_count 由
+    // get_config_node_list 解析（nodes/mod.rs，u64→usize）、被调度器 B62
+    // 共用函数 execute_node_with_retry_timeout 原样消费（scheduler.rs
+    // `let max_retries = node.retry_count`），完全绕过本闸：巨值注册成功，
+    // 裸 CLI run 退避自旋近似永久挂起 + 每次重试重放副作用（正是 031
+    // 封死的形态）。lint.rs 明文「retry_count/timeout 已在内联执行中生效」
+    // = 活配置，上限语义必须与顶层一致。内联子节点闸对齐纪律同
+    // BUG-20261219-010（transform 同族先例）。
+    for n in &wf.nodes {
+        if matches!(n.node_type.as_str(), "parallel" | "loop") {
+            let config_value = serde_json::to_value(&n.config).unwrap_or(serde_json::Value::Null);
+            validate_retry_count_composite_children(&n.id, &config_value)?;
         }
     }
 
@@ -310,6 +327,52 @@ fn validate_transform_composite_children(
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
                 validate_transform_composite_children(&child_label, &child_config)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// BUG-20270101-002（承接 031）：retry_count 上限闸递归走 parallel/loop
+/// 内联复合子节点（nodes/branches，node_type 或 legacy type），错误信息带
+/// parent/child 全链路径标签。键读取形态与 get_config_node_list（nodes/
+/// mod.rs）精确同源：`retry_count` 键 + `as_u64`，缺失/非数（负数等）
+/// = 0 放行（消费侧 `unwrap_or(0)` 同语义）；上限锚模块级 MAX_RETRY_COUNT。
+fn validate_retry_count_composite_children(
+    composite_id: &str,
+    config: &serde_json::Value,
+) -> Result<(), String> {
+    for key in &["nodes", "branches"] {
+        let Some(arr) = config.get(*key).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for child in arr {
+            let Some(obj) = child.as_object() else {
+                continue;
+            };
+            let child_type = obj
+                .get("node_type")
+                .or_else(|| obj.get("type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let child_id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("(无 id)");
+            let child_label = format!("{composite_id}/{child_id}");
+            if let Some(rc) = obj.get("retry_count").and_then(|v| v.as_u64())
+                && rc > MAX_RETRY_COUNT as u64
+            {
+                return Err(format!(
+                    "node {child_label:?} retry_count {rc} exceeds max {MAX_RETRY_COUNT} \
+                     (composite children are executed by the same scheduler path as \
+                     top-level nodes; retries are for transient failures, sustained \
+                     failures need human attention, not unbounded re-execution)"
+                ));
+            }
+            if matches!(child_type, "parallel" | "loop") {
+                let child_config = obj
+                    .get("config")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                validate_retry_count_composite_children(&child_label, &child_config)?;
             }
         }
     }

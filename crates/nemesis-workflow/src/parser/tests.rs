@@ -95,6 +95,68 @@ fn test_validate_retry_count_capped() {
     assert!(err.contains("100"), "错误串应带上限值，实际: {err}");
 }
 
+/// BUG-20270101-002 回归锁：031 的 retry_count 上限闸只走顶层 wf.nodes，
+/// parallel/loop 内联子节点的 retry_count 由 get_config_node_list 解析
+///（nodes/mod.rs）、被 B62 共用函数原样消费（scheduler.rs）——巨值注册
+/// 成功，裸 CLI run 退避自旋近似永久挂起 + 副作用重放。装载闸必须与
+/// 顶层同判，错误带 parent/child 路径标签。
+#[test]
+fn test_validate_retry_count_capped_in_parallel_child() {
+    let mut config = HashMap::new();
+    config.insert(
+        "nodes".to_string(),
+        serde_json::json!([
+            { "id": "c1", "node_type": "llm",
+              "config": { "prompt": "x" }, "retry_count": 101 },
+        ]),
+    );
+    let wf = make_workflow("wf", vec![make_node_with_config("par", "parallel", config)]);
+    let result = validate(&wf);
+    assert!(result.is_err(), "内联子节点 retry_count 超界必须装载期拒绝");
+    let err = result.unwrap_err();
+    assert!(
+        err.contains("par/c1"),
+        "错误须带 parent/child 路径标签，实际: {err}"
+    );
+    assert!(err.contains("100"), "错误须带上限值，实际: {err}");
+}
+
+#[test]
+fn test_validate_retry_count_ok_in_composite_child() {
+    // 恰在界内（100）放行；键缺失 = 0 放行（get_config_node_list
+    // unwrap_or(0) 同源语义）——不能误伤合法配置。
+    let mut config = HashMap::new();
+    config.insert(
+        "nodes".to_string(),
+        serde_json::json!([
+            { "id": "c1", "node_type": "llm",
+              "config": { "prompt": "x" }, "retry_count": 100 },
+            { "id": "c2", "node_type": "delay", "config": { "seconds": 0 } },
+        ]),
+    );
+    let wf = make_workflow("wf", vec![make_node_with_config("lp", "loop", config)]);
+    assert!(validate(&wf).is_ok());
+}
+
+#[test]
+fn test_validate_retry_count_capped_in_nested_composite_child() {
+    // 嵌套：loop → parallel（branches 兜底容器）→ 子节点巨值，递归走查
+    // 必须命中且路径标签带全链（outer/deep/b0）。
+    let inner = serde_json::json!([
+        { "id": "deep", "node_type": "parallel",
+          "config": { "branches": [ { "id": "b0", "node_type": "llm",
+              "config": { "prompt": "x" }, "retry_count": 1000000000000u64 } ] } },
+    ]);
+    let mut config = HashMap::new();
+    config.insert("nodes".to_string(), inner);
+    let wf = make_workflow("wf", vec![make_node_with_config("outer", "loop", config)]);
+    let err = validate(&wf).unwrap_err();
+    assert!(
+        err.contains("outer/deep/b0"),
+        "错误须带全链 parent/child 路径标签，实际: {err}"
+    );
+}
+
 #[test]
 fn test_validate_duplicate_node_id() {
     let wf = make_workflow(

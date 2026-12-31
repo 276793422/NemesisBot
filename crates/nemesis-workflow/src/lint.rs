@@ -181,7 +181,9 @@ fn lint_node_timeout(node: &crate::types::NodeDef, warnings: &mut Vec<String>) {
 /// 共用函数），不再是死配置——剩余死字段只有 depends_on（不影响执行
 /// 顺序：loop 按数组顺序、parallel 并发）与 is_terminal（不产生输出
 /// 合并）。容器语义对齐执行器：parallel 是 nodes 优先 branches 兜底，
-/// loop 只认 nodes。
+/// loop 只认 nodes。BUG-20270101-002 同族追加：子节点 timeout 活配置
+/// 的解析预警（BUG-20261129-007 的 lint_node_timeout 只走顶层，子节点
+/// 面在本函数走查——与死字段共用同一容器语义与遍历）。
 fn lint_composite_child_fields(node: &crate::types::NodeDef, warnings: &mut Vec<String>) {
     const DEAD_FIELDS: [&str; 2] = ["depends_on", "is_terminal"];
     if !matches!(node.node_type.as_str(), "loop" | "parallel") {
@@ -224,19 +226,49 @@ fn lint_composite_child_fields(node: &crate::types::NodeDef, warnings: &mut Vec<
             }
         }
     }
-    if offenders.is_empty() {
-        return;
+    if !offenders.is_empty() {
+        warnings.push(format!(
+            "节点 {}（{}）内联子节点 {} 设置了在内联执行中不生效的字段（{}）——\
+             子节点在复合体内按声明顺序/并发直接执行：depends_on 不影响\
+             执行顺序（loop 按数组顺序、parallel 并发），is_terminal 不产生输出合并。\
+             retry_count/timeout 已在内联执行中生效（无需上移到复合节点）",
+            node.id,
+            node.node_type,
+            offenders.join("、"),
+            fields_hit.join("/")
+        ));
     }
-    warnings.push(format!(
-        "节点 {}（{}）内联子节点 {} 设置了在内联执行中不生效的字段（{}）——\
-         子节点在复合体内按声明顺序/并发直接执行：depends_on 不影响\
-         执行顺序（loop 按数组顺序、parallel 并发），is_terminal 不产生输出合并。\
-         retry_count/timeout 已在内联执行中生效（无需上移到复合节点）",
-        node.id,
-        node.node_type,
-        offenders.join("、"),
-        fields_hit.join("/")
-    ));
+    // BUG-20270101-002 同族（承接 BUG-20261129-007）：B62 后子节点 timeout
+    // 是活配置（B62 共用函数消费 timeout_duration），但 007 的 lint 只走
+    // 顶层 wf.nodes——内联子节点不可解析 timeout（真子集形态：复数/复合/
+    // 毫秒/天）静默落 None = 单次尝试无超时墙钟，零报错。与 007 同款点名
+    // + 解析形态清单；零时长（"0"/"0s"）是成功解析 + 刻意不限语义，不预警。
+    let mut timeout_offenders: Vec<String> = Vec::new();
+    for child in children {
+        let Some(obj) = child.as_object() else {
+            continue;
+        };
+        let Some(t) = obj.get("timeout").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if crate::types::parse_duration(t).is_none() {
+            timeout_offenders.push(format!(
+                "{}（timeout={t:?}）",
+                obj.get("id").and_then(|v| v.as_str()).unwrap_or("(无id)")
+            ));
+        }
+    }
+    if !timeout_offenders.is_empty() {
+        warnings.push(format!(
+            "节点 {}（{}）内联子节点 {} 的 timeout 无法解析——超时会被静默忽略，\
+             子节点不限时运行。接受的形态：纯数字秒（\"90\"）或 \"30s\"/\"5m\"/\"1h\"；\
+             不支持小数（\"1.5s\"）、复合（\"2m30s\"）、毫秒（\"500ms\"）与天/周单位（\"30d\"）\
+             ——亚秒/高精度需求用节点自身的时间配置（delay 的 seconds 支持小数）",
+            node.id,
+            node.node_type,
+            timeout_offenders.join("、")
+        ));
+    }
 }
 
 /// `{{节点id.output}}` 占位符——`output` 不是任何节点的输出字段名，

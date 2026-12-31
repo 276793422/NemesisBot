@@ -637,6 +637,55 @@ fn l_composite_child_dead_fields_warn() {
     );
 }
 
+/// BUG-20270101-002 同族（承接 007）：B62 后子节点 timeout 是活配置，
+/// 但 007 的 lint 只走顶层 wf.nodes——内联子节点不可解析 timeout 静默
+/// 落 None = 单次尝试无超时墙钟，零报错。草稿期点名子节点与原文值。
+#[test]
+fn l_composite_child_unparsable_timeout_warns() {
+    let loop_node = node(
+        "lp",
+        "loop",
+        serde_json::json!({
+            "mode": "counter",
+            "nodes": [
+                {"id": "c1", "node_type": "delay", "config": {"seconds": 0},
+                 "timeout": "2m30s"},
+                {"id": "c2", "node_type": "delay", "config": {"seconds": 0}}
+            ]
+        }),
+    );
+    let par_node = node(
+        "pp",
+        "parallel",
+        serde_json::json!({
+            "branches": [
+                {"id": "b1", "node_type": "delay", "config": {"seconds": 0},
+                 "timeout": "500ms"}
+            ]
+        }),
+    );
+    let w = wf(
+        vec![loop_node, par_node],
+        vec![TriggerConfig {
+            trigger_type: "cron".into(),
+            config: HashMap::new(),
+        }],
+    );
+    let warnings = lint(&w);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    let loop_warn = warnings.iter().find(|x| x.contains("lp")).unwrap();
+    assert!(
+        loop_warn.contains("c1") && loop_warn.contains("2m30s") && loop_warn.contains("不限时"),
+        "loop 预警必须点名子节点、原文值并说明不限时后果: {loop_warn}"
+    );
+    assert!(!loop_warn.contains("c2"), "干净子节点不得误伤: {loop_warn}");
+    let par_warn = warnings.iter().find(|x| x.contains("pp")).unwrap();
+    assert!(
+        par_warn.contains("b1") && par_warn.contains("500ms"),
+        "parallel 预警必须点名分支与原文值: {par_warn}"
+    );
+}
+
 #[test]
 fn l_composite_child_clean_and_toplevel_fields_no_warning() {
     // 干净子节点（只有 id/node_type/config）零预警；顶层复合节点自身带
