@@ -88,8 +88,9 @@ async function act(id: string, cmd: 'pause' | 'resume' | 'remove') {
       toast.success(`Loop ${id} 已删除`)
       if (detail.value?.id === id) detail.value = null
     } else {
-      await request('loops', cmd, { id })
+      const resp = await request('loops', cmd, { id })
       toast.success(`Loop ${id} ${cmd === 'pause' ? '已暂停' : '已恢复'}`)
+      if (resp?.warning) toast.warn(resp.warning)
       if (detail.value?.id === id) await openDetail(id)
     }
     await load()
