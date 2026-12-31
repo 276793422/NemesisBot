@@ -1173,6 +1173,27 @@ fn wait_for_pid_exit_timeout_for_self() {
     assert!(!wait_for_pid_exit(std::process::id(), 1_000));
 }
 
+/// BUG-20261231-010 回归锁：tasklist /FI 的 PID 过滤域只到 i32::MAX，超域值
+/// 查询必吃 `ERROR: Invalid query` 非零退出——探测失败按 007② 保守臂判
+/// 「还在」→ 白等整个退场窗。守卫让超域 PID 免探针直判退场：判定 + 墙钟
+/// 双断言（Windows 无守卫 = 吃满 timeout_ms 且判 false，两断言同红）。
+/// 非 Windows 无 tasklist 非法查询形态（ps 空 stdout 即判死），守卫在两
+/// 平台同语义——本测试两平台恒绿，Windows 上锚定守卫。
+#[test]
+fn wait_for_pid_exit_over_i32_max_pid_exits_without_probe() {
+    let over_domain_pid = 4_000_000_000u32; // i32::MAX 之上（007② 家族自检棒同值）
+    let t0 = std::time::Instant::now();
+    assert!(
+        wait_for_pid_exit(over_domain_pid, 2_000),
+        "超域 PID 必须免探针直判退场（BUG-20261231-010 守卫）"
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(1),
+        "超域 PID 判定必须免探针瞬时返回，实际耗时 {:?}",
+        t0.elapsed()
+    );
+}
+
 /// 串行化读写 `NEMESISBOT_SELFUPDATE_WAIT_PID` 的测试，避免多线程并行踩 env。
 static WAIT_PID_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
