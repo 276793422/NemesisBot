@@ -159,7 +159,7 @@ impl QuicHandler {
                 "available": false,
                 "count": 0,
                 "members": [],
-                "reason": "roaming 插件未装载（plugins/plugin_roaming 缺席或装载失败）",
+                "reason": "roaming 插件未装载（plugins/plugin_roaming.dll 缺席或装载失败）",
             })));
         };
         let v = plugin_call(handle, "roaming_status", RoamingPluginHandle::status).await?;

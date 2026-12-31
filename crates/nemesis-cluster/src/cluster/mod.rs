@@ -1021,7 +1021,7 @@ impl Cluster {
             crate::roaming::plugin_bridge::BridgeOutcome::Absent => {
                 tracing::warn!(
                     "[Cluster] Roaming 开关已启用但 plugin_roaming 未装载——iroh 叠加层不启用\
-                     （请随发行包安装 plugins/plugin_roaming/plugin_roaming.dll）"
+                     （请随发行包安装 plugins/plugin_roaming.dll）"
                 );
                 return Ok(false);
             }

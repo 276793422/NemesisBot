@@ -50,6 +50,11 @@ pub fn sanitize_member(mut m: RendezvousMember) -> Result<RendezvousMember, Regi
     if let Err(e) = valid_iroh_id(&m.iroh_id) {
         return Err(RegisterError::Invalid(format!("iroh_id 非法: {e}")));
     }
+    // BUG-20261231-019：入册闸补 rpc_port>0——契约注释声明在、闸不在，
+    // 0 端口成员经名册合并直通 handle_discovered_node_ex = 不可连接污染源。
+    if m.rpc_port == 0 {
+        return Err(RegisterError::Invalid("rpc_port 必须大于 0".to_string()));
+    }
     m.name = clamp_str(&m.name, NAME_MAX);
     m.role = clamp_str(&m.role, TAG_ITEM_MAX);
     m.category = clamp_str(&m.category, TAG_ITEM_MAX);

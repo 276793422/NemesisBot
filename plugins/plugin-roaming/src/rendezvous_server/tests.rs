@@ -80,6 +80,19 @@ fn sanitize_rejects_empty_node_id_and_bad_hex() {
 }
 
 #[test]
+// BUG-20261231-019 回归钉：rpc_port=0 入册 loud 拒（契约「入册闸要求 >0」
+// 在、闸曾缺失——0 端口成员经名册合并污染消费端集群视图）。
+fn sanitize_rejects_rpc_port_zero() {
+    let mut m = pmember("zero-port", HEX_B);
+    m.rpc_port = 0;
+    let got = sanitize_member(m);
+    assert!(
+        matches!(&got, Err(RegisterError::Invalid(msg)) if msg.contains("rpc_port")),
+        "{got:?}"
+    );
+}
+
+#[test]
 fn valid_iroh_id_agrees_with_official_curve_check() {
     // 同强证明（不猜具体哪些编码非法）：真实身份双方都接受；对首字节扫描
     // 256 个变体，逐个断言插件与 iroh 官方曲线校验判定一致，且必存在双方

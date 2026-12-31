@@ -602,7 +602,7 @@ async fn roaming_set_enabled_impl(
             None,
             serde_json::json!(
                 "plugin_roaming 未装载——身份未备料（gateway 启动时叠加层将诚实降级；\
-                 请随发行包安装 plugins/plugin_roaming/plugin_roaming.dll）"
+                 请随发行包安装 plugins/plugin_roaming.dll）"
             ),
         ),
         BridgeOutcome::Failed(e) => return Err(e),

@@ -1419,8 +1419,8 @@ async fn run_roaming(action: RoamingAction, home: &Path) -> Result<()> {
 ——身份面在插件内，请启用后重试"
                     ),
                     RoamingLoadOutcome::Absent => anyhow::bail!(
-                        "plugin_roaming 未找到（exe 旁 plugins/plugin_roaming 缺席）——\
-身份面在插件内，请随发行包安装 plugins/plugin_roaming/plugin_roaming.dll"
+                        "plugin_roaming 未找到（exe 旁 plugins/plugin_roaming.dll 缺席）——\
+身份面在插件内，请随发行包安装 plugins/plugin_roaming.dll"
                     ),
                     RoamingLoadOutcome::Rejected(reason) => {
                         anyhow::bail!("plugin_roaming 拒载: {reason}");

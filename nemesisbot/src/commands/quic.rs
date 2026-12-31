@@ -117,8 +117,8 @@ async fn run_keygen(home: &Path, force: bool) -> Result<(), String> {
         }
         RoamingLoadOutcome::Absent => {
             return Err(
-                "plugin_roaming 未找到（exe 旁 plugins/plugin_roaming 缺席）——\
-身份面在插件内，请随发行包安装 plugins/plugin_roaming/plugin_roaming.dll"
+                "plugin_roaming 未找到（exe 旁 plugins/plugin_roaming.dll 缺席）——\
+身份面在插件内，请随发行包安装 plugins/plugin_roaming.dll"
                     .to_string(),
             );
         }
@@ -215,8 +215,8 @@ pub(crate) async fn run_relay_server(home: &Path) -> Result<(), String> {
         }
         RoamingLoadOutcome::Absent => {
             return Err(
-                "plugin_roaming 未找到（exe 旁 plugins/plugin_roaming 缺席）——\
-中继运行面在插件内，请随发行包安装 plugins/plugin_roaming/plugin_roaming.dll"
+                "plugin_roaming 未找到（exe 旁 plugins/plugin_roaming.dll 缺席）——\
+中继运行面在插件内，请随发行包安装 plugins/plugin_roaming.dll"
                     .to_string(),
             );
         }
