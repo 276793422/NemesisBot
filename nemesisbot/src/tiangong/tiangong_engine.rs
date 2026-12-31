@@ -2807,11 +2807,18 @@ impl TiangongEngine {
         Ok(self.status_of(code_root)?.history)
     }
 
-    fn cleanup_running(&self, code_root: &str) {
+    /// 收尾清槽。BUG-20270101-008：身份判据必须含 finishing Arc ptr_eq——
+    /// BUG-021 的槽裁决 finishing 容忍放行接缝期同 pair 新任务入槽后，仅按
+    /// code_root 匹配会把后继槽误当自身清掉（串行不变量破 + cancel 失联）。
+    /// 同族先例：workflow call_stack 的 identity-based teardown。
+    fn cleanup_running(&self, code_root: &str, finishing: &Arc<AtomicBool>) {
         let mut guard = self.running.lock().expect("running lock");
         let matches = guard
             .as_ref()
-            .map(|r| same_path(r.code_root.to_string_lossy().as_ref(), code_root))
+            .map(|r| {
+                same_path(r.code_root.to_string_lossy().as_ref(), code_root)
+                    && Arc::ptr_eq(&r.finishing, finishing)
+            })
             .unwrap_or(false);
         if matches {
             *guard = None;
@@ -3235,7 +3242,7 @@ async fn run_task(
             code_root: shared.root_label(),
             reason,
         });
-        engine.cleanup_running(&pair.code_root);
+        engine.cleanup_running(&pair.code_root, &shared.finishing);
         return;
     }
 
@@ -3255,7 +3262,7 @@ async fn run_task(
                     code_root: shared.root_label(),
                     reason,
                 });
-                engine.cleanup_running(&pair.code_root);
+                engine.cleanup_running(&pair.code_root, &shared.finishing);
                 return;
             }
         };
@@ -3278,7 +3285,7 @@ async fn run_task(
                         code_root: shared.root_label(),
                         reason,
                     });
-                    engine.cleanup_running(&pair.code_root);
+                    engine.cleanup_running(&pair.code_root, &shared.finishing);
                     return;
                 }
             }
@@ -3380,7 +3387,7 @@ async fn run_task(
     }
     if let Some(reason) = fail_reason(&shared) {
         finish_by_stop(&shared, StopReason::Fail(reason)).await;
-        engine.cleanup_running(&pair.code_root);
+        engine.cleanup_running(&pair.code_root, &shared.finishing);
         return;
     }
 
@@ -3390,7 +3397,7 @@ async fn run_task(
             Ok(l) => l,
             Err(e) => {
                 finish_by_stop(&shared, StopReason::Fail(format!("目录树枚举失败: {e}"))).await;
-                engine.cleanup_running(&pair.code_root);
+                engine.cleanup_running(&pair.code_root, &shared.finishing);
                 return;
             }
         };
@@ -3463,13 +3470,13 @@ async fn run_task(
             }
             Err(stop) => {
                 finish_by_stop(&shared, stop).await;
-                engine.cleanup_running(&pair.code_root);
+                engine.cleanup_running(&pair.code_root, &shared.finishing);
                 return;
             }
         }
         if let Some(reason) = fail_reason(&shared) {
             finish_by_stop(&shared, StopReason::Fail(reason)).await;
-            engine.cleanup_running(&pair.code_root);
+            engine.cleanup_running(&pair.code_root, &shared.finishing);
             return;
         }
     }
@@ -3504,7 +3511,7 @@ async fn run_task(
         WindowOutcome::Completed => {}
         other => {
             finish_by_stop(&shared, stop_from_outcome(other)).await;
-            engine.cleanup_running(&pair.code_root);
+            engine.cleanup_running(&pair.code_root, &shared.finishing);
             return;
         }
     }
@@ -3526,7 +3533,7 @@ async fn run_task(
             WindowOutcome::Completed => {}
             other => {
                 finish_by_stop(&shared, stop_from_outcome(other)).await;
-                engine.cleanup_running(&pair.code_root);
+                engine.cleanup_running(&pair.code_root, &shared.finishing);
                 return;
             }
         }
@@ -3554,7 +3561,7 @@ async fn run_task(
         Ok(l) => l,
         Err(e) => {
             finish_by_stop(&shared, StopReason::Fail(format!("目录树枚举失败: {e}"))).await;
-            engine.cleanup_running(&pair.code_root);
+            engine.cleanup_running(&pair.code_root, &shared.finishing);
             return;
         }
     };
@@ -3586,13 +3593,13 @@ async fn run_task(
         // estop / 取消检查点（逐目录粒度——综合调用少且贵，够用）。
         if shared.estop_engaged() {
             finish_by_stop(&shared, StopReason::Pause).await;
-            engine.cleanup_running(&pair.code_root);
+            engine.cleanup_running(&pair.code_root, &shared.finishing);
             return;
         }
         if shared.cancel.load(Ordering::SeqCst) {
             shared.cancelled.store(true, Ordering::SeqCst);
             finish_by_stop(&shared, StopReason::Cancelled).await;
-            engine.cleanup_running(&pair.code_root);
+            engine.cleanup_running(&pair.code_root, &shared.finishing);
             return;
         }
         let (materials, feed_stats) = {
@@ -3645,7 +3652,7 @@ async fn run_task(
                     if !within_info_root(&info_root, &doc) {
                         finish_by_stop(&shared, StopReason::Fail(format!("综合产物越界: {dir}")))
                             .await;
-                        engine.cleanup_running(&pair.code_root);
+                        engine.cleanup_running(&pair.code_root, &shared.finishing);
                         return;
                     }
                     doc
@@ -3654,7 +3661,7 @@ async fn run_task(
                     && let Err(e) = std::fs::create_dir_all(parent)
                 {
                     finish_by_stop(&shared, StopReason::Fail(format!("创建目录失败: {e}"))).await;
-                    engine.cleanup_running(&pair.code_root);
+                    engine.cleanup_running(&pair.code_root, &shared.finishing);
                     return;
                 }
                 if let Err(e) = nemesis_utils::write_file_atomic(
@@ -3667,7 +3674,7 @@ async fn run_task(
                         StopReason::Fail(format!("TIANGONG.md 写入失败: {e}")),
                     )
                     .await;
-                    engine.cleanup_running(&pair.code_root);
+                    engine.cleanup_running(&pair.code_root, &shared.finishing);
                     return;
                 }
                 {
@@ -3696,13 +3703,13 @@ async fn run_task(
                 });
                 if let Some(reason) = fail_reason(&shared) {
                     finish_by_stop(&shared, StopReason::Fail(reason)).await;
-                    engine.cleanup_running(&pair.code_root);
+                    engine.cleanup_running(&pair.code_root, &shared.finishing);
                     return;
                 }
             }
             Err(stop) => {
                 finish_by_stop(&shared, stop).await;
-                engine.cleanup_running(&pair.code_root);
+                engine.cleanup_running(&pair.code_root, &shared.finishing);
                 return;
             }
         }
@@ -3758,7 +3765,7 @@ async fn run_task(
     if let Some(reason) = fail_reason(&shared) {
         finish_by_stop(&shared, StopReason::Fail(reason)).await;
     }
-    engine.cleanup_running(&pair.code_root);
+    engine.cleanup_running(&pair.code_root, &shared.finishing);
 }
 
 /// Phase 2 窗口：枚举 → 选码文件 → 滤已完成 → 摘要窗口。full 族（无

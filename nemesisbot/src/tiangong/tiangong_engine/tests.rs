@@ -391,6 +391,47 @@ fn history_len_of(rig: &Rig) -> usize {
         .unwrap_or(0)
 }
 
+/// BUG-20270101-008 回归锁：接缝期收口旧任务的 cleanup_running 不得按
+/// code_root 同路径抹掉同 pair 新任务的槽（身份判据 = finishing Arc
+/// ptr_eq）。复现序列 = BUG-021 修复放行的接缝形态：finishing 旧槽在场 →
+/// slot_effectively_busy 放行同 pair 新任务入槽 → 旧任务收尾清槽——
+/// pre-fix 把新槽清成 None（串行不变量破：第三任务可入、cancel 报
+/// 「当前没有在跑的生成任务」、投影谎报未在跑）。
+#[test]
+fn cleanup_running_identity_does_not_erase_seam_successor_slot() {
+    let rig = rig(Arc::new(StubInvoker::auto()));
+    let root = root_of(&rig);
+    let old_finishing = Arc::new(AtomicBool::new(true));
+    // 收口态旧任务槽（finishing=true，只差清槽）。
+    *rig.engine.running.lock().unwrap() = Some(RunningTask {
+        code_root: rig.code_root.clone(),
+        cancel: Arc::new(AtomicBool::new(false)),
+        finishing: old_finishing.clone(),
+    });
+    // 接缝期同 pair 新任务入槽（与 generate() 的存储形态一致；不起真任务
+    // ——spawn 会跑真管线，本测试钉的是槽纪律本体）。
+    let new_finishing = Arc::new(AtomicBool::new(false));
+    *rig.engine.running.lock().unwrap() = Some(RunningTask {
+        code_root: rig.code_root.clone(),
+        cancel: Arc::new(AtomicBool::new(false)),
+        finishing: new_finishing.clone(),
+    });
+    // 旧任务收尾清槽：身份不符必须不清，槽内仍是新任务。
+    rig.engine.cleanup_running(&root, &old_finishing);
+    {
+        let guard = rig.engine.running.lock().unwrap();
+        let rt = guard.as_ref().expect("接缝后继槽不得被旧任务清槽抹掉");
+        assert!(
+            Arc::ptr_eq(&rt.finishing, &new_finishing),
+            "槽内必须是接缝期新任务"
+        );
+        assert!(!rt.finishing.load(Ordering::SeqCst));
+    }
+    // 自身清槽：身份相符照常清（正常收尾路径不回归）。
+    rig.engine.cleanup_running(&root, &new_finishing);
+    assert!(rig.engine.running.lock().unwrap().is_none());
+}
+
 // ── 纯函数面 ─────────────────────────────────────────────────────────────
 
 #[test]
