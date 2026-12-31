@@ -34,8 +34,11 @@ pub struct StdioTransport {
     child: Option<Child>,
     /// Write handle to child's stdin (protected by mutex for concurrent sends).
     stdin: Option<Mutex<tokio::process::ChildStdin>>,
-    /// Read handle to child's stdout (protected by mutex for sequential reads).
-    stdout: Option<Mutex<BufReader<tokio::process::ChildStdout>>>,
+    /// 读 handle 到 child 的 stdout（protected by mutex for sequential reads）。
+    /// BUG-20261231-023：包一层消费计数（[`CountingBufReader`]）——send 读
+    /// 循环的取消哨（[`ReadCancelGuard`]）靠「取消时消费计数是否前进」区分
+    /// 半行残留（流失步）与零消费取消（流干净可续用）。
+    stdout: Option<Mutex<CountingBufReader<BufReader<tokio::process::ChildStdout>>>>,
     /// Whether the transport is currently connected.
     connected: bool,
     /// 浏览器 profile 显式覆盖（gateway agent loop 装配经 McpManager
@@ -54,6 +57,17 @@ pub struct StdioTransport {
     /// 次 send 开头检测到即诚实断链，绝不往半行残留后追写下一条请求。
     /// connect() 重建子进程时复位（新管道帧干净）。
     write_interrupted: bool,
+    /// BUG-20261231-023：读阶段半行残留标记。send 的读循环被取消（外层
+    /// adapter timeout drop 整个 future，或内层 deadline 打断单次行读）时，
+    /// `nemesis_utils::line_cap::read_line_capped` 非 cancel-safe（其文档
+    /// 明写消费方义务「取消后自行处置连接」）：已离开缓冲进入局部 buf 的
+    /// 字节随 future 丢弃、游标停在行中——流
+    /// 失步。取消哨 [`ReadCancelGuard`] 在 Drop 时比对消费计数：相对最后
+    /// 一次**完整行读**有前进 = 半行残留 → 置本标记 → 下一次 send 入口
+    /// 诚实断链；零前进（纯等待取消/行间取消）= 流干净，不置（不误伤
+    /// bug012_outer_cancel_during_read 钉死的零消费续用契约）。connect()
+    /// 重建子进程时复位。
+    read_interrupted: bool,
     /// BUG-20261123-037：子进程工作目录锚点（gateway agent loop 装配经
     /// McpManager 注入 workspace 根）。None = 继承进程 cwd（旧行为）——
     /// gateway 部署形态 cwd 不可预测（终端=启动目录 / 托盘自启=system32），
@@ -89,6 +103,7 @@ impl StdioTransport {
             browser_profile: None,
             browser_profile_opt_in: false,
             write_interrupted: false,
+            read_interrupted: false,
             cwd: None,
             tools_changed: std::sync::atomic::AtomicBool::new(false),
         }
@@ -367,11 +382,16 @@ impl Transport for StdioTransport {
 
         self.child = Some(child);
         self.stdin = Some(Mutex::new(stdin));
-        self.stdout = Some(Mutex::new(BufReader::new(stdout)));
+        self.stdout = Some(Mutex::new(CountingBufReader {
+            inner: BufReader::new(stdout),
+            consumed: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }));
         self.connected = true;
         // BUG-20261107-012：新子进程 = 新管道，旧帧脏标记作废（否则残留
-        // 标记会让重连后的第一次 send 误断链）。
+        // 标记会让重连后的第一次 send 误断链）。BUG-20261231-023 的读侧
+        // 半行标记同管道生命周期，一并复位。
         self.write_interrupted = false;
+        self.read_interrupted = false;
 
         Ok(())
     }
@@ -416,6 +436,19 @@ impl Transport for StdioTransport {
             return Err(TransportError::new(
                 -2,
                 "previous request write was interrupted mid-frame (caller cancelled); connection torn down",
+            ));
+        }
+
+        // BUG-20261231-023：上次 send 的读阶段被取消且行读中途有字节被消费
+        // （半行已离开缓冲随取消的 future 丢弃、游标停行中）→ stdout 流失
+        // 步，诚实断链，绝不在失步流上继续读（后续每次读都会从半行中间开
+        // 始，行边界永久错位）。
+        if self.read_interrupted {
+            self.read_interrupted = false;
+            let _ = self.close().await;
+            return Err(TransportError::new(
+                -2,
+                "previous send was interrupted mid-read (caller cancelled with partial line consumed); connection torn down",
             ));
         }
 
@@ -511,6 +544,22 @@ impl Transport for StdioTransport {
         let deadline = tokio::time::Instant::now() + effective_timeout;
         let response_line = {
             let mut reader = stdout.lock().await;
+            // BUG-20261231-023：读循环取消哨。外层 adapter timeout drop 整
+            // 个 send future（注册路径外层恒小于内层，BUG-20261107-012 注释
+            // 实证）或内层 deadline 打断单次行读时，本 guard 的 Drop 是唯
+            // 一执行的代码：read_line_capped 非 cancel-safe（已离开缓冲的字
+            // 节随 future 丢弃、游标停行中）——取消时消费计数相对最后一次
+            // 完整行读有前进 = 半行残留 → 置 read_interrupted，下一次 send
+            // 入口诚实断链；零前进 = 流干净，不置（bug012_outer_cancel_
+            // during_read 钉死的零消费续用契约——sleep 服务器零输出被取消后
+            // transport 照常续用，迟到响应由 id 匹配闸兜住）。
+            let mut cancel_guard = ReadCancelGuard {
+                counter: std::sync::Arc::clone(&reader.consumed),
+                last_complete: std::sync::atomic::AtomicU64::new(
+                    reader.consumed.load(std::sync::atomic::Ordering::Relaxed),
+                ),
+                dirty_read: &mut self.read_interrupted,
+            };
             loop {
                 let remaining = deadline
                     .checked_duration_since(tokio::time::Instant::now())
@@ -526,7 +575,13 @@ impl Transport for StdioTransport {
                 )
                 .await
                 {
-                    Err(_) => return Err(TransportError::timeout()),
+                    Err(_) => {
+                        // 内层 deadline 打断行读：guard Drop（return 触发）
+                        // 判定——半消费置脏（下次 send 断链），零消费不置
+                        // （读超时不断链契约）。此处不翻 connected：零消费
+                        // 形态（server 活着只是慢/不答）须保持可续用。
+                        return Err(TransportError::timeout());
+                    }
                     Ok(Err(e)) => {
                         // BUG-20261129-029：读 IO 错误（非 EOF）= 管道已破/
                         // 句柄失效——与下方 EOF 臂同一诚实断链纪律。旧行为
@@ -543,7 +598,13 @@ impl Transport for StdioTransport {
                             "failed to read from stdout: {e}"
                         )));
                     }
-                    Ok(Ok(read)) => read,
+                    Ok(Ok(read)) => {
+                        // 完整行读完成（含超帽截断形态——read_line_capped
+                        // 丢弃剩余后游标对齐下一行行首，流边界完好）→ 取消
+                        // 哨快照刷新：此后被取消 = 零前进 = 不置脏。
+                        cancel_guard.mark_clean();
+                        read
+                    }
                 };
 
                 let (raw, truncated) = match read {
@@ -626,8 +687,10 @@ impl Transport for StdioTransport {
                         // -32601。能力宣告仍保持 false（不假装支持）；
                         // server 收到错误后的降级行为由 server 自决（规范
                         // 要求处理 declined/error）。回写 best-effort：
-                        // 写失败/超时不断链（server 可能马上吐本次请求的
-                        // 真响应；管道状态交既有断链纪律管）——此处持
+                        // 写失败/超时不立即断链（server 可能马上吐本次请求
+                        // 的真响应；回执写接 write_interrupted 脏帧标记——
+                        // BUG-20261231-023——被取消/超时的半行残留由下一次
+                        // send 入口诚实断链）——此处持
                         // stdout 读锁，stdin 是不相交字段，只做不可变借用。
                         match server_request_id(&buf) {
                             Some(id) => {
@@ -639,20 +702,50 @@ impl Transport for StdioTransport {
                                         w.write_all(reply_line.as_bytes()).await?;
                                         w.flush().await
                                     };
+                                    // BUG-20261231-023：回执写接主写路径的
+                                    // write_interrupted 纪律（BUG-20261107-012
+                                    // 的漏网站点——修复只覆盖了主请求写）。
+                                    // 写开始即置脏标记：回执写被取消（外层
+                                    // adapter timeout drop 整个 send future）
+                                    // 时下方复位不执行 → 标记残留 → 下一次
+                                    // send 入口诚实断链，绝不往半行回执残留
+                                    // 后拼接下一条请求（合并脏行 → server
+                                    // JSON 解析必败 → 后续调用全部吞没）。
+                                    self.write_interrupted = true;
                                     match timeout(Duration::from_secs(5), write).await {
-                                        Ok(Ok(())) => tracing::debug!(
-                                            method = %method,
-                                            "[StdioTransport] replied to server-to-client request"
-                                        ),
-                                        Ok(Err(e)) => tracing::warn!(
-                                            method = %method,
-                                            error = %e,
-                                            "[StdioTransport] failed to write reply to server-to-client request (best-effort, continuing)"
-                                        ),
-                                        Err(_) => tracing::warn!(
-                                            method = %method,
-                                            "[StdioTransport] reply to server-to-client request write timed out (best-effort, continuing)"
-                                        ),
+                                        Ok(Ok(())) => {
+                                            self.write_interrupted = false;
+                                            tracing::debug!(
+                                                method = %method,
+                                                "[StdioTransport] replied to server-to-client request"
+                                            )
+                                        }
+                                        Ok(Err(e)) => {
+                                            // 写 IO 错误 = 管道已破：复位安全
+                                            // （写句柄已坏，下次写立刻失败，
+                                            // 不存在往半行后拼接的通路）——与
+                                            // 主写路径 IO 错误臂同一论证
+                                            // （BUG-20261107-012 注释）。
+                                            self.write_interrupted = false;
+                                            tracing::warn!(
+                                                method = %method,
+                                                error = %e,
+                                                "[StdioTransport] failed to write reply to server-to-client request (best-effort, continuing)"
+                                            )
+                                        }
+                                        Err(_) => {
+                                            // 5s 内层超时 = 回执行可能只落了
+                                            // 一半 → 标记残留（此处不复位），
+                                            // 下一次 send 入口检测到即诚实断
+                                            // 链。本注释即 BUG-20261107-012
+                                            // 同款纪律（原注释「管道状态交既
+                                            // 有断链纪律管」对回执写臂失实——
+                                            // 既有纪律根本不覆盖这条写）。
+                                            tracing::warn!(
+                                                method = %method,
+                                                "[StdioTransport] reply to server-to-client request write timed out (best-effort, continuing; dirty-frame flag set)"
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -697,6 +790,81 @@ impl Drop for StdioTransport {
         // Best-effort kill the child process on drop.
         if let Some(child) = self.child.as_mut() {
             let _ = child.start_kill();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261231-023：读取消哨 + 消费计数包装
+// ---------------------------------------------------------------------------
+
+/// stdout 的消费计数包装（[`read_line_capped`] 的 `AsyncBufRead` 透传）。
+/// 计数语义：`consume(amt)` 被调 = `amt` 字节离开缓冲进入读 future 的局部
+/// buf——该 future 被取消时这些字节丢失（非 cancel-safe，游标停行中）。
+/// 计数是 [`ReadCancelGuard`] 半行残留判定的唯一依据。
+struct CountingBufReader<R> {
+    inner: R,
+    consumed: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CountingBufReader<R> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        // inner（BufReader<ChildStdout>）是 Unpin，get_mut 直取免 Pin 投影。
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<R: tokio::io::AsyncBufRead + Unpin> tokio::io::AsyncBufRead for CountingBufReader<R> {
+    fn poll_fill_buf(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<&[u8]>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_fill_buf(cx)
+    }
+
+    fn consume(self: std::pin::Pin<&mut Self>, amt: usize) {
+        let this = self.get_mut();
+        this.consumed
+            .fetch_add(amt as u64, std::sync::atomic::Ordering::Relaxed);
+        std::pin::Pin::new(&mut this.inner).consume(amt)
+    }
+}
+
+/// send 读循环的取消哨（BUG-20261231-023）。包住整个读循环；正常路径以
+/// `mark_clean` 刷新「最后一次完整行读完成时」的消费计数快照，**取消**
+/// （外层 adapter drop 整个 future / 内层 deadline 打断行读）时 Drop 是唯
+/// 一执行点——计数相对快照有前进 = 行读中途被取消、半行已随 future 丢弃
+/// → 置 `read_interrupted`（下一次 send 入口诚实断链）；零前进 = 纯等待
+/// /行间取消，流干净，不置（零消费续用契约不误伤）。
+struct ReadCancelGuard<'a> {
+    /// 终态消费计数（跨 send 累计不清零——判定只看相对差）。
+    counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// 最后一次完整行读完成时的计数快照（mark_clean 刷新）。
+    last_complete: std::sync::atomic::AtomicU64,
+    dirty_read: &'a mut bool,
+}
+
+impl ReadCancelGuard<'_> {
+    fn mark_clean(&mut self) {
+        self.last_complete.store(
+            self.counter.load(std::sync::atomic::Ordering::Relaxed),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+impl Drop for ReadCancelGuard<'_> {
+    fn drop(&mut self) {
+        if self.counter.load(std::sync::atomic::Ordering::Relaxed)
+            != self
+                .last_complete
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            *self.dirty_read = true;
         }
     }
 }

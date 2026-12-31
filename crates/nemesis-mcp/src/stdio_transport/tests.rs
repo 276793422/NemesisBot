@@ -1822,3 +1822,205 @@ sys.stdout.flush()
     assert!(result["r2"].get("result").is_none());
     t.close().await.unwrap();
 }
+
+/// BUG-20261231-023 修复面 A：server→client 回执写被内层 5s 超时打断
+/// （回执行 > OS 管道缓冲 + server 不排水 stdin）→ write_interrupted 标记
+/// 必须残留 → 下一次 send 入口诚实断链（专用报错），绝不往半行回执残留后
+/// 拼接下一条请求（合并脏行 → server JSON 解析必败 → 共享 client 后续调
+/// 用全部吞没）。修复前三个结果臂全只 trace/warn、标记恒干净，主写路径
+/// （BUG-20261107-012）的纪律在回执臂失守。
+/// 墙钟 ~12s（回执 5s 超时 + 主 deadline 12s 烧满）。
+#[tokio::test]
+async fn bug023_reply_write_timeout_sets_dirty_flag() {
+    // server 发一个 id 为 1MB 字符串的 server→client ping（回执行回显该
+    // id ≈ 1MB >> Windows 管道缓冲 4-64KB），随后 sleep 不排水 stdin、也
+    // 不发主响应 → 回执 write_all 卡到内层 5s 超时。
+    let script = r#"
+import sys, time
+line = sys.stdin.readline()
+big = "x" * 1000000
+sys.stdout.write('{"jsonrpc":"2.0","id":"' + big + '","method":"ping","params":{}}\n')
+sys.stdout.flush()
+time.sleep(60)
+"#;
+    let mut t = StdioTransport::new("python", vec!["-c".to_string(), script.to_string()], vec![]);
+    if t.connect().await.is_err() {
+        eprintln!("Skipping test: python not available");
+        return;
+    }
+
+    let req = TransportRequest {
+        jsonrpc: JSONRPC_VERSION.to_string(),
+        id: Some(serde_json::Value::Number(1.into())),
+        method: "tools/list".to_string(),
+        params: None,
+    };
+    let err = t.send(&req, 12_000).await.unwrap_err();
+    assert_eq!(
+        err.code, -3,
+        "主 deadline 烧满应报 timeout: {}",
+        err.message
+    );
+    assert!(
+        t.write_interrupted,
+        "回执写超时后脏帧标记必须残留（修复前恒干净）"
+    );
+    assert!(
+        t.is_connected(),
+        "主读超时臂不翻 connected（断链延到下次 send 入口）"
+    );
+
+    // 下一次 send：检测到回执写脏残留 → 诚实断链 + 专用报错。
+    let err2 = t.send(&req, 1_000).await.unwrap_err();
+    assert!(
+        err2.message.contains("interrupted mid-frame"),
+        "got: {}",
+        err2.message
+    );
+    assert!(!t.is_connected(), "检测到脏帧必须断链");
+    t.close().await.unwrap();
+}
+
+/// BUG-20261231-023 修复面 B（内层取消变体）：server 输出半行（无 \n）后
+/// 挂起 → 内层 deadline 打断 read_line_capped → 半行字节已离开缓冲随被取
+/// 消的 future 丢弃（非 cancel-safe，游标停行中）→ 取消哨置 read_
+/// interrupted → 下一次 send 入口诚实断链。修复前该臂只返回 timeout、
+/// transport 假装干净，后续每次读都从半行中间开始（行边界永久错位）。
+#[tokio::test]
+async fn bug023_half_line_read_timeout_poisons_next_send() {
+    let script = r#"
+import sys, time
+line = sys.stdin.readline()
+sys.stdout.write('{"jsonrpc":"2.0","id":1,"resu')
+sys.stdout.flush()
+time.sleep(30)
+"#;
+    let mut t = StdioTransport::new("python", vec!["-c".to_string(), script.to_string()], vec![]);
+    if t.connect().await.is_err() {
+        eprintln!("Skipping test: python not available");
+        return;
+    }
+
+    let req = TransportRequest {
+        jsonrpc: JSONRPC_VERSION.to_string(),
+        id: Some(serde_json::Value::Number(1.into())),
+        method: "x".to_string(),
+        params: None,
+    };
+    let err = t.send(&req, 800).await.unwrap_err();
+    assert_eq!(err.code, -3, "got: {}", err.message);
+    assert!(t.read_interrupted, "半行被消费后取消必须置读侧脏标记");
+    assert!(
+        t.is_connected(),
+        "取消哨路线不翻 connected（bug012 读侧契约）"
+    );
+
+    // 下一次 send：检测到半行残留 → 诚实断链（绝不从半行中间继续读）。
+    let err2 = t.send(&req, 1_000).await.unwrap_err();
+    assert!(
+        err2.message.contains("interrupted mid-read"),
+        "got: {}",
+        err2.message
+    );
+    assert!(!t.is_connected(), "检测到流失步必须断链");
+    t.close().await.unwrap();
+}
+
+/// BUG-20261231-023 修复面 B（外层取消变体）：外层 adapter timeout drop
+/// 整个 send future（生产注册路径外层恒小于内层）落在半行读中途 → 取消哨
+/// Drop 是唯一执行点 → 半消费置脏。零消费对照由既有
+/// `bug012_outer_cancel_during_read_does_not_flag_dirty_frame` 钉死（sleep
+/// 服务器零输出被取消后 transport 照常续用）——两测试合围「取消后按消费
+/// 差分处置」。
+#[tokio::test]
+async fn bug023_outer_cancel_half_line_read_poisons_next_send() {
+    let script = r#"
+import sys, time
+line = sys.stdin.readline()
+sys.stdout.write('{"jsonrpc":"2.0","id":1,"resu')
+sys.stdout.flush()
+time.sleep(30)
+"#;
+    let mut t = StdioTransport::new("python", vec!["-c".to_string(), script.to_string()], vec![]);
+    if t.connect().await.is_err() {
+        eprintln!("Skipping test: python not available");
+        return;
+    }
+
+    let req = TransportRequest {
+        jsonrpc: JSONRPC_VERSION.to_string(),
+        id: Some(serde_json::Value::Number(1.into())),
+        method: "x".to_string(),
+        params: None,
+    };
+    let result =
+        tokio::time::timeout(std::time::Duration::from_millis(400), t.send(&req, 5_000)).await;
+    assert!(result.is_err(), "外层取消必须发生（server 半行后挂起）");
+    assert!(t.read_interrupted, "外层取消落在半行读中途必须置读侧脏标记");
+    assert!(t.is_connected(), "取消哨路线不翻 connected");
+
+    let err2 = t.send(&req, 1_000).await.unwrap_err();
+    assert!(
+        err2.message.contains("interrupted mid-read"),
+        "got: {}",
+        err2.message
+    );
+    assert!(!t.is_connected());
+    t.close().await.unwrap();
+}
+
+/// BUG-20261231-023 正向对照：回执写成功路径必须复位脏标记（置位/复位臂
+/// 与主写路径同构），多轮往返后 flags 恒干净——证修复只对真取消/超时置
+/// 位，不误伤正常回执流（server 排水形态：收到回执继续处理并回答主请求）。
+#[tokio::test]
+async fn bug023_reply_success_resets_flags() {
+    // ping_probe 请求 → server 先发 server→client ping、排水收回执、50ms
+    // 后回答主响应（保证 ServerRequest 行先被我方消费）。
+    let script = r#"
+import sys, json, time
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("method") == "ping_probe":
+        sys.stdout.write('{"jsonrpc":"2.0","id":99,"method":"ping","params":{}}\n')
+        sys.stdout.flush()
+        time.sleep(0.05)
+    resp = {"jsonrpc":"2.0","id":req["id"],"result":{"ok":True}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+    let mut t = StdioTransport::new("python", vec!["-c".to_string(), script.to_string()], vec![]);
+    if t.connect().await.is_err() {
+        eprintln!("Skipping test: python not available");
+        return;
+    }
+
+    let probe = TransportRequest {
+        jsonrpc: JSONRPC_VERSION.to_string(),
+        id: Some(serde_json::Value::Number(1.into())),
+        method: "ping_probe".to_string(),
+        params: None,
+    };
+    let resp = t.send(&probe, 5_000).await.unwrap();
+    assert_eq!(
+        resp.result.as_ref().unwrap()["ok"],
+        serde_json::Value::Bool(true)
+    );
+    assert!(!t.write_interrupted, "回执写成功必须复位脏标记");
+    assert!(!t.read_interrupted, "正常往返不得置读侧脏标记");
+
+    // 第二轮普通请求：flags 恒干净、transport 照常续用。
+    let plain = TransportRequest {
+        jsonrpc: JSONRPC_VERSION.to_string(),
+        id: Some(serde_json::Value::Number(2.into())),
+        method: "tools/list".to_string(),
+        params: None,
+    };
+    let resp2 = t.send(&plain, 5_000).await.unwrap();
+    assert_eq!(
+        resp2.result.as_ref().unwrap()["ok"],
+        serde_json::Value::Bool(true)
+    );
+    assert!(!t.write_interrupted);
+    assert!(!t.read_interrupted);
+    t.close().await.unwrap();
+}
