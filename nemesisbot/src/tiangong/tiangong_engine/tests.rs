@@ -364,10 +364,10 @@ async fn wait_status(rig: &Rig, want: &str, timeout_ms: u64) -> TiangongMeta {
     }
 }
 
-/// 续代等待门：done 且 history 已超过 prev——history 只在 done 时追加，
-/// 以此排除「盘上已是上一代 done」的陈旧即时命中（B3 增量/二次 full 都
-/// 从 done 态再发起，裸 wait_status 会立刻拿到旧 meta、文件断言跑在任务
-/// 真正推进之前）。
+/// 续代等待门：done 且 history 已超过 prev——终态均落账（BUG-20261231-021）
+/// 后 history 单调不减的性质不变，以此排除「盘上已是上一代 done」的陈旧
+/// 即时命中（B3 增量/二次 full 都从 done 态再发起，裸 wait_status 会立刻
+/// 拿到旧 meta、文件断言跑在任务真正推进之前）。
 async fn wait_done_after(rig: &Rig, prev_history: usize, timeout_ms: u64) -> TiangongMeta {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
@@ -400,6 +400,19 @@ fn ignore_and_whitelist_pure_fns() {
     assert!(is_ignored_dir(".git"));
     assert!(is_ignored_dir("Target"));
     assert!(!is_ignored_dir("src"));
+    // BUG-20261231-021: 槽占用裁决 stale 容忍（finishing 置位=僵尸槽放行）
+    {
+        let rt = RunningTask {
+            code_root: std::path::PathBuf::from("x"),
+            cancel: Arc::new(AtomicBool::new(false)),
+            finishing: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(TiangongEngine::slot_effectively_busy(Some(&rt)));
+        rt.finishing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!TiangongEngine::slot_effectively_busy(Some(&rt)));
+        assert!(!TiangongEngine::slot_effectively_busy(None));
+    }
     // 文件黑名单
     assert!(is_ignored_file("Cargo.lock"));
     assert!(is_ignored_file("pnpm-lock.yaml"));
@@ -701,7 +714,7 @@ async fn full_pipeline_end_to_end() {
     // 分层综合产物（子目录 + 根）
     assert!(rig.info_root.join("src/TIANGONG.md").exists());
     assert!(rig.info_root.join("TIANGONG.md").exists());
-    // history 入账（只记 done）
+    // history 入账（BUG-20261231-021 后终态均落账；干净跑即单条 done）
     assert_eq!(meta.history.len(), 1);
     assert_eq!(meta.history[0].outcome, "done");
     assert_eq!(meta.history[0].files_done, 2);
@@ -734,15 +747,22 @@ async fn fuse_parks_then_resume_completes() {
     let meta = wait_status(&rig, "budget_parked", 15_000).await;
     assert_eq!(meta.files.done.len(), 1, "保险丝窗口只处理 1 个文件");
     assert_eq!(meta.version, 0, "停车不加版本");
-    assert!(meta.history.is_empty(), "停车不进 history");
+    assert_eq!(
+        meta.history.len(),
+        1,
+        "停车落 history 账（BUG-20261231-021）"
+    );
+    assert_eq!(meta.history[0].outcome, "budget_parked");
+    assert_eq!(meta.history[0].files_done, 1);
     // 续跑 → done（跳过已完成，处理剩余 1 个）
     rig.engine.resume(&root_of(&rig)).unwrap();
     let meta = wait_status(&rig, "done", 15_000).await;
     assert_eq!(meta.files.done.len(), 2);
     assert_eq!(meta.version, 1);
-    assert_eq!(meta.history.len(), 1);
-    assert_eq!(meta.history[0].outcome, "done");
-    assert_eq!(meta.history[0].files_done, 2);
+    assert_eq!(meta.history.len(), 2);
+    assert_eq!(meta.history[0].outcome, "budget_parked");
+    assert_eq!(meta.history[1].outcome, "done");
+    assert_eq!(meta.history[1].files_done, 2);
 }
 
 #[tokio::test]
@@ -756,7 +776,10 @@ async fn cancel_marks_cancelled_without_files() {
     rig.engine.cancel(&root_of(&rig)).unwrap();
     let meta = wait_status(&rig, "cancelled", 15_000).await;
     assert!(meta.files.done.is_empty());
-    assert!(meta.history.is_empty(), "取消不进 history");
+    // BUG-20261231-021: 取消是终态，必须落 history 账（带零进度快照）。
+    assert_eq!(meta.history.len(), 1);
+    assert_eq!(meta.history[0].outcome, "cancelled");
+    assert_eq!(meta.history[0].files_done, 0);
     assert!(!rig.info_root.join("src/a.rs.md").exists());
 }
 
@@ -772,6 +795,9 @@ async fn absent_invoker_pauses_without_gap_flood() {
     assert!(meta.files.done.is_empty());
     assert!(meta.inventory.dirs.is_empty());
     assert!(TaskStatus::parse(&meta.status).unwrap().resumable());
+    // BUG-20261231-021: 停车落 history 账。
+    assert_eq!(meta.history.len(), 1);
+    assert_eq!(meta.history[0].outcome, "paused");
 }
 
 #[tokio::test]
@@ -992,6 +1018,9 @@ fn mark_interrupted_on_boot_marks_running_meta() {
     let loaded = TiangongMeta::load(info.path()).unwrap();
     assert_eq!(loaded.status, "interrupted");
     assert!(TaskStatus::parse(&loaded.status).unwrap().resumable());
+    // BUG-20261231-021: boot 中断落 history 账。
+    assert_eq!(loaded.history.len(), 1);
+    assert_eq!(loaded.history[0].outcome, "interrupted");
     // 幂等：二次扫描 0
     assert_eq!(engine.mark_interrupted_on_boot(), 0);
 }
@@ -1358,10 +1387,12 @@ async fn incremental_parks_then_resume_completes() {
     assert_eq!(meta.version, 2);
     assert!(meta.incremental.is_none(), "done 收口置 None");
     assert_eq!(meta.files.done.len(), 2);
-    assert_eq!(meta.history.len(), 2);
+    // 全量 done + 增量停车（BUG-20261231-021 落账）+ 续跑收口 done = 3 条。
+    assert_eq!(meta.history.len(), 3);
+    assert_eq!(meta.history[1].outcome, "budget_parked");
     // 增量经 resume 续跑收口：台账按产出方式记 incremental（回归锁——
     // 旧形态记 "resume"，增量出身在台账无痕）。
-    assert_eq!(meta.history[1].mode, "incremental");
+    assert_eq!(meta.history[2].mode, "incremental");
     assert!(rig.info_root.join("src/a.rs.md").exists());
     assert!(rig.info_root.join("src/b.rs.md").exists());
     assert!(rig.info_root.join("src/TIANGONG.md").exists());
@@ -2057,9 +2088,12 @@ async fn estop_release_auto_resumes() {
     rig.engine.estop.release();
     let meta = wait_status(&rig, "done", 20_000).await;
     assert_eq!(meta.version, 1);
-    // 全量被 estop 停车后自动续跑收口：台账记 full（产出方式；resume
-    // 只是执行细节，不进台账）。
-    assert_eq!(meta.history[0].mode, "full");
+    // estop 停车落账（BUG-20261231-021）+ 自动续跑收口 = 2 条；台账均记
+    // full（产出方式；resume 只是执行细节，不进台账）。
+    assert_eq!(meta.history.len(), 2);
+    assert_eq!(meta.history[0].outcome, "paused");
+    assert_eq!(meta.history[1].outcome, "done");
+    assert_eq!(meta.history[1].mode, "full");
 }
 
 // ── 盘点分片（真仓库试点规模根修）─────────────────────────────────────

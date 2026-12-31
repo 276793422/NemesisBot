@@ -2179,6 +2179,10 @@ fn remove_companions_for(info_root: &Path, olds: &[String]) -> Vec<String> {
 struct RunningTask {
     code_root: PathBuf,
     cancel: Arc<AtomicBool>,
+    /// BUG-20261231-021: 终态收口旗标（置位=该任务只差最后写盘，槽即将
+    /// 让出）——槽消费方据此放行接缝期请求，消除「done 已可见仍报
+    /// 已有生成任务在跑」的幽灵拒。
+    finishing: Arc<AtomicBool>,
 }
 
 /// 天工引擎（gateway 装配点构造；B2 接 WSAPI/SSE；B3 接 estop release
@@ -2308,6 +2312,19 @@ impl TiangongEngine {
                     && meta.status == TaskStatus::Running.as_str()
                 {
                     meta.status = TaskStatus::Interrupted.as_str().to_string();
+                    // BUG-20261231-021: boot 中断补 history 账。
+                    let h_version = meta.version;
+                    let h_mode = history_mode_for(meta.incremental.is_some()).to_string();
+                    let h_done = meta.files.done.len();
+                    let h_gap = meta.files.gap.len();
+                    meta.history.push(HistoryEntry {
+                        version: h_version,
+                        mode: h_mode,
+                        at: chrono::Utc::now().to_rfc3339(),
+                        outcome: TaskStatus::Interrupted.as_str().to_string(),
+                        files_done: h_done,
+                        gap: h_gap,
+                    });
                     if meta.save(&info).is_ok() {
                         n += 1;
                     }
@@ -2416,7 +2433,7 @@ impl TiangongEngine {
         let info_root = PathBuf::from(&pair.info_root);
         // ── 持锁段起点（函数尾释放）──
         let running = self.running.lock().expect("running lock");
-        if running.is_some() {
+        if Self::slot_effectively_busy(running.as_ref()) {
             return Err("已有生成任务在跑（全局单任务串行），请等当前任务完成或先取消".to_string());
         }
         // 停车现场保护（2026-12-04 第三轮自查）：恢复整库覆盖 meta，
@@ -2530,7 +2547,7 @@ impl TiangongEngine {
             GenMode::Full => None,
         };
         let mut running = self.running.lock().expect("running lock");
-        if running.is_some() {
+        if Self::slot_effectively_busy(running.as_ref()) {
             return Err("已有生成任务在跑（全局单任务串行），请等当前任务完成或先取消".to_string());
         }
         let info_root = PathBuf::from(&pair.info_root);
@@ -2542,9 +2559,11 @@ impl TiangongEngine {
             );
         }
         let cancel = Arc::new(AtomicBool::new(false));
+        let finishing = Arc::new(AtomicBool::new(false));
         *running = Some(RunningTask {
             code_root: PathBuf::from(&pair.code_root),
             cancel: cancel.clone(),
+            finishing: finishing.clone(),
         });
         drop(running);
         self.emit(TiangongEvent::TaskStarted {
@@ -2552,7 +2571,15 @@ impl TiangongEngine {
             mode: mode.as_str().to_string(),
         });
         let engine = self.clone();
-        tokio::spawn(run_task(engine, pair, cfg, cancel, false, incremental));
+        tokio::spawn(run_task(
+            engine,
+            pair,
+            cfg,
+            cancel,
+            finishing,
+            false,
+            incremental,
+        ));
         Ok(())
     }
 
@@ -2677,7 +2704,7 @@ impl TiangongEngine {
     pub fn resume(self: &Arc<Self>, code_root: &str) -> Result<(), String> {
         let (pair, cfg) = self.resolve_pair(code_root)?;
         let mut running = self.running.lock().expect("running lock");
-        if running.is_some() {
+        if Self::slot_effectively_busy(running.as_ref()) {
             return Err("已有生成任务在跑（全局单任务串行）".to_string());
         }
         let info_root = PathBuf::from(&pair.info_root);
@@ -2692,9 +2719,11 @@ impl TiangongEngine {
             ));
         }
         let cancel = Arc::new(AtomicBool::new(false));
+        let finishing = Arc::new(AtomicBool::new(false));
         *running = Some(RunningTask {
             code_root: PathBuf::from(&pair.code_root),
             cancel: cancel.clone(),
+            finishing: finishing.clone(),
         });
         drop(running);
         self.emit(TiangongEvent::TaskStarted {
@@ -2703,7 +2732,7 @@ impl TiangongEngine {
         });
         let engine = self.clone();
         tokio::spawn(run_task(
-            engine, pair, cfg, cancel, true,
+            engine, pair, cfg, cancel, finishing, true,
             None, // 续跑的增量状态从 meta.incremental 读（磁盘=真相）
         ));
         Ok(())
@@ -2786,6 +2815,16 @@ impl TiangongEngine {
             .unwrap_or(false);
         if matches {
             *guard = None;
+        }
+    }
+
+    /// BUG-20261231-021: 槽占用裁决（stale 容忍）——占用者已收口
+    /// （finishing 置位，只差终态写盘）视为僵尸槽放行；同 pair 接缝由
+    /// 各入口既有的盘上「遗留 running」守卫兜住，跨 pair 无共享状态。
+    fn slot_effectively_busy(rt: Option<&RunningTask>) -> bool {
+        match rt {
+            None => false,
+            Some(t) => !t.finishing.load(Ordering::SeqCst),
         }
     }
 }
@@ -2962,6 +3001,9 @@ struct TaskShared {
     info_root: PathBuf,
     cfg: TiangongConfig,
     cancel: Arc<AtomicBool>,
+    /// BUG-20261231-021: 终态收口旗标（与 running 槽 RunningTask.finishing
+    /// 同源）；置位后任务只差终态写盘。
+    finishing: Arc<AtomicBool>,
     /// 任务态唯一内存真相源；磁盘保存 = 它的快照（模块头纪律）。
     meta: AsyncMutex<TiangongMeta>,
     /// 运行留痕（每步操作记录；best-effort——审计面不绑架可用性）。
@@ -3044,6 +3086,9 @@ async fn set_phase(shared: &Arc<TaskShared>, phase: TaskPhase) {
 /// status，续跑按 phase 重入）。budget_parked/paused 不进 history
 /// （history 记「一次成功生成」；停车窗口在下次 done 时合并入账）。
 async fn finish_by_stop(shared: &Arc<TaskShared>, stop: StopReason) {
+    // BUG-20261231-021: 收口置位（终态写盘前的最后阶段标记；槽消费方
+    // 据此放行接缝期请求）。
+    shared.finishing.store(true, Ordering::SeqCst);
     let status = match &stop {
         StopReason::Pause => TaskStatus::Paused,
         StopReason::Cancelled => TaskStatus::Cancelled,
@@ -3066,6 +3111,20 @@ async fn finish_by_stop(shared: &Arc<TaskShared>, stop: StopReason) {
             StopReason::Stalled(r) => Some(r.clone()),
             _ => None,
         };
+        // BUG-20261231-021: 停车补 history 账（条目 outcome 契约五态，此前
+        // 只在 done 追加——取消/失败/停车不留痕）。
+        let h_version = meta.version;
+        let h_mode = history_mode_for(meta.incremental.is_some()).to_string();
+        let h_done = meta.files.done.len();
+        let h_gap = meta.files.gap.len();
+        meta.history.push(HistoryEntry {
+            version: h_version,
+            mode: h_mode,
+            at: chrono::Utc::now().to_rfc3339(),
+            outcome: status.as_str().to_string(),
+            files_done: h_done,
+            gap: h_gap,
+        });
         if let Err(e) = meta.save(&shared.info_root) {
             shared.set_fail(format!("meta 落盘失败: {e}"));
         }
@@ -3116,6 +3175,7 @@ async fn run_task(
     pair: KnowledgePair,
     cfg: TiangongConfig,
     cancel: Arc<AtomicBool>,
+    finishing: Arc<AtomicBool>,
     resume: bool,
     incremental: Option<IncrementalState>,
 ) {
@@ -3155,6 +3215,7 @@ async fn run_task(
         info_root: info_root.clone(),
         cfg,
         cancel,
+        finishing,
         meta: AsyncMutex::new(TiangongMeta::fresh()),
         journal,
         window: AtomicUsize::new(0),
@@ -3648,6 +3709,8 @@ async fn run_task(
     }
 
     // ── done（版本 +1；history 追加；增量状态收口；计划 §三/§四）─────────
+    // BUG-20261231-021: 收口置位先于终态写盘。
+    shared.finishing.store(true, Ordering::SeqCst);
     let (version, done_n, gap_n, done_mode) = {
         let mut meta = shared.meta.lock().await;
         meta.version += 1;
