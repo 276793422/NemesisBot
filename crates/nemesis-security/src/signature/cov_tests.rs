@@ -210,6 +210,8 @@ fn revoke_loud_setup(
             move || LogSink38(buf.clone())
         })
         .finish();
+    // (BUG-20270101-006) 先装保活 dispatcher，见 test_capture_sync 文档。
+    crate::test_capture_sync::ensure_interest_keepalive();
     let guard = tracing::subscriber::set_default(subscriber);
     // (BUG-20261115-027) set_default 不重建 interest 缓存：本进程曾在无
     // subscriber 线程首评过 callsite 时全表缓存 NEVER，set_default 无法
@@ -291,6 +293,8 @@ fn test_trust_store_corrupt_file_load_warns_loudly() {
     let sink = LogSinkW26(buf.clone());
     // 守卫必须由测试体持有：thread-local set_default 生命周期 = guard
     // 存活期（首版 harness 实测教训，见 revoke_loud_setup 注释）。
+    // (BUG-20270101-006) 先装保活 dispatcher，见 test_capture_sync 文档。
+    crate::test_capture_sync::ensure_interest_keepalive();
     let guard = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)

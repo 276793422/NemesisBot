@@ -606,6 +606,10 @@ fn capture_logs_to_buf() -> (
         .with_ansi(false)
         .with_writer(move || SharedBuf(writer_buf.clone()))
         .finish();
+    // (BUG-20270101-006) 先装保活 dispatcher：下面的全表重建只救得回已注册
+    // callsite，窗口内才被未持闸邻居（cov_tests::auto_update_starts_and_stops
+    // 等）首注册的停止臂照样被定格 NEVER 吞掉（见 test_capture_sync 文档）。
+    crate::test_capture_sync::ensure_interest_keepalive();
     let guard = tracing::subscriber::set_default(subscriber);
     // (BUG-20261115-027) set_default 不重建 interest 缓存：本进程曾在无
     // subscriber 线程首评过 callsite 时全表缓存 NEVER，emit 被宏层短路

@@ -240,7 +240,9 @@ fn definition_record_matches_subject_text_shape() {
 // WARN 捕获（自制最小 Subscriber 收事件文本进共享缓冲，形态抄
 // nemesis-agent test_support::capture_logs_to_buf；不引 tracing-subscriber
 // dev-dep——Cargo.toml/Cargo.lock 零变更）。set_default 是 thread-local，
-// 并行测试互不污染。
+// 收事件互不串；但 interest 缓存是进程级单值，本捕获不持闸——靠
+// `capture()` 内先装的保活 dispatcher 保证 callsite 不被无 subscriber
+// 线程首评定格 NEVER（BUG-20270101-006，见 test_capture_sync 文档）。
 mod warn_capture {
     use std::sync::{Arc, Mutex};
 
@@ -282,7 +284,9 @@ mod warn_capture {
     }
 
     /// thread-local 装捕获 subscriber；返回 (guard, 缓冲)，guard 持有至断言完。
+    /// (BUG-20270101-006) 先装保活 dispatcher，见 test_capture_sync 文档。
     pub fn capture() -> (tracing::subscriber::DefaultGuard, Arc<Mutex<Vec<String>>>) {
+        crate::test_capture_sync::ensure_interest_keepalive();
         let buf = Arc::new(Mutex::new(Vec::new()));
         let guard = tracing::subscriber::set_default(EventText(buf.clone()));
         (guard, buf)
