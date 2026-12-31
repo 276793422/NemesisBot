@@ -9249,6 +9249,57 @@ fn restore_seeds_known_peers_as_offline() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// BUG-20270101-001 回归锁：remove_node 必须同刻落盘 state.toml——
+/// 否则移除后 broadcast_interval 窗口内进程重启，残留条目被
+/// restore_discovered_from_state 种回 Offline、G2 探针（Offline 前
+/// 12 tick 全探）翻 Online，用户显式移除被静默撤销（removed_peers
+/// 黑名单纯内存，进程重启形态救不了）。
+#[test]
+fn remove_node_syncs_state_toml_no_restart_revival() {
+    let mut cluster = Cluster::new(make_config());
+    let dir = std::env::temp_dir().join(format!("nemesis-remove-sync-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("state.toml");
+    cluster.dynamic_state_path = state_path.clone();
+
+    // 发现节点 + 模拟上一轮 sync tick 已落盘。
+    assert!(cluster.handle_discovered_node(
+        "node-x",
+        "x",
+        vec!["10.0.0.1".into()],
+        21949,
+        "worker",
+        "dev",
+        vec![],
+        vec![],
+        "agent",
+    ));
+    cluster.sync_to_disk().unwrap();
+    let before = crate::cluster_config::load_dynamic_state(&state_path).unwrap();
+    assert!(before.discovered.iter().any(|p| p.id == "node-x"));
+
+    // 用户显式移除 → state.toml 同刻清掉（不等下一个 sync tick）。
+    assert!(cluster.remove_node("node-x"));
+    let after = crate::cluster_config::load_dynamic_state(&state_path).unwrap();
+    assert!(
+        !after.discovered.iter().any(|p| p.id == "node-x"),
+        "移除后 state.toml 不得残留已删节点（重启回读会复活）"
+    );
+
+    // 端到端闭合：进程重启形态（新实例 + 黑名单空集）回读不得种回。
+    let mut fresh = Cluster::new(make_config());
+    fresh.dynamic_state_path = state_path.clone();
+    assert_eq!(
+        fresh.restore_discovered_from_state(),
+        0,
+        "已移除节点不得被回读复活"
+    );
+    assert!(fresh.get_node_info("node-x").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn restore_skips_self_banned_existing_and_unusable() {
     let mut cluster = Cluster::new(make_config()); // node_id = local-node-001

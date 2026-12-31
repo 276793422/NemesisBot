@@ -175,14 +175,20 @@ impl Cluster {
             self.removed_peers.write().insert(node_id.to_string());
             crate::logger::log_discovery("removed", "", Some(node_id));
         }
-        // Persist deletion to peers.toml so the node does not reappear after
-        // restart. `remove_peer_from_file` is idempotent, so calling it even
-        // when nothing was removed from the registry is safe — but we always
-        // call it to cover the case where the file has a stale entry that the
-        // registry already forgot about. The in-memory blacklist above
-        // prevents UDP from immediately re-adding the node this session; it
-        // clears on restart, allowing re-discovery (matching the "until
-        // re-discovered" semantics).
+        // Persist deletion to peers.toml AND state.toml so the node does
+        // not reappear after restart. `remove_peer_from_file` is idempotent,
+        // so calling it even when nothing was removed from the registry is
+        // safe — but we always call it to cover the case where the file has
+        // a stale entry that the registry already forgot about. The
+        // in-memory blacklist above prevents UDP from immediately re-adding
+        // the node this session; it clears on restart, allowing
+        // re-discovery (matching the "until re-discovered" semantics).
+        //
+        // state.toml 必须同刻落盘（BUG-20270101-001）：removed_peers 黑名单
+        // 纯内存、进程重启后恒空集，回读侧「用户显式移除的节点不复活」检查
+        // 空转——残留条目会被 restore_discovered_from_state 种回 Offline，
+        // G2 探针（Offline 前 12 tick 全探）把活节点翻 Online，移除被静默
+        // 撤销。与 cleanup_offline_nodes 同纪律。
         if let Err(e) =
             crate::cluster_config::remove_peer_from_file(&self.static_config_path, node_id)
         {
@@ -190,6 +196,13 @@ impl Cluster {
                 node_id = node_id,
                 error = %e,
                 "[Cluster] Failed to remove peer from peers.toml"
+            );
+        }
+        if removed && let Err(e) = self.sync_to_disk() {
+            tracing::warn!(
+                node_id = node_id,
+                error = %e,
+                "[Cluster] 节点移除后落盘 state.toml 失败（内存已清，重启可能回读复活）"
             );
         }
         removed
