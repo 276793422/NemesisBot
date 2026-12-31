@@ -435,6 +435,36 @@ impl Inbox {
         claimed
     }
 
+    /// 队首条件认领：谓词作用于队首条目，不过 = 队列**不动**返回 None。
+    /// BUG-20261231-014：Reject 模式轮尾 drain 要认领指令类队首（政策臂
+    /// 刻意排队「Reject 模式也排队不弹回」）而拒 User 类队首（弹回契约
+    /// 不变式）——无谓词版会把 User 头误放行，旧模式闸版会把指令头饿死。
+    /// mirror 语义与 [`Self::claim_next_turn_head`] 同源。
+    pub fn claim_next_turn_head_if(
+        &self,
+        session_key: &str,
+        pred: impl Fn(&QueuedMessage) -> bool,
+    ) -> Option<QueuedMessage> {
+        let mut all = self.queues.lock();
+        let claimable = all
+            .get(session_key)
+            .and_then(|q| q.next_turn.front())
+            .map(pred)
+            .unwrap_or(false);
+        if !claimable {
+            return None;
+        }
+        let claimed = all
+            .get_mut(session_key)
+            .and_then(|q| q.next_turn.pop_front());
+        if claimed.is_some()
+            && let Some(q) = all.get(session_key)
+        {
+            self.mirror_session_state(session_key, q);
+        }
+        claimed
+    }
+
     /// Peek whether a next-step message is pending (turn-escape-hatch check).
     pub fn has_next_step(&self, session_key: &str) -> bool {
         self.queues

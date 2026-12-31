@@ -700,9 +700,10 @@ impl AgentLoop {
         // 仅 Accept 路径 armed（judge_final_answer 的 Inject 臂）；工具批次
         // Stop / GiveUp / error / cancel 出口本字段恒 None，零副作用。
         if let Some(prompt) = st.pending_prompt_inject.clone() {
-            // Reject 模式无 next-turn drain（drain_next_turn_queue 只在
-            // Queue|Steer 跑）——enqueue 进去是死信（滞留 inbox 永不消费），
-            // 诚实跳过。
+            // Reject 模式：hook prompt 是 User 类形，队列认领谓词
+            //（claim_head_by_mode，BUG-20261231-014）拒认领 User 头（弹回
+            // 契约不变式）——enqueue 进去仍是死信（滞留 inbox 永不消费），
+            // 诚实跳过（指令类不受此限：政策臂排队 + drain 类谓词放行）。
             if self.concurrent_mode == ConcurrentMode::Reject {
                 warn!(
                     "[AgentLoop] prompt hook armed for session '{}' but concurrent mode is Reject \

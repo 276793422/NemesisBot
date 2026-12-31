@@ -1521,7 +1521,10 @@ impl AgentLoop {
             session_key
         );
         self.inbox.transfer_next_step_to_next_turn(session_key);
-        if let Some(head) = self.inbox.claim_next_turn_head(session_key) {
+        // BUG-20261231-014：认领与 drain 同族统一（claim_head_by_mode 类
+        // 谓词）。Reject 下指令类队首照常认领（补偿路径与正路同权），
+        // User 头拒认领（破防守卫）；Queue/Steer 行为零变化。
+        if let Some(head) = self.claim_head_by_mode(session_key) {
             let mut inbound = head.msg.clone();
             inbound.session_key = session_key.to_string();
             if let Err(e) = tx.try_send(inbound) {
@@ -1853,6 +1856,23 @@ impl AgentLoop {
     /// 维护/派发尾巴 release_session 后永久滞留 next_turn——直到下一条
     /// 新消息到来才被捎带排空（相对新消息顺序失真），无新消息则永不处理
     /// （真实模型 /compact 观察中滞留 >20 分钟）。提取为共享方法三处接线。
+    /// BUG-20261231-014：模式×类认领谓词（drain 与 kick 单一真相源）。
+    /// Queue/Steer 恒真（认领行为零变化）；Reject 放行非 User 类——指令类
+    /// 政策臂「Reject 模式也排队不弹回」承诺排队必可消费；User 头拒认领
+    /// （弹回契约不变式；正常不可达态，破防守卫）。
+    fn mode_claimable(&self, class: &nemesis_types::channel::MsgClass) -> bool {
+        match self.concurrent_mode {
+            ConcurrentMode::Queue | ConcurrentMode::Steer => true,
+            ConcurrentMode::Reject => !matches!(class, nemesis_types::channel::MsgClass::User),
+        }
+    }
+
+    /// 队首按模式谓词认领（[`Self::mode_claimable`] × inbox 条件认领）。
+    fn claim_head_by_mode(&self, session_key: &str) -> Option<crate::inbox::QueuedMessage> {
+        self.inbox
+            .claim_next_turn_head_if(session_key, |m| self.mode_claimable(&m.msg.msg_class))
+    }
+
     pub(crate) async fn drain_next_turn_queue(&self, session_key: &str) {
         self.inbox.transfer_next_step_to_next_turn(session_key);
         // 通告收口 drain（2026-11-21 幻影通告根治）：busy 期间 stash 的
@@ -1860,8 +1880,8 @@ impl AgentLoop {
         // turn 尾在此合成一条合并通告消息走重注入链（与队首 claim 同机理
         // ——release 已先行，泵按正常闸门重新准入：空闲 = 通知条形态通告
         // 轮；竞态再入 busy = 通告闸 re-stash + orphan kick 兜底，无滞留
-        // 无丢失）。模式无关：Reject 无队列 drain，但通告轮不是排队用户
-        // 消息，照常合成。
+        // 无丢失）。模式无关：通告轮不是排队用户消息，照常合成（队列头
+        // 部认领的类谓词见 claim_head_by_mode，BUG-20261231-014）。
         if let Some(merged) = self.inbox.drain_notices_merged(session_key) {
             info!(
                 session_key = %session_key,
@@ -1870,108 +1890,113 @@ impl AgentLoop {
             );
             self.synthesize_notice_turn(session_key, merged).await;
         }
-        if matches!(
-            self.concurrent_mode,
-            ConcurrentMode::Queue | ConcurrentMode::Steer
-        ) {
-            if let Some(head) = self.inbox.claim_next_turn_head(session_key) {
-                info!(
-                    "[AgentLoop] processing queued next-turn message: session_key={}, len={}",
-                    session_key,
-                    head.msg.content.len()
-                );
-                // REVIEW FIX: re-inject the queued head into the
-                // agent's own inbound mpsc (the same one `run_bus_*`
-                // consumes) instead of recursing inline. The normal consumer
-                // then applies the SAME post-processing as any other message:
-                // [rpc:{cid}] correlation prefix, sent_in_round check+clear,
-                // error → "Error processing message" + capture flush, and
-                // meta.model. The previous inline recursion published the
-                // reply raw — an rpc-channel queued reply lost its prefix
-                // (RPCChannel::send drops unprefixed replies) and a FAILED
-                // queued turn produced no user-visible output at all.
-                // (full review): the queued message wraps the ORIGINAL
-                // InboundMessage whole (round-5), so replaying is a clone
-                // with only the session_key normalized to this queue's key.
-                //
-                // NOT bus.publish_inbound (broadcast): that would re-match
-                // workflow message-triggers for an already-matched message
-                // (double firing). The agent's private mpsc has no other
-                // subscriber.
-                //
-                // try_send (never a blocking await on a full channel from
-                // inside the sole consumer task): capacity 1024 vs inbox cap
-                // 8/session makes a full channel unreachable in practice; on
-                // the theoretical overflow the message is logged and dropped
-                // rather than deadlocking the loop.
-                let mut inbound = head.msg.clone();
-                inbound.session_key = session_key.to_string();
-                let reinject = self.reinject_tx.read().clone();
-                match reinject {
-                    Some(tx) => {
-                        if let Err(e) = tx.try_send(inbound) {
-                            // No consumer (standalone/tests without run_bus)
-                            // or channel full — surface loudly either way.
-                            warn!(
-                                "[AgentLoop] failed to re-inject queued message (session_key={}, err={}) — message dropped",
-                                session_key, e
-                            );
-                        }
-                    }
-                    None => {
-                        // Standalone mode / tests without the mpsc wired:
-                        // process inline as before so the message is not
-                        // silently lost, with the error path at least
-                        // converted to a user-visible reply.
+        // BUG-20261231-014：队首认领从「Queue|Steer 模式闸」改为类谓词认领
+        // （claim_head_by_mode）。旧闸是 2026-09-23 monolith 遗留（彼时
+        // Reject 弹回一切、队列只服务 Queue/Steer）；2026-11-21 msg_class
+        // 政策臂却在 Reject 模式把指令类刻意排队（「Reject 模式也排队不
+        // 弹回」）——闸与政策矛盾：busy 期间入队的指令（cron tick/goals/
+        // WAL/看板本地派发）轮尾永不认领成死信，且 has_pending_cron_job
+        // 见滞留 tick 会合闸掉后续同 job tick（双重丢失）。Reject 队列
+        // 不变式只会有指令类（User 闸臂弹回、hook prompt 走 run_loop 诚实
+        // 跳过臂），User 头 = 破防拒认领；Queue/Steer 谓词恒真 = 行为零
+        // 变化。kick_orphaned_queue_if_idle 同族统一走谓词。
+        if let Some(head) = self.claim_head_by_mode(session_key) {
+            info!(
+                "[AgentLoop] processing queued next-turn message: session_key={}, len={}",
+                session_key,
+                head.msg.content.len()
+            );
+            // REVIEW FIX: re-inject the queued head into the
+            // agent's own inbound mpsc (the same one `run_bus_*`
+            // consumes) instead of recursing inline. The normal consumer
+            // then applies the SAME post-processing as any other message:
+            // [rpc:{cid}] correlation prefix, sent_in_round check+clear,
+            // error → "Error processing message" + capture flush, and
+            // meta.model. The previous inline recursion published the
+            // reply raw — an rpc-channel queued reply lost its prefix
+            // (RPCChannel::send drops unprefixed replies) and a FAILED
+            // queued turn produced no user-visible output at all.
+            // (full review): the queued message wraps the ORIGINAL
+            // InboundMessage whole (round-5), so replaying is a clone
+            // with only the session_key normalized to this queue's key.
+            //
+            // NOT bus.publish_inbound (broadcast): that would re-match
+            // workflow message-triggers for an already-matched message
+            // (double firing). The agent's private mpsc has no other
+            // subscriber.
+            //
+            // try_send (never a blocking await on a full channel from
+            // inside the sole consumer task): capacity 1024 vs inbox cap
+            // 8/session makes a full channel unreachable in practice; on
+            // the theoretical overflow the message is logged and dropped
+            // rather than deadlocking the loop.
+            let mut inbound = head.msg.clone();
+            inbound.session_key = session_key.to_string();
+            let reinject = self.reinject_tx.read().clone();
+            match reinject {
+                Some(tx) => {
+                    if let Err(e) = tx.try_send(inbound) {
+                        // No consumer (standalone/tests without run_bus)
+                        // or channel full — surface loudly either way.
                         warn!(
-                            "[AgentLoop] reinject_tx not set — processing queued message inline (post-processing skipped), session_key={}",
-                            session_key
+                            "[AgentLoop] failed to re-inject queued message (session_key={}, err={}) — message dropped",
+                            session_key, e
                         );
-                        let fut = Box::pin(self.process_inbound_message(&inbound));
-                        let (_id2, resp2, err2, occ2) = fut.await;
-                        let content = match err2 {
-                            Some(e) => format!("Error processing message: {}", e),
-                            None => resp2,
+                    }
+                }
+                None => {
+                    // Standalone mode / tests without the mpsc wired:
+                    // process inline as before so the message is not
+                    // silently lost, with the error path at least
+                    // converted to a user-visible reply.
+                    warn!(
+                        "[AgentLoop] reinject_tx not set — processing queued message inline (post-processing skipped), session_key={}",
+                        session_key
+                    );
+                    let fut = Box::pin(self.process_inbound_message(&inbound));
+                    let (_id2, resp2, err2, occ2) = fut.await;
+                    let content = match err2 {
+                        Some(e) => format!("Error processing message: {}", e),
+                        None => resp2,
+                    };
+                    if !content.is_empty()
+                        && let Some(ref tx) = self.outbound_tx
+                    {
+                        let outbound = nemesis_types::channel::OutboundMessage {
+                            channel: head.msg.channel.clone(),
+                            chat_id: head.msg.chat_id.clone(),
+                            content,
+                            message_type: String::new(),
+                            meta: nemesis_types::channel::OutboundMeta {
+                                model: None,
+                                session_key: Some(session_key.to_string()),
+                                source_node: None,
+                                task_id: None,
+                                note_kind: None,
+                                sync_via: None,
+                                // 队列重处理 = 终局形态（排队消息都是普通
+                                // 任务文本，重处理时 busy 忽略类 slash 已
+                                // 被 Immediate 短路不排队）→ false。legacy
+                                // 直调方生产不实例化（tests / 排队 inline
+                                // 回退），泵路径经 finish_message 打标。
+                                receipt: false,
+                                // 闸门重分类的帧占行真相随行（行号锚漂移
+                                // 根修）：落盘回执 Some(true)、瞬态回执
+                                // Some(false)、终局回复 None（旧规则）。
+                                occupies: occ2,
+                            },
                         };
-                        if !content.is_empty()
-                            && let Some(ref tx) = self.outbound_tx
-                        {
-                            let outbound = nemesis_types::channel::OutboundMessage {
-                                channel: head.msg.channel.clone(),
-                                chat_id: head.msg.chat_id.clone(),
-                                content,
-                                message_type: String::new(),
-                                meta: nemesis_types::channel::OutboundMeta {
-                                    model: None,
-                                    session_key: Some(session_key.to_string()),
-                                    source_node: None,
-                                    task_id: None,
-                                    note_kind: None,
-                                    sync_via: None,
-                                    // 队列重处理 = 终局形态（排队消息都是普通
-                                    // 任务文本，重处理时 busy 忽略类 slash 已
-                                    // 被 Immediate 短路不排队）→ false。legacy
-                                    // 直调方生产不实例化（tests / 排队 inline
-                                    // 回退），泵路径经 finish_message 打标。
-                                    receipt: false,
-                                    // 闸门重分类的帧占行真相随行（行号锚漂移
-                                    // 根修）：落盘回执 Some(true)、瞬态回执
-                                    // Some(false)、终局回复 None（旧规则）。
-                                    occupies: occ2,
-                                },
-                            };
-                            let _ = tx.send(outbound).await;
-                        }
+                        let _ = tx.send(outbound).await;
                     }
                 }
             }
-            // Drop empty queues (housekeeping; keeps the map bounded).
-            // 通告感知（2026-11-21）：stash 非空不 clear——清了=刚 stash 的
-            // 通告静默丢失（本 fn 与 gate stash 并行，清空窗口内新 stash
-            // 真实可能）。
-            if self.inbox.pending(session_key) == (0, 0) && !self.inbox.has_notices(session_key) {
-                self.inbox.clear(session_key);
-            }
+        }
+        // Drop empty queues (housekeeping; keeps the map bounded).
+        // 通告感知（2026-11-21）：stash 非空不 clear——清了=刚 stash 的
+        // 通告静默丢失（本 fn 与 gate stash 并行，清空窗口内新 stash
+        // 真实可能）。BUG-20261231-014 起无条件跑（Reject 认领臂同享）。
+        if self.inbox.pending(session_key) == (0, 0) && !self.inbox.has_notices(session_key) {
+            self.inbox.clear(session_key);
         }
     }
 

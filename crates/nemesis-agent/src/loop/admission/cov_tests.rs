@@ -551,7 +551,11 @@ async fn busy_race_orphan_kick_reinjects_parked_head() {
         }
     }
 
-    let al = AgentLoop::new(Box::new(UnusedLlmProvider), test_config());
+    let mut al = AgentLoop::new(Box::new(UnusedLlmProvider), test_config());
+    // 用户消息入队 + kick 的竞态孤儿场景生产只可达于 Queue/Steer（User 臂
+    // 在 Reject 弹回不入队——弹回契约；BUG-20261231-014 类谓词后模式显式
+    // 钉 Queue，不再依赖 standalone 构造默认的偶然值）。
+    al.concurrent_mode = ConcurrentMode::Queue;
     let (rein_tx, mut rein_rx) = tokio::sync::mpsc::channel(4);
     al.set_reinject_tx(rein_tx);
     let key = "agent:main:session:covkick";
@@ -931,8 +935,8 @@ async fn notice_busy_race_orphan_kick_reinjects_merged() {
 
 /// turn 收口通告 drain：busy 末段（最后一个 claim 边界之后）到达的 stash
 /// 残留 → drain_next_turn_queue 合成一条合并通告轮经 reinject 回流；
-/// 多条合并为一条（count/路由=最后一条来源）；模式无关（Reject 无队列
-/// drain 也合成）；与队列头部 drain 互不吞并。
+/// 多条合并为一条（count/路由=最后一条来源）；模式无关（通告 stash 与
+/// 队列认领分治，BUG-20261231-014 后亦然）；与队列头部 drain 互不吞并。
 #[tokio::test]
 async fn turn_end_drain_synthesizes_merged_notice_turn() {
     struct UnusedLlmProvider;
@@ -976,8 +980,8 @@ async fn turn_end_drain_synthesizes_merged_notice_turn() {
     );
     al.drain_next_turn_queue(key).await;
 
-    // 合并成一条合成通告轮（Reject 模式无队列头部 drain，恰验证通告轮
-    // 独立于模式）。
+    // 合并成一条合成通告轮（本测试队列无条目、通告 stash 独立于队列认领
+    // 类谓词——BUG-20261231-014 后通告轮合成仍模式无关）。
     let reinjected = tokio::time::timeout(std::time::Duration::from_secs(2), rein_rx.recv())
         .await
         .expect("turn-end drain must synthesize the notice turn")
@@ -1001,6 +1005,91 @@ async fn turn_end_drain_synthesizes_merged_notice_turn() {
         rein_rx.try_recv().is_err(),
         "两条通告只合成一条（不逐条物化——逐条=幻影复发）"
     );
+}
+
+/// BUG-20261231-014（R7001）：Reject 模式指令排队饿死。drain 的队首认领闸
+/// 「Queue|Steer 才认领」（2026-09-23 monolith 遗留，彼时 Reject 弹回一切、
+/// 队列只服务 Queue/Steer）与 2026-11-21 msg_class 政策臂「指令 Reject
+/// 模式也排队不弹回」矛盾：busy 期间入队的指令类（CronTick/goals/WAL/
+/// 看板本地派发）轮尾永不认领成死信；连锁：has_pending_cron_job 见滞留
+/// tick，busy 期间后续同 job tick 被合闸丢弃（双重丢失）。同目的补偿路径
+/// kick_orphaned_queue_if_idle 认领无闸——两同族路径不一致即闸为异常。
+/// 修复 = 认领带类谓词：Reject 放行非 User 类（队列不变式：Reject 下
+/// User 恒弹回不入队，User 头 = 破防守卫）；Queue/Steer 恒真零变化。
+#[tokio::test]
+async fn reject_mode_drain_claims_instruction_head() {
+    struct UnusedLlmProvider;
+    #[async_trait]
+    impl LlmProvider for UnusedLlmProvider {
+        async fn chat(
+            &self,
+            _model: &str,
+            _messages: Vec<LlmMessage>,
+            _options: Option<crate::types::ChatOptions>,
+            _tools: Vec<crate::types::ToolDefinition>,
+        ) -> Result<LlmResponse, String> {
+            panic!("drain 认领路径不得触碰 LLM（重注入走泵重新准入）");
+        }
+    }
+
+    let mut al = AgentLoop::new(Box::new(UnusedLlmProvider), test_config());
+    al.concurrent_mode = ConcurrentMode::Reject;
+    let (rein_tx, mut rein_rx) = tokio::sync::mpsc::channel(4);
+    al.set_reinject_tx(rein_tx);
+    let key = "agent:main:session:rejdrain";
+
+    // ① 指令类队首（busy 闸政策臂入队的 CronTick 形态）→ drain 必须认领
+    //    重注入（政策承诺「Reject 模式也排队不弹回」= 排队必可消费）。
+    let tick = cron_tick("job-rejdrain", key, "每日站会 tick");
+    let queued = crate::inbox::QueuedMessage {
+        msg: tick,
+        timestamp: chrono::Local::now().to_rfc3339(),
+        priority: crate::inbox::MessagePriority::Normal,
+    };
+    assert!(matches!(
+        al.inbox.enqueue_for_mode(key, queued, false),
+        crate::inbox::EnqueueOutcome::QueuedForNextTurn
+    ));
+    al.drain_next_turn_queue(key).await;
+
+    let reinjected = tokio::time::timeout(std::time::Duration::from_secs(2), rein_rx.recv())
+        .await
+        .expect("Reject 模式 drain 必须认领指令类队首（BUG-20261231-014）")
+        .expect("channel open");
+    assert_eq!(reinjected.session_key, key);
+    assert!(
+        matches!(
+            &reinjected.msg_class,
+            nemesis_types::channel::MsgClass::Instruction(
+                nemesis_types::channel::InstructionKind::CronTick
+            )
+        ),
+        "重注入保持指令类（class 随行），实际 {:?}",
+        reinjected.msg_class
+    );
+    assert_eq!(
+        reinjected.metadata.get("cron_job_id").map(String::as_str),
+        Some("job-rejdrain")
+    );
+    assert_eq!(al.inbox.pending(key), (0, 0), "认领后队列清空");
+
+    // ② 破防守卫：User 类队首在 Reject 下不认领（弹回契约不变式）。
+    //    生产不可达态（busy 闸 User 臂弹回、hook prompt 走诚实跳过臂），
+    //    直构 inbox 验谓词方向。
+    let user_head = crate::inbox::QueuedMessage {
+        msg: f2_msg("不该被认领的用户消息", key),
+        timestamp: chrono::Local::now().to_rfc3339(),
+        priority: crate::inbox::MessagePriority::Normal,
+    };
+    let _ = al.inbox.enqueue_for_mode(key, user_head, false);
+    al.drain_next_turn_queue(key).await;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), rein_rx.recv())
+            .await
+            .is_err(),
+        "User 类队首在 Reject 模式不得被 drain 认领（弹回契约）"
+    );
+    assert_eq!(al.inbox.pending(key), (1, 0), "User 头原队保持");
 }
 
 // —— C1 绊线 + estop×class 兼容锁（msg_class 单轨 §10-9/§11，2026-11-21）——
