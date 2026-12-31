@@ -2,8 +2,10 @@
 //!
 //! POSTs `{"cmd":"shutdown"}` to the gateway's internal endpoint
 //! (`/api/internal`), which drives the same graceful-shutdown path as
-//! Ctrl+C. The gateway's web port and auth token are read from the
-//! local `config.json`.
+//! Ctrl+C. Target port = gateway state file（`real_port` 唯一真相源,
+//! BUG-20261231-009）——config 端口臂整臂移除（端口走查换口后 config 口 =
+//! 错误目标）；state 缺席/不健康 = 诚实报错不发送。auth token 从
+//! config.json 读取。
 
 use crate::common;
 use anyhow::Result;
@@ -41,38 +43,68 @@ pub fn run(local: bool) -> Result<()> {
     // （gateway 经 InternalCommand mpsc 走 Ctrl+C 同源的优雅停机），鉴权用
     // config.json 的 channels.web.auth_token（未配置则不发 header——服务端
     // 空 token 可过的既有约定不变）。
-    if let Ok(data) = nemesis_utils::fsutil::read_config_string(common::config_path(&home))
-        && let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&data)
-    {
-        let token = cfg
-            .pointer("/channels/web/auth_token")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        match resolve_shutdown_port(&cfg) {
-            Ok(port) => match post_internal_shutdown(port, &token) {
-                Ok(200) => {
-                    println!("  Shutdown requested via HTTP API (/api/internal).");
-                    let _ = nemesis_utils::fsutil::remove_file_resilient(&signal_path);
-                    return Ok(());
+
+    // BUG-20261231-009：停机目标只认 gateway state file（real_port 唯一
+    // 真相源）。config 端口被占走查换口后 config 口 = 无关进程/他实例，
+    // 停机 POST（含 X-Auth-Token）会打到错误目标（实测双 home 复现：homeA
+    // 的 shutdown 杀掉 homeB 的网关、己方网关存活且打印成功）；且自家网关
+    // 已停（优雅退出删 state）+ 他实例占 config 口时同样误杀——「config 口
+    // = 网关位置」前提已被端口走查结构性打破，config 臂整臂移除（estop/
+    // dashboard/selfupdate/vm/ziwei 全家族同源 state file，无一回落
+    // config）。state 缺席/损坏/web_port 越域/健康预检失败 = 诚实报错不
+    // 发送。token 仍取 config.json（凭据真相源不变）。
+    let token = nemesis_utils::fsutil::read_config_string(common::config_path(&home))
+        .ok()
+        .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())
+        .and_then(|cfg| {
+            cfg.pointer("/channels/web/auth_token")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_default();
+    let state_path = nemesis_path::resolve_gateway_state_path_in_workspace(
+        &crate::common::workspace_path(&home),
+    );
+    match crate::commands::dashboard::read_gateway_state_or_err(&state_path) {
+        Ok(info) if info.web_port > 0 && info.web_port <= 65535 => {
+            // health 预检：凭据头只发给健康网关端点，state 陈旧（网关已死
+            // /换口重启）不盲发。
+            if health_probe_sync(&info.web_host, info.web_port as u16) {
+                match post_internal_shutdown(info.web_port as u16, &token) {
+                    Ok(200) => {
+                        println!("  Shutdown requested via HTTP API (/api/internal).");
+                        let _ = nemesis_utils::fsutil::remove_file_resilient(&signal_path);
+                        return Ok(());
+                    }
+                    Ok(401) => {
+                        println!("  Gateway rejected shutdown (HTTP 401): auth_token mismatch.");
+                    }
+                    Ok(status) => {
+                        println!("  Gateway responded with status: {}", status);
+                    }
+                    Err(err) => {
+                        println!(
+                            "  Gateway HTTP API not reachable at port {}: {}",
+                            info.web_port, err
+                        );
+                    }
                 }
-                Ok(401) => {
-                    // Token 配置不一致：gateway 的 web.auth_token 与本地 config
-                    // 不匹配。如实提示，与原实现一致地继续走收尾提示。
-                    println!("  Gateway rejected shutdown (HTTP 401): auth_token mismatch.");
-                }
-                Ok(status) => {
-                    println!("  Gateway responded with status: {}", status);
-                }
-                Err(err) => {
-                    println!("  Gateway HTTP API not reachable at port {}: {}", port, err);
-                }
-            },
-            // (BUG-20261122-009) 越域/非法 = 诚实跳过 HTTP 臂：gateway 同配置
-            // 根本起不来（装配侧同字段 loud 拒绝），打任何端口都无意义。
-            Err(reason) => {
-                println!("  HTTP shutdown arm skipped: {reason}");
+            } else {
+                println!(
+                    "  State file port {}:{} health check failed (gateway stopped or port stale), not sending shutdown.",
+                    info.web_host, info.web_port
+                );
             }
+        }
+        Ok(_) => {
+            println!(
+                "  Gateway state file has no usable web_port (placeholder or corrupt), not sending shutdown."
+            );
+        }
+        Err(reason) => {
+            println!(
+                "  No usable gateway state ({reason}); cannot locate gateway, not sending shutdown."
+            );
         }
     }
 
@@ -83,45 +115,29 @@ pub fn run(local: bool) -> Result<()> {
     Ok(())
 }
 
-/// config → 停机目标端口（真相源 [`nemesis_config::config_port_to_u16`]）。
-///
-/// (BUG-20261122-009) 旧形态 `as_u64().unwrap_or(8080)` + 裸 `port as u16`
-/// 是裸截断——config `channels.web.port: 70000` 静默回绕成 4464，POST
-/// /api/internal（含 X-Auth-Token 凭据头）打到回绕端口的无关本机服务。
-/// gateway 装配侧同字段早走 `config_port_to_u16` loud 拒绝
-///（commands/gateway/web_init.rs channels.web.port），本命令是该家族
-/// 横扫漏网站点（port_normalization_tests 钦定纪律）。语义：
-/// - 缺键 / null = 默认 8080（既有约定不变）；
-/// - 整数 / 字符串整数 = 归一（字符串形态与 gateway typed 侧
-///   `deserialize_flexible_i64` 兼容历史 CLI 写入的口径一致——raw 读侧
-///   若拒字符串会制造「gateway 跑着、shutdown 拒发」的口径分裂）；
-/// - 其余（负数 / 越域 / 非整数形态）= Err 诚实拒绝走 HTTP 臂；
-/// - env overlay 钉住的端口（`NEMESISBOT_CHANNELS_WEB_PORT`，BUG-20261206-085）
-///   最优先——gateway 按 env 端口监听时读 raw 文件端口，会把停机请求（含
-///   X-Auth-Token）打到文件端口上的无关本机服务；同走 `config_port_to_u16`
-///   值域闸，不可解析 = 不钉（与 io.rs overlay 一致，沿用文件值）。
-fn resolve_shutdown_port(cfg: &serde_json::Value) -> Result<u16, String> {
-    if let Some(port_i) = nemesis_config::env_web_port() {
-        return nemesis_config::config_port_to_u16(port_i, "channels.web.port")
-            .map_err(|e| e.to_string());
-    }
-    let raw = cfg
-        .get("channels")
-        .and_then(|c| c.get("web"))
-        .and_then(|w| w.get("port"));
-    let value = match raw {
-        None | Some(serde_json::Value::Null) => return Ok(8080),
-        Some(v) => v,
-    };
-    let Some(port_i) = value
-        .as_i64()
-        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
-    else {
-        return Err(format!(
-            "channels.web.port 值非法（{value}），gateway 同配置也无法启动"
-        ));
-    };
-    nemesis_config::config_port_to_u16(port_i, "channels.web.port").map_err(|e| e.to_string())
+/// BUG-20261231-009：state file 端口健康预检（estop `check_health` 同款
+/// 语义的 sync 形态——`run()` 签名同步，线程结构镜像
+/// [`post_internal_shutdown`]：独立线程 + 私有 runtime）。GET
+/// `/api/health` 3s 超时，2xx = 健康；任何失败（transport/非 2xx/panicked）
+/// = 不健康（调用方回落 config 臂）。
+fn health_probe_sync(host: &str, port: u16) -> bool {
+    let url = format!("http://{host}:{port}/api/health");
+    let handle = std::thread::spawn(move || -> Option<bool> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .ok()?;
+        rt.block_on(async move {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(3))
+                .build()
+                .ok()?;
+            let resp = client.get(&url).send().await.ok()?;
+            Some(resp.status().is_success())
+        })
+    });
+    handle.join().ok().flatten().unwrap_or(false)
 }
 
 /// Fire-and-forget POST `{ "cmd": "shutdown" }` to `/api/internal`.

@@ -28,40 +28,6 @@ fn test_shutdown_signal_cleanup() {
     assert!(!signal_path.exists());
 }
 
-// -------------------------------------------------------------------------
-// Port extraction from config (shutdown HTTP fallback)
-// -------------------------------------------------------------------------
-
-#[test]
-fn test_port_extraction_from_config() {
-    let cfg = serde_json::json!({
-        "channels": {
-            "web": {
-                "port": 49000
-            }
-        }
-    });
-    let port = cfg
-        .get("channels")
-        .and_then(|c| c.get("web"))
-        .and_then(|w| w.get("port"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(8080);
-    assert_eq!(port, 49000);
-}
-
-#[test]
-fn test_port_extraction_default() {
-    let cfg = serde_json::json!({});
-    let port = cfg
-        .get("channels")
-        .and_then(|c| c.get("web"))
-        .and_then(|w| w.get("port"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(8080);
-    assert_eq!(port, 8080);
-}
-
 #[test]
 fn test_shutdown_url_construction() {
     // (, quality-hardening goal 冲刺) Method 3 改打既有内部控制
@@ -88,20 +54,20 @@ fn test_config_path_for_shutdown() {
 
 #[test]
 fn test_config_path_with_valid_config() {
+    // config 在 shutdown 侧的唯一消费 = auth_token（凭据真相源，
+    // BUG-20261231-009 后端口不再读 config）。
     let tmp = TempDir::new().unwrap();
     let cfg_path = tmp.path().join("config.json");
-    let cfg = serde_json::json!({"channels": {"web": {"port": 12345}}});
+    let cfg = serde_json::json!({"channels": {"web": {"auth_token": "tok-x"}}});
     std::fs::write(&cfg_path, serde_json::to_string(&cfg).unwrap()).unwrap();
 
     let data = std::fs::read_to_string(&cfg_path).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&data).unwrap();
-    let port = parsed
-        .get("channels")
-        .and_then(|c| c.get("web"))
-        .and_then(|w| w.get("port"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(8080);
-    assert_eq!(port, 12345);
+    let token = parsed
+        .pointer("/channels/web/auth_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    assert_eq!(token, "tok-x");
 }
 
 // -------------------------------------------------------------------------
@@ -160,6 +126,17 @@ mod run_arm {
 
     fn start_mock(
         status: &'static str,
+        body: &'static str,
+    ) -> (u16, std::sync::mpsc::Receiver<MockRecord>) {
+        start_mock_routed(status, status, body)
+    }
+
+    /// 路由型 mock：GET /api/health 回 `health_status`，其余请求回
+    /// `post_status`（BUG-20261231-009 state 臂：健康预检 2xx + POST 状态
+    /// 需要独立定性的组合面）。
+    fn start_mock_routed(
+        health_status: &'static str,
+        post_status: &'static str,
         body: &'static str,
     ) -> (u16, std::sync::mpsc::Receiver<MockRecord>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -222,9 +199,14 @@ mod run_arm {
                         Ok(n) => body_bytes.extend_from_slice(&chunk[..n]),
                     }
                 }
+                let chosen = if request_line.starts_with("GET /api/health ") {
+                    health_status
+                } else {
+                    post_status
+                };
                 let resp = format!(
                     "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {l}\r\n\r\n{b}",
-                    s = status,
+                    s = chosen,
                     l = body.len(),
                     b = body
                 );
@@ -265,29 +247,30 @@ mod run_arm {
         // 完全忽略：既不触发任何进程信号假成功，也不清理现场——命令照走
         // HTTP /api/internal 优雅停机臂。修复前该文件会把命令带进 taskkill
         // 假成功分支（报「sent」进程不停 + 删 PID 文件湮灭现场）。
+        // (BUG-20261231-009) HTTP 臂目标 = state file real_port。
         with_env_home(|home| {
             std::fs::create_dir_all(&home).unwrap();
             std::fs::write(home.join("gateway.pid"), "not-a-number\n").unwrap();
-            let (port, rx) = start_mock("200 OK", r#"{"status":"ok"}"#);
-            std::fs::write(
-                home.join("config.json"),
-                serde_json::json!({"channels": {"web": {"port": port}}}).to_string(),
-            )
-            .unwrap();
-            run(false).expect("PID 文件在场 → 忽略，走 HTTP 臂 + Ok");
+            let (mock_port, rx) = start_mock("200 OK", r#"{"status":"ok"}"#);
+            write_state_file(&home, mock_port as i64);
+            run(false).expect("PID 文件在场 → 忽略，state 臂 + Ok");
             assert!(
                 home.join("gateway.pid").exists(),
                 "死臂已移除：残留 PID 文件不得被读取方清理（现场保留）"
             );
             assert!(!home.join("shutdown.signal").exists());
-            let rec = rx
-                .recv_timeout(std::time::Duration::from_secs(2))
-                .expect("mock 必须收到请求");
-            assert!(
-                rec.request_line.starts_with("POST /api/internal "),
-                "PID 文件在场也必须走 HTTP 优雅停机臂，实际: {}",
-                rec.request_line
-            );
+            let mut saw_post = false;
+            for _ in 0..2 {
+                let rec = rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("mock 必须收到请求");
+                if rec.request_line.starts_with("POST /api/internal ") {
+                    saw_post = true;
+                } else {
+                    assert!(rec.request_line.starts_with("GET /api/health "));
+                }
+            }
+            assert!(saw_post, "PID 文件在场也必须走 HTTP 优雅停机臂");
         });
     }
 
@@ -309,14 +292,17 @@ mod run_arm {
 
     #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
     #[test]
-    fn run_http_shutdown_success_posts_internal_cmd_and_removes_signal_file() {
+    fn run_state_file_success_posts_internal_cmd_and_removes_signal_file() {
+        // (BUG-20261231-009) 停机主链：state file real_port 命中 → 预检 +
+        // POST /api/internal + 信号文件清理。token 仍从 config 读取。
         with_env_home(|home| {
             std::fs::create_dir_all(&home).unwrap();
-            let (port, rx) = start_mock("200 OK", r#"{"status":"ok"}"#);
+            let (mock_port, rx) = start_mock("200 OK", r#"{"status":"ok"}"#);
+            write_state_file(&home, mock_port as i64);
             std::fs::write(
                 home.join("config.json"),
                 serde_json::json!({
-                    "channels": {"web": {"port": port, "auth_token": "tok-abc"}}
+                    "channels": {"web": {"auth_token": "tok-abc"}}
                 })
                 .to_string(),
             )
@@ -326,137 +312,292 @@ mod run_arm {
                 !home.join("shutdown.signal").exists(),
                 "成功后信号文件应被清理"
             );
-            // 断言打到的是【新端点 + 正确形状】而非旧死臂。
-            let rec = rx
-                .recv_timeout(std::time::Duration::from_secs(2))
-                .expect("mock 必须收到请求");
-            assert!(
-                rec.request_line.starts_with("POST /api/internal "),
-                "必须 POST /api/internal，实际: {}",
-                rec.request_line
-            );
-            assert_eq!(
-                rec.auth_token.as_deref(),
-                Some("tok-abc"),
-                "config 配了 auth_token 就必须带上 X-Auth-Token"
-            );
-            assert!(
-                rec.body.contains("\"cmd\":\"shutdown\""),
-                "body 必须是 {{\"cmd\":\"shutdown\"}}，实际: {}",
-                rec.body
-            );
+            // 预检 GET + 停机 POST 两笔；断言 POST 端点与形状。
+            let mut saw_post = false;
+            for _ in 0..2 {
+                let rec = rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("mock 必须收到请求");
+                if rec.request_line.starts_with("POST /api/internal ") {
+                    saw_post = true;
+                    assert_eq!(
+                        rec.auth_token.as_deref(),
+                        Some("tok-abc"),
+                        "config 配了 auth_token 就必须带上 X-Auth-Token"
+                    );
+                    assert!(
+                        rec.body.contains("\"cmd\":\"shutdown\""),
+                        "body 必须是 {{\"cmd\":\"shutdown\"}}，实际: {}",
+                        rec.body
+                    );
+                } else {
+                    assert!(rec.request_line.starts_with("GET /api/health "));
+                }
+            }
+            assert!(saw_post, "必须 POST /api/internal 完成停机");
         });
     }
 
     #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
     #[test]
-    fn run_http_shutdown_missing_token_omits_header_still_succeeds() {
+    fn run_state_file_missing_token_omits_header_still_succeeds() {
         // token 缺失分支：config 未配 auth_token → 不发 X-Auth-Token 头
         // （服务端空 token 可过的既有约定），命令仍成功并清理信号文件。
+        // (BUG-20261231-009) 目标端口 = state file。
         with_env_home(|home| {
             std::fs::create_dir_all(&home).unwrap();
-            let (port, rx) = start_mock("200 OK", r#"{"status":"ok"}"#);
-            std::fs::write(
-                home.join("config.json"),
-                serde_json::json!({"channels": {"web": {"port": port}}}).to_string(),
-            )
-            .unwrap();
+            let (mock_port, rx) = start_mock("200 OK", r#"{"status":"ok"}"#);
+            write_state_file(&home, mock_port as i64);
             run(false).expect("无 token 配置 → 照常成功");
             assert!(!home.join("shutdown.signal").exists());
-            let rec = rx
-                .recv_timeout(std::time::Duration::from_secs(2))
-                .expect("mock 必须收到请求");
-            assert!(
-                rec.request_line.starts_with("POST /api/internal "),
-                "实际: {}",
-                rec.request_line
-            );
-            assert!(
-                rec.auth_token.is_none(),
-                "未配置 token 时绝不能发 X-Auth-Token，实际发了: {:?}",
-                rec.auth_token
-            );
+            let mut saw_post = false;
+            for _ in 0..2 {
+                let rec = rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("mock 必须收到请求");
+                if rec.request_line.starts_with("POST /api/internal ") {
+                    saw_post = true;
+                    assert!(
+                        rec.auth_token.is_none(),
+                        "未配置 token 时绝不能发 X-Auth-Token，实际发了: {:?}",
+                        rec.auth_token
+                    );
+                }
+            }
+            assert!(saw_post);
         });
     }
 
     #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
     #[test]
-    fn run_http_shutdown_non_2xx_keeps_signal_file() {
+    fn run_state_file_post_500_keeps_signal_file() {
+        // 预检 2xx 通过、POST 5xx：如实打印状态，不走清理路径。
         with_env_home(|home| {
             std::fs::create_dir_all(&home).unwrap();
-            let (port, rx) = start_mock("500 Internal Server Error", r#"{"err":"no"}"#);
-            std::fs::write(
-                home.join("config.json"),
-                serde_json::json!({"channels": {"web": {"port": port}}}).to_string(),
-            )
-            .unwrap();
-            run(false).expect("HTTP 500 → 打印状态 + Could not reach + Ok");
+            let (mock_port, rx) =
+                start_mock_routed("200 OK", "500 Internal Server Error", r#"{"err":"no"}"#);
+            write_state_file(&home, mock_port as i64);
+            run(false).expect("POST 500 → 打印状态 + Could not reach + Ok");
             assert!(
                 home.join("shutdown.signal").exists(),
                 "非 2xx 不清理信号文件"
             );
-            // 收到过请求（端点确实被打了，是网关侧拒绝/错误）。
-            let rec = rx
-                .recv_timeout(std::time::Duration::from_secs(2))
-                .expect("mock 必须收到请求");
-            assert!(rec.request_line.starts_with("POST /api/internal "));
+            let mut saw_post = false;
+            for _ in 0..2 {
+                let rec = rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("mock 必须收到请求");
+                if rec.request_line.starts_with("POST /api/internal ") {
+                    saw_post = true;
+                } else {
+                    assert!(rec.request_line.starts_with("GET /api/health "));
+                }
+            }
+            assert!(saw_post, "端点确实被打了（网关侧拒绝/错误）");
         });
     }
 
     #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
     #[test]
-    fn run_http_shutdown_unreachable_port_reports_not_reachable() {
+    fn run_state_file_post_401_reports_auth_mismatch_and_keeps_signal_file() {
+        // Ok(401) 臂：token 配置不一致时如实提示，且不走清理路径
+        //（signal 文件保留，供人工排查）。
         with_env_home(|home| {
             std::fs::create_dir_all(&home).unwrap();
-            let port = free_port();
-            std::fs::write(
-                home.join("config.json"),
-                serde_json::json!({"channels": {"web": {"port": port}}}).to_string(),
-            )
-            .unwrap();
-            run(false).expect("连接拒绝 → not reachable + Could not reach + Ok");
-            assert!(home.join("shutdown.signal").exists());
-        });
-    }
-
-    #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
-    #[test]
-    fn run_http_401_reports_auth_mismatch_and_keeps_signal_file() {
-        // （coverage-95 goal）Ok(401) 臂：token 配置不一致时如实提示，
-        // 且不走清理路径（signal 文件保留，供人工排查）。
-        with_env_home(|home| {
-            std::fs::create_dir_all(&home).unwrap();
-            let (port, rx) = start_mock("401 Unauthorized", r#"{"error":"unauthorized"}"#);
+            let (mock_port, rx) =
+                start_mock_routed("200 OK", "401 Unauthorized", r#"{"error":"unauthorized"}"#);
+            write_state_file(&home, mock_port as i64);
             std::fs::write(
                 home.join("config.json"),
                 serde_json::json!({
-                    "channels": {"web": {"port": port, "auth_token": "tok-mismatch"}}
+                    "channels": {"web": {"auth_token": "tok-mismatch"}}
                 })
                 .to_string(),
             )
             .unwrap();
-            run(false).expect("HTTP 401 → 打印 mismatch 提示 + Ok");
+            run(false).expect("POST 401 → 打印 mismatch 提示 + Ok");
             assert!(
                 home.join("shutdown.signal").exists(),
                 "401 不算送达 → signal 文件保留"
             );
-            let rec = rx
-                .recv_timeout(std::time::Duration::from_secs(2))
-                .expect("mock 必须收到请求");
-            assert_eq!(rec.auth_token.as_deref(), Some("tok-mismatch"));
+            let mut saw_post = false;
+            for _ in 0..2 {
+                let rec = rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("mock 必须收到请求");
+                if rec.request_line.starts_with("POST /api/internal ") {
+                    saw_post = true;
+                    assert_eq!(rec.auth_token.as_deref(), Some("tok-mismatch"));
+                }
+            }
+            assert!(saw_post);
         });
     }
 
     #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
     #[test]
-    fn run_corrupt_config_json_skips_http_block_and_keeps_signal() {
-        // config.json 存在但 JSON 损坏：serde 解析失败 → 跳过整个 HTTP 块
-        //（隐式 else 边），落到收尾提示；信号文件必须已落盘。
+    fn run_corrupt_config_json_token_empty_state_arm_still_stops_gateway() {
+        // config.json 损坏：只影响 token 读取（= 空 → 不发凭据头），不再
+        // 阻断停机——目标端口真相源是 state file（BUG-20261231-009），
+        // 网关照常收到停机。
         with_env_home(|home| {
             std::fs::create_dir_all(&home).unwrap();
             std::fs::write(home.join("config.json"), "{ broken json").unwrap();
-            run(false).expect("损坏 config → 跳过 HTTP 块 + Ok");
-            assert!(home.join("shutdown.signal").exists());
+            let (mock_port, rx) = start_mock("200 OK", r#"{"status":"ok"}"#);
+            write_state_file(&home, mock_port as i64);
+            run(false).expect("损坏 config → token 空，state 臂照常 + Ok");
+            assert!(!home.join("shutdown.signal").exists(), "送达 → 清理");
+            let mut saw_post = false;
+            for _ in 0..2 {
+                let rec = rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("mock 必须收到请求");
+                if rec.request_line.starts_with("POST /api/internal ") {
+                    saw_post = true;
+                    assert!(
+                        rec.auth_token.is_none(),
+                        "损坏 config = 无凭据，不得伪造 header"
+                    );
+                }
+            }
+            assert!(saw_post);
+        });
+    }
+
+    // =======================================================================
+    // BUG-20261231-009 回归锁：停机目标只认 state file real_port。
+    // config 端口被占时 gateway 走查换口（web_port bump），config 口只剩
+    // 无关进程/他实例——停机 POST（含 X-Auth-Token）打到错误目标（实测双
+    // home 复现：homeA 的 shutdown 杀 homeB 网关、己方存活且打印成功）。
+    // config 臂整臂移除：state 缺席/越域/不健康 = 诚实不发送，无回落。
+    // =======================================================================
+
+    /// state 文件写入 helper（workspace/state/gateway.json，gateway 同款字段）。
+    fn write_state_file(home: &std::path::Path, web_port: i64) {
+        let state = home.join("workspace").join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("gateway.json"),
+            serde_json::json!({"pid": 1, "web_host": "127.0.0.1", "web_port": web_port})
+                .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+    #[test]
+    fn run_state_file_real_port_wins_over_config_port() {
+        with_env_home(|home| {
+            std::fs::create_dir_all(&home).unwrap();
+            // mock = 网关真实服务口（state file 记录）；config 口指到确定空闲
+            // 端口（模拟 bump 场景的 stale config 口）。旧代码（config 唯一）会
+            // 打 free_port → mock 永远收不到 → 本测试红（red-first）。
+            let (mock_port, rx) = start_mock("200 OK", r#"{"status":"ok"}"#);
+            write_state_file(&home, mock_port as i64);
+            std::fs::write(
+                home.join("config.json"),
+                serde_json::json!({
+                    "channels": {"web": {"port": free_port(), "auth_token": "tok-state"}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            run(false).expect("state file 端口命中 mock → 200 → Ok");
+            assert!(!home.join("shutdown.signal").exists(), "成功后信号文件清理");
+            // mock 先后收到 health GET（预检）+ shutdown POST 两笔。
+            let mut saw_post = false;
+            for _ in 0..2 {
+                let rec = rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("停机请求必须打到 state file 记录的 real_port");
+                if rec.request_line.starts_with("POST /api/internal ") {
+                    saw_post = true;
+                    assert_eq!(
+                        rec.auth_token.as_deref(),
+                        Some("tok-state"),
+                        "token 仍取自 config（凭据真相源不变）"
+                    );
+                } else {
+                    assert!(
+                        rec.request_line.starts_with("GET /api/health "),
+                        "预检形态 = GET /api/health，实际: {}",
+                        rec.request_line
+                    );
+                }
+            }
+            assert!(saw_post, "必须 POST /api/internal 完成停机");
+        });
+    }
+
+    #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+    #[test]
+    fn run_state_file_web_port_zero_no_post_no_config_fallback() {
+        // 占位形态（gateway 绑定前写 {web_port:0}）→ 越域 → 诚实不发送。
+        // 反向闸：config 口在场（mock）也绝不发送——config 臂已整臂移除
+        //（BUG-20261231-009：config 口 = 错误目标）。
+        with_env_home(|home| {
+            std::fs::create_dir_all(&home).unwrap();
+            let (mock_port, rx) = start_mock("200 OK", r#"{"status":"ok"}"#);
+            write_state_file(&home, 0);
+            std::fs::write(
+                home.join("config.json"),
+                serde_json::json!({"channels": {"web": {"port": mock_port}}}).to_string(),
+            )
+            .unwrap();
+            run(false).expect("web_port=0 → 诚实不发送 + Ok");
+            assert!(home.join("shutdown.signal").exists(), "未送达 → 保留");
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(1500))
+                    .is_err(),
+                "config 口绝不能收到任何请求（含健康预检）——回落臂必须死透"
+            );
+        });
+    }
+
+    #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+    #[test]
+    fn run_state_file_unhealthy_port_no_post_no_config_fallback() {
+        // state 口健康预检失败（free_port 无人监听）→ 不盲发凭据头 → 诚实
+        // 不发送；config 口（mock）同样不得被碰（estop 家族语义：无回落）。
+        with_env_home(|home| {
+            std::fs::create_dir_all(&home).unwrap();
+            let (mock_port, rx) = start_mock("200 OK", r#"{"status":"ok"}"#);
+            write_state_file(&home, free_port() as i64);
+            std::fs::write(
+                home.join("config.json"),
+                serde_json::json!({"channels": {"web": {"port": mock_port}}}).to_string(),
+            )
+            .unwrap();
+            run(false).expect("state 口不健康 → 诚实不发送 + Ok");
+            assert!(home.join("shutdown.signal").exists(), "未送达 → 保留");
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(1500))
+                    .is_err(),
+                "config 口绝不能收到任何请求——回落臂必须死透"
+            );
+        });
+    }
+
+    #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+    #[test]
+    fn run_state_file_missing_no_post_no_config_fallback() {
+        // 无 state 文件（网关已优雅退出/从未启动）→ 诚实不发送；config 口
+        // （mock）不得被碰——他实例占 config 口的误杀通道随 config 臂移除。
+        with_env_home(|home| {
+            std::fs::create_dir_all(&home).unwrap();
+            let (mock_port, rx) = start_mock("200 OK", r#"{"status":"ok"}"#);
+            std::fs::write(
+                home.join("config.json"),
+                serde_json::json!({"channels": {"web": {"port": mock_port}}}).to_string(),
+            )
+            .unwrap();
+            run(false).expect("无 state → 诚实不发送 + Ok");
+            assert!(home.join("shutdown.signal").exists(), "未送达 → 保留");
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(1500))
+                    .is_err(),
+                "config 口绝不能收到任何请求——回落臂必须死透"
+            );
         });
     }
 }
@@ -571,148 +712,4 @@ mod probes {
             assert_eq!(status, 200, "探针 mock 固定回 200");
         });
     }
-}
-
-// ===========================================================================
-// resolve_shutdown_port（BUG-20261122-009 回归锁）：裸 `as u16` 截断家族
-// 漏网站点收口——config `channels.web.port: 70000` 曾经 `as_u64().unwrap_
-// or(8080)` + `port as u16` 静默回绕成 4464，把 POST /api/internal（含
-// X-Auth-Token 凭据头）发给回绕端口的无关本机服务。真相源 =
-// nemesis_config::config_port_to_u16（gateway 装配侧同字段早已消费）。
-// ===========================================================================
-
-#[test]
-fn resolve_shutdown_port_valid_port_ok() {
-    // 纯解析也读进程 env（resolve_shutdown_port → env overlay 最优先），
-    // 必须与 env 写臂同锁串行（BUG-20261228-095 收口：并行测试撞瞬态 env 值）。
-    let _g = crate::GLOBAL_STATE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let cfg = serde_json::json!({"channels": {"web": {"port": 49000}}});
-    assert_eq!(resolve_shutdown_port(&cfg), Ok(49000));
-}
-
-#[test]
-fn resolve_shutdown_port_missing_key_defaults_8080() {
-    // 缺键 = 默认 8080（既有约定不变）。
-    let _g = crate::GLOBAL_STATE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let cfg = serde_json::json!({});
-    assert_eq!(resolve_shutdown_port(&cfg), Ok(8080));
-}
-
-#[test]
-fn resolve_shutdown_port_null_value_defaults_8080() {
-    // 显式 null 与缺键同语义（旧 as_u64() None → unwrap_or(8080) 等价）。
-    let _g = crate::GLOBAL_STATE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let cfg = serde_json::json!({"channels": {"web": {"port": null}}});
-    assert_eq!(resolve_shutdown_port(&cfg), Ok(8080));
-}
-
-#[test]
-fn resolve_shutdown_port_out_of_range_loud_rejected() {
-    // 修复前：70000 as u16 = 4464 静默回绕（token 泄漏给回绕端口的无关
-    // 本机服务）；修复后 = Err 诚实拒绝走 HTTP 臂。
-    let _g = crate::GLOBAL_STATE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let cfg = serde_json::json!({"channels": {"web": {"port": 70000}}});
-    let err = resolve_shutdown_port(&cfg).expect_err("越域必须 loud 拒绝");
-    assert!(err.contains("越域"), "错误须含越域定性，实际: {err}");
-}
-
-#[test]
-fn resolve_shutdown_port_negative_loud_rejected() {
-    // -1 旧形态 as_u64() → None → 静默回落 8080（打错门）；新形态拒绝。
-    let _g = crate::GLOBAL_STATE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let cfg = serde_json::json!({"channels": {"web": {"port": -1}}});
-    assert!(resolve_shutdown_port(&cfg).is_err());
-}
-
-#[test]
-fn resolve_shutdown_port_string_form_accepted_matches_flexible_i64() {
-    // 字符串形态必须接受：gateway typed 侧 deserialize_flexible_i64 兼容
-    // 历史 CLI 写入的字符串端口——raw 读侧若拒字符串会制造「gateway 跑着、
-    // shutdown 拒发」的口径分裂。
-    let _g = crate::GLOBAL_STATE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let cfg = serde_json::json!({"channels": {"web": {"port": "49152"}}});
-    assert_eq!(resolve_shutdown_port(&cfg), Ok(49152));
-}
-
-#[test]
-fn resolve_shutdown_port_non_numeric_rejected() {
-    // 非整数形态（字符串非数字 / 浮点 / 对象）= 诚实拒绝，不静默回落。
-    let _g = crate::GLOBAL_STATE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    for bad in [
-        serde_json::json!({"channels": {"web": {"port": "abc"}}}),
-        serde_json::json!({"channels": {"web": {"port": 80.5}}}),
-        serde_json::json!({"channels": {"web": {"port": {"x": 1}}}}),
-    ] {
-        assert!(
-            resolve_shutdown_port(&bad).is_err(),
-            "非法形态必须拒绝: {bad}"
-        );
-    }
-}
-
-#[test]
-fn resolve_shutdown_port_zero_passthrough_matches_truth_source() {
-    // 0 = config_port_to_u16 真相源透传（Ok(0)）——与 gateway 装配侧同一
-    // 裁决；本命令 POST 端口 0 连接失败走 unreachable 臂，不特判。
-    let _g = crate::GLOBAL_STATE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let cfg = serde_json::json!({"channels": {"web": {"port": 0}}});
-    assert_eq!(resolve_shutdown_port(&cfg), Ok(0));
-}
-
-// BUG-20261206-085：env overlay 钉住的端口最优先——gateway 按 env 端口监听
-// 时读 raw 文件端口，会把停机请求（含 X-Auth-Token）打到文件/默认端口上的
-// 无关本机服务（与 009 的回绕端口同一后果，不同成因）。
-#[test]
-fn resolve_shutdown_port_env_pin_overrides_file() {
-    let _g = crate::GLOBAL_STATE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            // SAFETY: env 写窗口由 GLOBAL_STATE_LOCK 串行化。
-            unsafe {
-                std::env::remove_var("NEMESISBOT_CHANNELS_WEB_PORT");
-            }
-        }
-    }
-    let _reset = Reset;
-    let file = serde_json::json!({"channels": {"web": {"port": 8080}}});
-    // SAFETY: 同上。
-    unsafe {
-        std::env::set_var("NEMESISBOT_CHANNELS_WEB_PORT", "49001");
-    }
-    assert_eq!(
-        resolve_shutdown_port(&file),
-        Ok(49001),
-        "env 端口压过文件端口"
-    );
-    // 越域 env 值同走值域闸（gateway 同配置起不来，诚实拒绝不回绕）。
-    // SAFETY: 同上。
-    unsafe {
-        std::env::set_var("NEMESISBOT_CHANNELS_WEB_PORT", "70000");
-    }
-    assert!(resolve_shutdown_port(&file).is_err(), "越域 env 端口须拒绝");
-    // 不可解析 = 不钉（io.rs overlay 同语义）→ 文件值生效。
-    // SAFETY: 同上。
-    unsafe {
-        std::env::set_var("NEMESISBOT_CHANNELS_WEB_PORT", "not-a-port");
-    }
-    assert_eq!(resolve_shutdown_port(&file), Ok(8080));
 }
