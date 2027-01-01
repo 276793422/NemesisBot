@@ -195,6 +195,21 @@ pub struct McpTool {
     /// Server 自述行为提示；老 server 不带 = None，反序列化零破坏。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotations: Option<McpToolAnnotations>,
+    /// 工具级 task 协商（规范 2025-11-25 Tasks：`execution.taskSupport`）；
+    /// 老 server / 不支持 Tasks 的 server 不带 = None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<McpToolExecution>,
+}
+
+/// `tools/list` 工具的 `execution` 对象（规范 2025-11-25 Tasks 的工具级
+/// 协商）。解析视图见 [`crate::tasks::TaskSupport::from_tool`]。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpToolExecution {
+    /// `"required" | "optional" | "forbidden"`。保留原文不枚举化：未知值
+    /// 按「不可走 task」处理（调用侧判定），不因 server 多带一个值把整张
+    /// tools/list 打挂。
+    #[serde(rename = "taskSupport", skip_serializing_if = "Option::is_none")]
+    pub task_support: Option<String>,
 }
 
 /// MCP 规范 EmbeddedResource——tools/call 返回的 resource content 的嵌套对象
@@ -278,6 +293,93 @@ impl ToolCallResult {
     }
 }
 
+/// MRTR（Multi Round-Trip Requests，2026-07-28）`InputRequiredResult` 的
+/// 客户端侧解析视图：server 处理 `tools/call` 等请求期间需要补充输入时，
+/// 以 `resultType: "input_required"` 的正常 result（非 JSON-RPC error）回
+/// 应，客户端收集应答后以**新 JSON-RPC id** 重试原请求。
+#[derive(Debug, Clone)]
+pub struct InputRequiredInfo {
+    /// 服务器发起的请求映射（key = server 分配的标识，value = 请求对象，
+    /// 规范允许 `elicitation/create` / `sampling/createMessage` /
+    /// `roots/list`）。保留原始 Value：处理时才按 `method` 分派，
+    /// 解析层不深挖。
+    pub input_requests: Option<serde_json::Map<String, serde_json::Value>>,
+    /// 不透明状态串，**只回显**：客户端 MUST NOT inspect/parse/modify
+    /// （规范原文）；重试时原样带回，缺席时重试 MUST NOT 携带。
+    pub request_state: Option<String>,
+}
+
+/// `tools/call` 响应 result 的三态解析结果（B68 另半件 / MRTR / Tasks）。
+#[derive(Debug, Clone)]
+pub enum ToolCallOutcome {
+    /// 常规终态：工具执行完成（既有 [`ToolCallResult`] 路径，字节不变）。
+    Completed(ToolCallResult),
+    /// MRTR 中间态：需要客户端补输入后重试。
+    InputRequired(InputRequiredInfo),
+    /// Tasks（规范 2025-11-25）中间态：请求以 task 形态受理，返回任务
+    /// 句柄——后续轮询 `tasks/get` / 取数 `tasks/result`（`client.rs`）。
+    /// result 形态 = `CreateTaskResult = { task: Task }`（无 `content`）。
+    TaskCreated(crate::tasks::TaskView),
+}
+
+/// 解析 `tools/call`（等）响应 result → 三态。
+///
+/// - `resultType == "input_required"` → [`ToolCallOutcome::InputRequired`]
+///   （MRTR；提取 `inputRequests` / `requestState`，规范：server 至少携带
+///   其一，双缺 = 形状非法响亮报错）。
+/// - result 的 `task` 键下有字符串 `taskId` 且没有 `content` →
+///   [`ToolCallOutcome::TaskCreated`]（规范 2025-11-25 Tasks；任务字段
+///   缺失 / 状态越界响亮报错）。
+/// - 其余 → 常规 [`ToolCallResult`] 反序列化（解析失败响亮，沿缺陷 19
+///   纪律）。
+///
+/// 分派与「客户端是否请求过 task」无关：未请求却收到任务形态也要能识别
+/// 出来（调用侧据此响亮报错，而不是当空结果吞掉）。
+pub fn parse_tool_call_outcome(
+    raw: serde_json::Value,
+) -> std::result::Result<ToolCallOutcome, String> {
+    let is_input_required =
+        raw.get("resultType").and_then(|v| v.as_str()) == Some("input_required");
+    if !is_input_required {
+        // `is_create_task_result` 吃整个 result 信封（内部自己 `.get("task")`
+        // 探测）——传 task 字段本身恒 false，任务形态会静默落 Completed(空)。
+        if let Some(task) = raw
+            .get("task")
+            .filter(|_| raw.get("content").is_none() && crate::tasks::is_create_task_result(&raw))
+        {
+            return crate::tasks::parse_task(task).map(ToolCallOutcome::TaskCreated);
+        }
+        let result: ToolCallResult = serde_json::from_value(raw)
+            .map_err(|e| format!("tools/call result parse failed: {e}"))?;
+        return Ok(ToolCallOutcome::Completed(result));
+    }
+    let input_requests = match raw.get("inputRequests") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => match v.as_object() {
+            Some(m) => Some(m.clone()),
+            None => return Err("input_required result: inputRequests is not an object".into()),
+        },
+    };
+    let request_state = match raw.get("requestState") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => match v.as_str() {
+            Some(s) => Some(s.to_string()),
+            None => return Err("input_required result: requestState is not a string".into()),
+        },
+    };
+    if input_requests.is_none() && request_state.is_none() {
+        return Err(
+            "input_required result carries neither inputRequests nor requestState \
+             (spec requires at least one)"
+                .into(),
+        );
+    }
+    Ok(ToolCallOutcome::InputRequired(InputRequiredInfo {
+        input_requests,
+        request_state,
+    }))
+}
+
 /// Description of a resource exposed by an MCP server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Resource {
@@ -320,6 +422,10 @@ pub struct ServerCapabilities {
     pub resources: Option<ResourceCapabilities>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompts: Option<PromptCapabilities>,
+    /// Tasks 能力（规范 2025-11-25 实验性扩展）：保留原始 JSON——解析入口
+    /// [`crate::tasks::server_tasks_capability`]（不在 = server 无 Tasks）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<serde_json::Value>,
 }
 
 /// Tool-related capabilities.

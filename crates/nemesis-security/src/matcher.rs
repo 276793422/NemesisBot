@@ -550,10 +550,11 @@ pub fn exec_rule_bucket_match(
 ///
 /// - **git 族 = 段内任意位置的 `git` 命令词起扫描**（复核批，2026-12-18
 ///   改）：危险形态判定自带「子命令 + 旗标」双重精确 token 条件，脱离
-///   命令头误拦率可控；而前导形态恰恰是绕过通道——`sudo`/`wsl`/`xargs`/
+///   命令头误拦率可控；而前导形态恰恰是绕过通道——`sudo`/`xargs`/
 ///   `ssh`/`timeout`/`watch`/`find -exec`/`start` 这类非透传包装头、
 ///   `(git …)` 子 shell、复合命令里的非首段（`cd x && git stash drop`），
-///   此前头不是 git 就整段跳过。git 命令词按 basename 认（`/usr/bin/git`、
+///   此前头不是 git 就整段跳过（`wsl` 原在此列，B48 批次透传化后归约
+///   即见内层，仍在本扫描射程）。git 命令词按 basename 认（`/usr/bin/git`、
 ///   `git.exe`、`git.cmd` 同命中）。
 /// - **rm / taskkill / docker 族 = 段头判定**：`-f`/`-r`/`rm` 是通用
 ///   旗标，脱离命令头会大面积误拦（`mv -f`/`ls -r`/`docker ps`），维持
@@ -586,7 +587,9 @@ pub fn scan_git_dangerous_forms(target: &str) -> Vec<&'static str> {
 /// test` 预览同源消费）。动机：allow 臂的 flag/env 二次校验只在「规则
 /// 命中」路径上，而 allow 桶要求**全部顶层段**命中——拼一个无规则
 /// 覆盖的段（`git stash drop && echo ok`、`cd x && git stash drop`）、
-/// 非透传包装头（`sudo`/`wsl`/`xargs`/`find -exec`/`start`/`ssh`）、
+/// 非透传包装头（`sudo`/`xargs`/`find -exec`/`start`/`ssh`——`wsl` 已
+/// B48 批次透传化，直形态归约后走规则臂，只剩 Opaque 管理选项形态
+/// 落本出口）、
 /// 解释器载荷（`bash -c "git push --force"`）、子 shell（`(git push
 /// --force)`）、不透明包装器（`time -c git push --force`）都落本出口，
 /// 此前在 `exec_unknown_policy=allow` 下全部静默放行。
@@ -2028,6 +2031,117 @@ pub fn pattern_has_dynamic_sigil(pattern: &str) -> bool {
     text_has_dynamic_sigil(pattern)
 }
 
+/// A5（2027-01-01，cindy 只读命令 hardening 批次）：**未引号变量展开**
+/// 存在性探测——裸 `$名字`（任意位置，含 mid-token 融合 `git$X`）与
+/// cmd.exe `%VAR%`（任意位置）。补 [`text_has_dynamic_sigil`] 刻意不收
+/// 裸 `$名字` 的旧论证缺口：彼论证（POSIX 最大吞吃使 `r$zzzm` 实机 =
+/// `r`，融合不成立）只覆盖「**未设变量展开为空**」的前提——变量**已设**
+/// 时（环境/继承/父进程注入），未引号展开经 IFS 分词后替换：
+/// `git push $X` 在 `$X=--force` 下实际执行 force push，静态 allow 规则
+/// 与 flag 二次校验看见的都是展开前字面文本 = 静默放行洞（与命令替换
+/// 同构，注入源是环境而非子命令）。
+///
+/// 引号感知（两族不对称，按真实展开语义）：
+/// - `$名字`：**单引号段内豁免**（POSIX 单引号 = 字面量；cmd.exe 从不
+///   展开 `$`，两种 shell 下都安全）——`echo '$HOME'` 放行；双引号内
+///   **不豁免**（POSIX 双引号恰恰允许 `$` 展开，cmd 的 `"` 同样不拦
+///   `%` 外的任何展开）；裸区命中。未闭合单引号后的 `$` 豁免无害——
+///   真实 sh 直接语法错误不执行。撇号所有格（`echo it's ok $HOME`）
+///   的引号区按 POSIX 语义延伸到下一个 `'`，其间 `$` 确为字面量，
+///   豁免正确。
+/// - `%VAR%`：**单引号段内也不豁免**（cmd.exe 不认 `'` 为引号——
+///   `echo '%TEMP%'` 实机照样展开；执行 shell 不可知，从严）。
+///   `%%` 成对豁免（batch 字面百分号）；孤立 `%`（`50%`、无闭合）不命中。
+///
+/// 诚实边界：转义 `\$`（字面量美元）不识别 = 误判命中，fail-closed
+/// 安全方向（与 [`token_references_name`] 同注记）；非标识符变量名
+/// （`%ProgramFiles(x86)%`）不命中 = 漏报方向，但括号名是系统定义
+/// （非攻击者可控注入源）；printf/批格式串形似（`printf "%d%%"`）会
+/// 误判 = 一次人工卡（fail-closed，与 [`scan_dangerous_flags`] 对
+/// 引用文本同取向）。
+///
+/// 消费点：auditor 自动放行两臂（allow 规则遍 / 审批记忆 auto_by_rule）
+/// 的并行 var_blocked 闸——命中即不放行降级人工卡；规则 pattern 本身
+/// 含变量形态 = 显式意志豁免（[`pattern_has_unquoted_var`]）。出口闸
+/// （[`dynamic_expansion_exit_hit`] / `no_rule_allow_exit_hit`）**不接**：
+/// 出口面零误伤界是既有拍板（工厂良性 `echo $(date)` 钉依赖），且无
+/// 规则形态本无「只读判定」在先。
+pub fn has_unquoted_var_expansion(target: &str) -> bool {
+    let b = target.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    let mut in_single = false;
+    while i < n {
+        let c = b[i];
+        if in_single {
+            if c == b'\'' {
+                in_single = false;
+                i += 1;
+            } else if c == b'%' {
+                // 单引号只豁免 `$`：cmd.exe 不认 `'` 为引号，`%VAR%`
+                // 在其中照样展开（两 shell 语义不对称，从严）。
+                if scan_percent_pair(b, &mut i).is_some() {
+                    return true;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        match c {
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'$' => {
+                if let Some(next) = b.get(i + 1)
+                    && (next.is_ascii_alphabetic() || *next == b'_')
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            b'%' => {
+                if scan_percent_pair(b, &mut i).is_some() {
+                    return true;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// `%…%` 成对扫描（[`has_unquoted_var_expansion`] 的 `%` 臂共用）：`i`
+/// 指向 `%`。`%%` = batch 字面百分号豁免（推进 2 返回 None）；`%` +
+/// 至少一个标识符字符 + `%` = 变量展开命中（返回 Some，推进到闭合
+/// `%` 之后）；其余（孤立 `%`/未闭合，如 `50%`）推进 1 返回 None。
+fn scan_percent_pair(b: &[u8], i: &mut usize) -> Option<()> {
+    let start = *i;
+    if b.get(start + 1) == Some(&b'%') {
+        *i = start + 2;
+        return None;
+    }
+    let mut j = start + 1;
+    while j < b.len() && is_ident_byte(b[j]) {
+        j += 1;
+    }
+    if j > start + 1 && j < b.len() && b[j] == b'%' {
+        *i = j + 1;
+        return Some(());
+    }
+    *i = start + 1;
+    None
+}
+
+/// 规则 pattern 显式含未引号变量展开形态判定（A5 豁免臂单一真相源）：
+/// pattern 本身带 `$名字`/`%VAR%` = 用户显式放行变量展开（与
+/// [`pattern_has_dynamic_sigil`] 同款语义）。复用同款引号感知扫描
+/// （pattern 是匹配形状，豁免判定不需要独立实现）。
+pub fn pattern_has_unquoted_var(pattern: &str) -> bool {
+    has_unquoted_var_expansion(pattern)
+}
+
 /// B5 顺序赋值+引用（BUG-20261223-036）：`zzz=rm; $zzz -rf .`——赋值
 /// 使「未设变量展开为空、融合保前缀」的静态前提失效，任何**后置**
 /// 引用的展开值静态不可判。自引用（`PATH=x:$PATH cmd`）从严同拦
@@ -2425,7 +2539,11 @@ mod dynamic_expansion_tests;
 mod env_prefix_tests;
 #[cfg(test)]
 mod substitution_tests;
+// A5 未引号变量展开探测（只读命令 hardening：已设变量展开注入旗标
+// 的自动放行两臂闸）向量集。
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod unquoted_var_expansion_tests;
 #[cfg(test)]
 mod wrapper_forms_tests;

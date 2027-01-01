@@ -46,6 +46,13 @@ pub static DEFAULT_DENY_PATTERNS: std::sync::LazyLock<HashMap<OperationType, Vec
                 // 「Equivalent to Go's DefaultDenyPatterns」结构对齐注记
                 // （BUG-20261201-122 同族先例）。
                 nemesis_types::danger_patterns::DISK_FORMAT_FAMILY,
+                // B48 五形态批次：fork bomb（经典+具名）/ dd 直写块设备
+                // / chmod 递归改系统树（参考表面照常与词表家族对齐——
+                // 本表无生产消费点，drift 纪律见常量 doc）。
+                nemesis_types::danger_patterns::FORK_BOMB_CLASSIC,
+                nemesis_types::danger_patterns::FORK_BOMB_NAMED,
+                nemesis_types::danger_patterns::DD_BLOCK_DEVICE,
+                nemesis_types::danger_patterns::CHMOD_RECURSIVE_SYSTEM_ROOT,
                 r"\bdd\s+if=",
                 r"\b(shutdown|reboot|poweroff)\b",
                 r"\bsudo\b",
@@ -1461,6 +1468,38 @@ impl SecurityAuditor {
                         req.target
                     );
                 }
+                // A5（2027-01-01）未引号变量展开放行臂二次校验（与 subst
+                // 臂并行同构）：裸 `$名字` / cmd `%VAR%` 在变量**已设**时
+                // （环境/继承/父进程注入）未引号展开注入旗标/参数
+                // （`git push $X` 在 `$X=--force` 下实际执行 force push），
+                // 静态 allow 规则与 flag 校验看见的都是展开前字面文本。
+                // 引号感知（`echo '$HOME'` 单引号豁免）见
+                // `matcher::has_unquoted_var_expansion`；pattern 含变量
+                // 形态 = 显式意志豁免（`matcher::pattern_has_unquoted_var`）。
+                let var_blocked = matches!(
+                    req.op_type,
+                    OperationType::ProcessExec | OperationType::ProcessSpawn
+                ) && matcher::has_unquoted_var_expansion(&req.target)
+                    && !matcher::pattern_has_unquoted_var(&rule.pattern);
+                if var_blocked {
+                    let event = AuditEvent {
+                        event_id: uuid::Uuid::new_v4().to_string(),
+                        request: req.clone(),
+                        decision: "require_approval".to_string(),
+                        reason: format!(
+                            "unquoted variable expansion blocked auto-allow rule ({})",
+                            rule.pattern
+                        ),
+                        timestamp: chrono::Local::now().to_rfc3339(),
+                        policy_rule: "unquoted_var_expansion".to_string(),
+                    };
+                    self.log_audit_event(&event);
+                    tracing::info!(
+                        "[VarExpand] auto-allow rule degraded to approval: pattern `{}` target `{}`",
+                        rule.pattern,
+                        req.target
+                    );
+                }
                 // A2（2026-12-18）env 赋值放行臂二次校验（与 sensitive
                 // flag / 命令替换臂同构）：剥透明前缀是归约端同判语义，
                 // 但 env KEY 是执行面注入通道（GIT_PAGER/LD_PRELOAD
@@ -1531,7 +1570,12 @@ impl SecurityAuditor {
                         false
                     }
                 };
-                if !flag_blocked && !subst_blocked && !env_blocked && !payload_blocked {
+                if !flag_blocked
+                    && !subst_blocked
+                    && !var_blocked
+                    && !env_blocked
+                    && !payload_blocked
+                {
                     self.allowed_count.fetch_add(1, Ordering::SeqCst);
                     let scope_note = rule
                         .scope
@@ -2475,6 +2519,32 @@ impl SecurityAuditor {
                                 "command_substitution".to_string(),
                             );
                         }
+                        // A5（2027-01-01）未引号变量展开放行臂二次校验
+                        // （与上方 subst 臂并行同构）：裸 `$名字` / cmd
+                        // `%VAR%` 在变量**已设**时未引号展开注入旗标/参数
+                        // （`git push $X` 在 `$X=--force` 下实际执行
+                        // force push），静态规则与 flag 校验看见的都是
+                        // 展开前字面文本。引号感知与消费面见
+                        // `matcher::has_unquoted_var_expansion`；pattern
+                        // 含变量形态 = 显式意志豁免（
+                        // `matcher::pattern_has_unquoted_var`）。
+                        if matcher::has_unquoted_var_expansion(&req.target)
+                            && !matcher::pattern_has_unquoted_var(&rule.pattern)
+                        {
+                            tracing::info!(
+                                "[VarExpand] allow rule degraded to approval: pattern `{}` target `{}`",
+                                rule.pattern,
+                                req.target
+                            );
+                            return (
+                                SecurityDecision::RequireApproval,
+                                format!(
+                                    "unquoted variable expansion behind allow rule `{}` (变量展开后实际参数静态不可判，需要人工确认)",
+                                    rule.pattern
+                                ),
+                                "unquoted_var_expansion".to_string(),
+                            );
+                        }
                     }
                     return (
                         normalize_decision(&rule.action),
@@ -2496,8 +2566,9 @@ impl SecurityAuditor {
         // flag/env 二次校验此前只在「规则命中」路径上——而 allow 桶要求
         // **全部顶层段**命中，拼一个无规则覆盖的段就落本出口
         // （`git stash drop && echo ok`、`cd x && git stash drop`）；
-        // 非透传包装头（`sudo git push --force`/`wsl …`/`xargs …`/
-        // `find -exec …`/`start …`/`ssh …`）、解释器载荷
+        // 非透传包装头（`sudo git push --force`/`xargs …`/
+        // `find -exec …`/`start …`/`ssh …`——`wsl` 已 B48 批次透传化，
+        // 直形态归约后走规则臂）、解释器载荷
         // （`bash -c "git push --force"`）、子 shell（`(git push
         // --force)`）、不透明包装器（`time -c git push --force`）同样
         // 落这里，`exec_unknown_policy=allow` 下全部静默放行（出厂
@@ -2897,6 +2968,13 @@ fn is_safe_command_internal(command: &str) -> (bool, String) {
             // （format 必须带盘符目标；与 types::is_safe_command 同款
             // 对齐，补齐 diskpart）。
             nemesis_types::danger_patterns::DISK_FORMAT_FAMILY,
+            // B48 五形态批次：fork bomb（经典+具名）/ dd 直写块设备 /
+            // chmod 递归改系统树（与 types::is_safe_command 同款对齐，
+            // 单一真相源常量）。
+            nemesis_types::danger_patterns::FORK_BOMB_CLASSIC,
+            nemesis_types::danger_patterns::FORK_BOMB_NAMED,
+            nemesis_types::danger_patterns::DD_BLOCK_DEVICE,
+            nemesis_types::danger_patterns::CHMOD_RECURSIVE_SYSTEM_ROOT,
             r"(?i)\bdd\s+if=",
             r"(?i)\b(shutdown|reboot|poweroff)\b",
             r"(?i)\bsudo\b",

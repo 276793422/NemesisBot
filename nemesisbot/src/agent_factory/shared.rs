@@ -1688,9 +1688,20 @@ pub(super) fn register_tools_and_mcp(
         // （BUG-20261226-027——其 workspace 是编辑器 cwd，回图 temp 不得
         // 落用户项目树）；与上方 bot_artifacts_root / todo.workspace 同一
         // 批「数据归属主 workspace」裁决。
-        agent_loop.enable_mcp_reload_with_image_root(
+        // （B68/B63）问题面在场的 loop 才把 question 槽透传给 manager 装
+        // elicitation 宿主回调（MCP server→client 实时问询与任务
+        // input_required 落 Dashboard 问题卡；与 question 工具同一槽）。
+        // 任务日志根随产物根走（`<root>/logs/mcp_tasks`），问题面无关——
+        // 句柄持久化对所有 loop 形态一致。
+        let question_slot = if shared.has_question_surface() {
+            Some(shared.question_slot.clone())
+        } else {
+            None
+        };
+        agent_loop.enable_mcp_reload_with_question_slot(
             shared.mcp_config_path.clone(),
             Some(shared.asset_workspace_dir()),
+            question_slot,
         );
     }
 

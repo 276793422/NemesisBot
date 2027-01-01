@@ -398,3 +398,148 @@ fn compact_trigger_zero_and_negative_filtered() {
     assert_eq!(trig.trigger, 150_000, "0 视作未设 → 窗口×75%");
     assert_eq!(trig.source, "config");
 }
+
+// ---------------------------------------------------------------------------
+// SC6 前置超窗闸定性实测（2027-01-01 A2）：溢出应急链的有界性双锁。
+//
+// 定性结论：主请求**不加** cindy 式硬前置闸（发送前 token 估算超窗先压）。
+// 依据——应急链对「缩减仍超窗」各形态已有结构性兜底：
+// ① 工具结果撑爆 = provider 视图不存在（投影 prune 把每条工具结果钳到
+//    MAX_TOOL_RESULT_INLINE_CHARS 以内，溢出只能来自非工具轮）；
+// ② 单条巨型 user 消息（prefix 无可摘要轮）= force_compression_opts
+//    首拍返回 false（prefix_has_summarizable_turn 守卫），零必败重呼；
+// ③ 其余可压缩形态 = 最多 2 次重呼 + 诚实 Error 终局。
+// 加硬闸的边际收益只剩「压缩有进展但投影仍超窗」的 1-2 次必败重呼——
+// 该形态要求窗口小于 system+摘要（病态配置才触发），且轮顶
+// maybe_update_summary（75% 软前置闸、任何调用前必压）已把绝大多数
+// 溢出挡在首呼前。下面两测试分别锁 ②③（含 ① 的 provider 视图断言）。
+
+/// 恒溢出 provider + 记录器：统计 chat 调用次数与 tool 轮最大字符数。
+struct OverflowRecorder {
+    calls: AtomicUsize,
+    max_tool_chars: AtomicUsize,
+}
+
+struct RecordedOverflowProvider(std::sync::Arc<OverflowRecorder>);
+
+#[async_trait]
+impl crate::r#loop::LlmProvider for RecordedOverflowProvider {
+    async fn chat(
+        &self,
+        _model: &str,
+        messages: Vec<LlmMessage>,
+        _options: Option<ChatOptions>,
+        _tools: Vec<ToolDefinition>,
+    ) -> Result<LlmResponse, String> {
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
+        for m in &messages {
+            if m.role == "tool" {
+                self.0
+                    .max_tool_chars
+                    .fetch_max(m.content.len(), Ordering::SeqCst);
+            }
+        }
+        Err(
+            "context_length_exceeded: this model's maximum context length is 32768 tokens"
+                .to_string(),
+        )
+    }
+}
+
+fn recorder() -> std::sync::Arc<OverflowRecorder> {
+    std::sync::Arc::new(OverflowRecorder {
+        calls: AtomicUsize::new(0),
+        max_tool_chars: AtomicUsize::new(0),
+    })
+}
+
+/// ①③ 锁：「工具结果撑爆」形态下应急链有界收敛 + provider 视图钳制。
+/// 2MB 工具结果在 history 里原文保留，但任何一次 provider 调用看到的
+/// 都不超过内联阈值——撑爆请求的形态在投影层结构性消失；环在恒溢出
+/// provider 下最多烧有界次数后诚实终局（无死循环）。
+#[tokio::test]
+async fn sc6_tool_result_overflow_ring_bounded_and_provider_view_pruned() {
+    let rec = recorder();
+    let agent_loop = AgentLoop::new(
+        Box::new(RecordedOverflowProvider(rec.clone())),
+        local_test_config(),
+    );
+    let instance = AgentInstance::new(local_test_config());
+    instance.add_user_message("read the big file");
+    instance.add_assistant_message(
+        "",
+        vec![crate::types::ToolCallInfo {
+            id: "tc_1".to_string(),
+            name: "read_file".to_string(),
+            arguments: r#"{"path":"big.log"}"#.to_string(),
+        }],
+        None,
+    );
+    instance.add_tool_result("tc_1", &"x".repeat(2 * 1024 * 1024));
+
+    let context = crate::context::RequestContext::new("web", "chat1", "u1", "sc6-prune");
+    let events = agent_loop.run(&instance, "continue", &context).await;
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Error(msg) if msg.contains("context_length_exceeded")
+        )),
+        "expected honest overflow terminal"
+    );
+    let calls = rec.calls.load(Ordering::SeqCst);
+    assert!(
+        calls >= 3,
+        "initial call plus retry-ring attempts expected, got {calls}"
+    );
+    // 有界性锁：环 pass ≤ 2（max_retries）+ 每 pass 摘要尝试内部有界
+    // （with_one_retry + 升档 + 裁剪梯，全常量封顶；2027-01-01 实测恒败
+    // provider 下总调用 15 = 1 首呼 + 2×(6 摘要尝试 + 1 重呼)）。死循环
+    // 回归会在此爆表（数百+）。上界给 30 = 实测值 + 梯子结构余量。
+    assert!(
+        calls <= 30,
+        "overflow ring must be bounded, got {calls} calls"
+    );
+    assert!(
+        rec.max_tool_chars.load(Ordering::SeqCst) > 0,
+        "sanity: the oversized tool result must have been sent at least once"
+    );
+    let max_tool = rec.max_tool_chars.load(Ordering::SeqCst);
+    assert!(
+        max_tool <= crate::prune::MAX_TOOL_RESULT_INLINE_CHARS + 512,
+        "tool results must be pruned in provider view, got {max_tool} chars"
+    );
+}
+
+/// ② 锁：单条巨型 user 消息（prefix 无任何可摘要轮）→
+/// force_compression_opts 首拍返回 false（prefix_has_summarizable_turn
+/// 守卫）→ 环首拍即断，零必败重呼，诚实 Error 终局。
+#[tokio::test]
+async fn sc6_single_giant_user_message_zero_doomed_recalls() {
+    let rec = recorder();
+    let agent_loop = AgentLoop::new(
+        Box::new(RecordedOverflowProvider(rec.clone())),
+        local_test_config(),
+    );
+    let instance = AgentInstance::new(local_test_config());
+    // 1MB ASCII ≈ 25 万 token，超过摘要单消息上限
+    // （summarizer_max_msg_tokens = 128k 兜底窗口 / 2 = 6.4 万）——
+    // prefix 里不存在任何可摘要轮。
+    instance.add_user_message(&"a".repeat(1024 * 1024));
+
+    let context = crate::context::RequestContext::new("web", "chat1", "u1", "sc6-giant");
+    let events = agent_loop.run(&instance, "hello", &context).await;
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Error(msg) if msg.contains("context_length_exceeded")
+        )),
+        "expected honest overflow terminal"
+    );
+    assert_eq!(
+        rec.calls.load(Ordering::SeqCst),
+        1,
+        "no-progress guard must break the ring before any doomed re-call"
+    );
+}

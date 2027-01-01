@@ -396,6 +396,13 @@ pub fn build_cluster_agent_loop(
     let spill_root =
         nemesis_path::resolve_spill_dir_in_workspace(&nemesis_path::workspace_dir(&shared.home));
     agent_loop.set_spill_root(spill_root.clone());
+    // B3 压缩工件化：压缩采纳时被覆盖段工具结果原文存档（同 spill 锚
+    // workspace——回读走 file 工具，必须在 restrict 范围内）。
+    agent_loop.set_compaction_archive_root(
+        nemesis_path::resolve_compaction_archive_dir_in_workspace(&nemesis_path::workspace_dir(
+            &shared.home,
+        )),
+    );
     let spill_retention = cfg.agents.defaults.spill_retention_days.max(0) as u64;
     if spill_retention > 0 {
         // BUG-20261213-041：同主 agent——清扫面跟写入位（会话 home 树同扫）。

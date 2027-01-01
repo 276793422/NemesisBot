@@ -39,6 +39,12 @@ pub const FILE_LEDGER_HEADING: &str = "## 本会话已修改文件";
 /// 标题行派生匹配词，勿改一字。
 pub const EXEC_LEDGER_HEADING: &str = "## 本会话已执行命令";
 
+/// 压缩档案节标题（B3 压缩工件化：压缩采纳时宿主在摘要侧确定性追加的
+/// 「目录指针 + 回查约定」节，与上面两个台账节同构——模型回显的旧节
+/// 由 agent 侧按本标题剥离后再追加新节）。字节级契约：agent 侧按完整
+/// 标题行派生匹配词，勿改一字。
+pub const COMPACTION_ARCHIVE_HEADING: &str = "## 压缩档案";
+
 /// 七节 schema 输出格式后缀。compact 尾部指令 / multipart 合并提示 / 分支
 /// 摘要三处共用——此前三份内联拷贝曾发生措辞漂移（合并变体丢失「内容
 /// 简明扼要」），收拢后单源。

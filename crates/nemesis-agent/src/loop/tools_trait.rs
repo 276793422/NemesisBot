@@ -493,6 +493,23 @@ impl AgentLoop {
         config_path: std::path::PathBuf,
         image_root: Option<std::path::PathBuf>,
     ) {
+        self.enable_mcp_reload_with_question_slot(config_path, image_root, None);
+    }
+
+    /// `enable_mcp_reload_with_image_root` 的问题面显式形态（B68/B63）：
+    /// `question_slot` 在场才给 manager 装 elicitation 宿主回调（MCP
+    /// server→client 的 `elicitation/create` 与任务 `input_required` 落
+    /// Dashboard 问题卡）；None（headless / exec_worker / ACP / 集群
+    /// worker——问题面判定在调用方）= 经典实时面回落传输默认处置 -32601、
+    /// 任务 input_required 无人应答按预算收口。任务日志根随产物根走
+    /// （`<root>/logs/mcp_tasks`，与回图 sink 同批「数据归属主 workspace」
+    /// 裁决）；产物根缺席 = None = 任务句柄不落盘（CLI/测试形态）。
+    pub fn enable_mcp_reload_with_question_slot(
+        &mut self,
+        config_path: std::path::PathBuf,
+        image_root: Option<std::path::PathBuf>,
+        question_slot: Option<crate::loop_tools::QuestionBrokerSlot>,
+    ) {
         let mut mgr = nemesis_mcp::manager::McpManager::new(config_path);
         // per-agent 浏览器 profile 随 manager 走——
         // 启动全量挂载与后续热重载补挂都经 mgr.discover_tools 单点消费
@@ -524,6 +541,19 @@ impl AgentLoop {
                 .read()
                 .as_ref()
                 .map(|b| b.root.clone()),
+        );
+        // B68/B63：elicitation 宿主回调 + 任务日志根（均须在 discover_tools
+        // 之前注入——能力声明只在握手时决定，时序同 set_browser_profile
+        // 家族约定）。
+        if let Some(slot) = question_slot {
+            mgr.set_elicitation_handler(Some(std::sync::Arc::new(
+                crate::mcp_elicitation::QuestionCardElicitationHandler::new(slot),
+            )));
+        }
+        mgr.set_task_journal_root(
+            image_root
+                .as_ref()
+                .map(|r| r.join("logs").join("mcp_tasks")),
         );
         if mgr.is_enabled() {
             for server in mgr.list_servers().to_vec() {

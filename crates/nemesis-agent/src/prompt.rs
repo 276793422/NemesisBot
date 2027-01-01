@@ -26,7 +26,7 @@ use nemesis_types::capability::ModelTier;
 // ---------------------------------------------------------------------------
 
 pub use nemesis_prompts::aux::{
-    EXEC_LEDGER_HEADING, FILE_LEDGER_HEADING, SUMMARY_SCHEMA_SECTIONS,
+    COMPACTION_ARCHIVE_HEADING, EXEC_LEDGER_HEADING, FILE_LEDGER_HEADING, SUMMARY_SCHEMA_SECTIONS,
     render_external_channel_section, render_paste_data_section, render_summary_instruction,
     render_summary_schema_suffix, render_title_prompt,
 };

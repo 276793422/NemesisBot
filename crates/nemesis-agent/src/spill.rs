@@ -23,6 +23,17 @@ use std::path::{Path, PathBuf};
 /// > short preview + locator).
 pub const SPILL_THRESHOLD_CHARS: usize = 65_536;
 
+/// Locator path marker (byte-level contract): the spill replacement text embeds
+/// the full-text path right after this marker. Consumers (compaction archiving
+/// B3 spill dedup) use it to extract the existing spill path — do not change
+/// a single character; if changed, the consumer-side extraction must be updated in
+/// the same batch.
+pub const SPILL_LOCATOR_MARK: &str = "已完整保存到：";
+
+/// Spill replacement text tail marker (used together with [`SPILL_LOCATOR_MARK`]
+/// to delimit the path segment: path runs from the marker to the first `。`).
+pub const SPILL_LOCATOR_PATH_END: char = '。';
+
 /// Preview budget (chars) kept in-conversation for a spilled result.
 const SPILL_PREVIEW_CHARS: usize = 2000;
 
@@ -114,8 +125,9 @@ pub fn spill_tool_result(
         ""
     };
     SpillOutcome::Spilled(format!(
-        "{preview}\n[输出过大（{} 字符）已完整保存到：{}。可用 read_file 工具按 offset/limit 分段读取该文件，或用 grep 工具在其中检索关键词。{}]\n（工具：{}）",
+        "{preview}\n[输出过大（{} 字符）{}{}。可用 read_file 工具按 offset/limit 分段读取该文件，或用 grep 工具在其中检索关键词。{}]\n（工具：{}）",
         total,
+        SPILL_LOCATOR_MARK,
         path.display(),
         hint,
         tool_name

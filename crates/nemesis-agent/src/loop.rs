@@ -844,6 +844,11 @@ pub struct AgentLoop {
     /// (`<home>/logs/spill`). `None` disables spilling (results fall back to
     /// the prune tier). Set via `set_spill_root` by the agent factory.
     spill_root: parking_lot::RwLock<Option<std::path::PathBuf>>,
+    /// root directory for compaction archive files (B3: expected
+    /// `<workspace>/logs/compaction`). `None` disables archiving (summary
+    /// adoption keeps its pre-B3 shape). Set via `set_compaction_archive_root`
+    /// by the agent factory.
+    compaction_archive_root: parking_lot::RwLock<Option<std::path::PathBuf>>,
     /// (.2): skills loader for the catalog digest. `None` disables the
     /// digest injection entirely. Set via `set_skills_loader`.
     skills_loader: parking_lot::RwLock<Option<Arc<nemesis_skills::loader::SkillsLoader>>>,
@@ -1270,6 +1275,7 @@ impl AgentLoop {
             commands_hot: parking_lot::RwLock::new(None),
             cc_bridge: parking_lot::RwLock::new(None),
             spill_root: parking_lot::RwLock::new(None),
+            compaction_archive_root: parking_lot::RwLock::new(None),
             plan_present: parking_lot::RwLock::new(None),
             skills_loader: parking_lot::RwLock::new(None),
             skills_digest_state: std::sync::Arc::new(crate::skills_digest::DigestState::new()),

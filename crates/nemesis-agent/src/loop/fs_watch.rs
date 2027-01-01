@@ -54,6 +54,23 @@ impl AgentLoop {
         self.spill_root.read().clone()
     }
 
+    /// enable compaction archiving (B3) with the given root directory
+    /// (expected `<workspace>/logs/compaction`). At summary adoption the
+    /// newly covered segment's tool-result originals are archived under this
+    /// root (per-call files + index.md) and the summary carries the archive
+    /// pointer section. Without a call, archiving stays disabled and
+    /// compaction keeps its pre-B3 behavior (summary only, no archive
+    /// section).
+    pub fn set_compaction_archive_root(&self, root: std::path::PathBuf) {
+        *self.compaction_archive_root.write() = Some(root);
+    }
+
+    /// read back the configured compaction archive root, if any (same seam
+    /// as [`Self::spill_root_path`]).
+    pub fn compaction_archive_root_path(&self) -> Option<std::path::PathBuf> {
+        self.compaction_archive_root.read().clone()
+    }
+
     /// (.2): enable skills-catalog digest injection by providing the
     /// loader. The digest is injected (same point as the time/env hint) only
     /// when the catalog changed since the last injection for this session.

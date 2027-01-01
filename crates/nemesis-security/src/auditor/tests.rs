@@ -4777,3 +4777,107 @@ fn test_credential_use_system_denial_lands_as_system_semantics() {
             .collect::<Vec<_>>()
     );
 }
+
+// ---- A5（2027-01-01）：未引号变量展开闸 e2e（两自动放行臂）----
+// 攻击面与设计见 matcher::has_unquoted_var_expansion doc：已设变量
+// 未引号展开注入旗标（`git push $X` 在 `$X=--force` 下实为 force
+// push），静态 allow 规则看见的是展开前字面文本。与 l02 替换闸同构：
+// 命中即降级 RequireApproval（审批出路），pattern 显式含变量形态豁免。
+
+#[test]
+fn a5_allow_rule_unquoted_var_expansion_requires_approval() {
+    let auditor = subst_auditor();
+
+    // 基线：无变量 → allow 照常（零回归）。
+    let (allowed, _, _) = auditor.request_permission(&exec_request("a5a", "echo hello"));
+    assert!(allowed, "无变量的 echo 必须照常放行");
+
+    // 裸 `$名字`（已设展开注入旗标）→ 拦 + reason 点明。
+    let (allowed, err, _) = auditor.request_permission(&exec_request("a5b", "echo $HOME"));
+    assert!(!allowed, "未引号 $变量不得被 allow 规则静默放行");
+    assert!(
+        err.as_ref()
+            .is_some_and(|e| e.contains("unquoted variable expansion")),
+        "reason 必须点明未引号变量拦截: {err:?}"
+    );
+
+    // 单引号豁免（POSIX 字面量）→ 照常放行。
+    let (allowed, _, _) = auditor.request_permission(&exec_request("a5c", "echo '$HOME'"));
+    assert!(allowed, "单引号段内 $ 变量（字面量）必须照常放行");
+
+    // 双引号不豁免（POSIX 双引号恰恰允许展开）。
+    let (allowed, _, _) = auditor.request_permission(&exec_request("a5d", "echo \"$HOME\""));
+    assert!(!allowed, "双引号内 $ 变量不得放行");
+
+    // cmd 形态 `%VAR%`：无引号 / 单引号（cmd 不认 `'` 为引号，从严）。
+    let (allowed, _, _) = auditor.request_permission(&exec_request("a5e", "echo %TEMP%"));
+    assert!(!allowed, "cmd %VAR% 展开不得被静默放行");
+    let (allowed, _, _) = auditor.request_permission(&exec_request("a5f", "echo '%TEMP%'"));
+    assert!(!allowed, "单引号内 %VAR% 不得放行（cmd 语义不对称）");
+
+    assert_eq!(
+        auditor.pending_count(),
+        4,
+        "变量闸面四探针（b/d/e/f）全部入 pending 弹卡"
+    );
+
+    // pattern 显式含变量形态 = 用户显式放行，豁免。
+    let explicit = SecurityAuditor::new(AuditorConfig {
+        enabled: true,
+        default_action: "deny".to_string(),
+        ..Default::default()
+    });
+    explicit.set_rules(
+        OperationType::ProcessExec,
+        vec![SecurityRule {
+            pattern: "echo $msg *".to_string(),
+            action: "allow".to_string(),
+            comment: "explicit var allow".to_string(),
+            ..Default::default()
+        }],
+    );
+    let (allowed, err, _) = explicit.request_permission(&exec_request("a5g", "echo $msg hi"));
+    assert!(
+        allowed,
+        "显式变量 pattern 必须放行（显式意志优先）: {err:?}"
+    );
+}
+
+#[test]
+fn a5_memory_rule_var_expansion_gate_e2e() {
+    // 记忆规则臂（auto_by_rule）：未引号变量展开命令必须拦下自动放行
+    // fall through 到人工卡；无变量与单引号豁免照常自动放行。
+    let auditor = ask_auditor();
+    let dir = tempfile::tempdir().unwrap();
+    let echo_rule = crate::approval_rules::ApprovalRule {
+        op: "process_exec".to_string(),
+        pattern: "echo *".to_string(),
+        action: "allow".to_string(),
+        created_at: "t".to_string(),
+        scope: None,
+    };
+    auditor.set_approval_rules(rules_hot(&dir, &[echo_rule]));
+
+    // 无变量 → 记忆规则自动放行（无卡）。
+    let (allowed, _, request_id) =
+        auditor.request_permission_tracked(&exec_request("a5h", "echo plain"), None);
+    assert!(allowed, "无变量由记忆规则自动放行");
+    assert!(request_id.is_none(), "自动放行不得产生审批卡");
+
+    // 未引号变量 → 记忆规则被阻断 → fall through 到人工卡（pending）。
+    let (allowed, err, _) =
+        auditor.request_permission_tracked(&exec_request("a5i", "echo $FLAGS"), None);
+    assert!(!allowed, "未引号变量必须拦下记忆规则自动放行");
+    assert!(
+        err.as_ref()
+            .is_some_and(|e| e.contains("approval required")),
+        "阻断后必须落到人工卡而不是静默放行: {err:?}"
+    );
+    assert_eq!(auditor.pending_count(), 1, "fall through 后必须入 pending");
+
+    // 单引号豁免 → 记忆规则自动放行（无卡）。
+    let (allowed, _, request_id) =
+        auditor.request_permission_tracked(&exec_request("a5j", "echo '$HOME'"), None);
+    assert!(allowed, "单引号豁免由记忆规则自动放行");
+    assert!(request_id.is_none(), "豁免臂不得产生审批卡");
+}

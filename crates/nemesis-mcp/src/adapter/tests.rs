@@ -1495,3 +1495,160 @@ async fn test_w4c_named_tool_name_sanitize_collision_first_wins() {
     assert_eq!(d.name, "mcp_srv_file_read");
     assert!(d.description.contains("[MCP:srv] first"));
 }
+
+// ===========================================================================
+// B63：ArcClientAdapter 的等待时钟外推（任务轮询路径）
+//
+// 有 wait_clock 的 client：执行预算 = call_budget + 累计暂停（用户在问题
+// 卡上作答的时间不算）；暂停期间超时判定挂起（is_paused 守卫），睡短切片。
+// 无 wait_clock 的 client = 既有单层 timeout 路径字节不变。
+// ===========================================================================
+
+/// 任务面时钟双：call_tool 分两段干活，中段可暂停等待时钟（模拟
+/// elicitation 等用户作答）。call_budget 可注。
+struct ClockMockClient {
+    /// 前后半各睡 work_ms/2（真实工作）。
+    work_ms: u64,
+    /// 中段暂停时长；None = 不暂停。
+    pause_ms: Option<u64>,
+    clock: std::sync::Arc<crate::wait_clock::WaitClock>,
+    budget: std::time::Duration,
+}
+
+#[async_trait]
+impl Client for ClockMockClient {
+    async fn initialize(&mut self) -> ClientResult<InitializeResult> {
+        Ok(InitializeResult {
+            protocol_version: PROTOCOL_VERSION.to_string(),
+            capabilities: ServerCapabilities::default(),
+            server_info: ServerInfo {
+                name: "clock-mock".into(),
+                version: "1.0".into(),
+            },
+        })
+    }
+
+    async fn list_tools(&mut self) -> ClientResult<Vec<McpTool>> {
+        Ok(vec![])
+    }
+
+    async fn call_tool(
+        &mut self,
+        _name: &str,
+        _arguments: serde_json::Value,
+    ) -> ClientResult<ToolCallResult> {
+        let half = self.work_ms / 2;
+        tokio::time::sleep(std::time::Duration::from_millis(half)).await;
+        if let Some(p) = self.pause_ms {
+            let guard = self.clock.pause();
+            tokio::time::sleep(std::time::Duration::from_millis(p)).await;
+            drop(guard);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(half)).await;
+        Ok(ToolCallResult::ok("clock mock done"))
+    }
+
+    async fn list_resources(&mut self) -> ClientResult<Vec<Resource>> {
+        Ok(vec![])
+    }
+
+    async fn read_resource(&mut self, _uri: &str) -> ClientResult<ResourceContent> {
+        Ok(ResourceContent::default())
+    }
+
+    async fn list_prompts(&mut self) -> ClientResult<Vec<Prompt>> {
+        Ok(vec![])
+    }
+
+    async fn get_prompt(
+        &mut self,
+        _name: &str,
+        _arguments: serde_json::Value,
+    ) -> ClientResult<PromptResult> {
+        Ok(PromptResult::default())
+    }
+
+    async fn close(&mut self) -> ClientResult<()> {
+        Ok(())
+    }
+
+    fn server_info(&self) -> Option<&ServerInfo> {
+        None
+    }
+
+    fn is_connected(&self) -> bool {
+        true
+    }
+
+    fn call_budget(&self, _tool: &McpTool) -> Option<std::time::Duration> {
+        Some(self.budget)
+    }
+
+    fn wait_clock(&self) -> Option<std::sync::Arc<crate::wait_clock::WaitClock>> {
+        Some(self.clock.clone())
+    }
+}
+
+fn clock_adapter(
+    work_ms: u64,
+    pause_ms: Option<u64>,
+    budget_ms: u64,
+) -> std::sync::Arc<tokio::sync::Mutex<Box<dyn Client>>> {
+    let mock = ClockMockClient {
+        work_ms,
+        pause_ms,
+        clock: std::sync::Arc::new(crate::wait_clock::WaitClock::new()),
+        budget: std::time::Duration::from_millis(budget_ms),
+    };
+    std::sync::Arc::new(tokio::sync::Mutex::new(Box::new(mock)))
+}
+
+fn b63_tool() -> McpTool {
+    serde_json::from_value(serde_json::json!({
+        "name": "long_job", "inputSchema": {"type": "object"}
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn b63_pause_extends_execution_budget() {
+    // 工作 150ms > 预算 100ms，但中段暂停 400ms（模拟用户作答）——无外推
+    // 必超时，有外推必须成功。
+    let shared = clock_adapter(150, Some(400), 100);
+    let adapters = build_adapters_from_shared(vec![b63_tool()], shared, "srv", 30, None);
+    assert_eq!(adapters.len(), 1);
+    let result = adapters[0].execute(serde_json::json!({})).await;
+    assert!(
+        !result.is_error,
+        "paused time must not count against budget: {result:?}"
+    );
+    assert!(
+        result.content.contains("clock mock done"),
+        "{}",
+        result.content
+    );
+}
+
+#[tokio::test]
+async fn b63_active_work_over_budget_still_times_out() {
+    // 无暂停：真实工作超预算照样超时（外推只认暂停，不放水）。
+    let shared = clock_adapter(250, None, 100);
+    let adapters = build_adapters_from_shared(vec![b63_tool()], shared, "srv", 30, None);
+    let result = adapters[0].execute(serde_json::json!({})).await;
+    assert!(result.is_error, "{result:?}");
+    assert!(result.content.contains("timed out"), "{}", result.content);
+}
+
+#[tokio::test]
+async fn b63_no_clock_client_keeps_legacy_single_timeout() {
+    // 无 wait_clock 的 client（MockClient 同款）= 既有路径：预算 None →
+    // timeout(self.timeout)，行为与升级前一致。
+    let mock = MockClient::new("legacy", vec![b63_tool()]);
+    mock.with_call_result(ToolCallResult::ok("legacy ok"));
+    let shared: std::sync::Arc<tokio::sync::Mutex<Box<dyn Client>>> =
+        std::sync::Arc::new(tokio::sync::Mutex::new(Box::new(mock)));
+    let adapters = build_adapters_from_shared(vec![b63_tool()], shared, "legacy", 5, None);
+    let result = adapters[0].execute(serde_json::json!({})).await;
+    assert!(!result.is_error, "{result:?}");
+    assert!(result.content.contains("legacy ok"), "{}", result.content);
+}

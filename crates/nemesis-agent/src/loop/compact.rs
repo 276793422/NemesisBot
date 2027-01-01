@@ -1239,9 +1239,19 @@ impl AgentLoop {
                     .await;
                 }
             } else {
+                // B3 压缩工件化（与 force 采纳点同款）：被覆盖段 [c..new_c_eff]
+                // 的工具结果原文存档 + 摘要尾部追加回查节。无进展守卫在
+                // 上方已用纯摘要估算判定——节在守卫之后追加，不参与省幅
+                // 对账（节体 ~3 行，且 best-effort 缺席不破坏对账语义）。
+                let archive_section =
+                    self.archive_newly_covered(&history, c, new_c_eff, session_key);
+                let adopted_text = match archive_section {
+                    Some(section) => format!("{}\n\n{section}", out.summary),
+                    None => out.summary,
+                };
                 instance.set_summary_cache(Some(crate::instance::SummaryCache {
                     covers_up_to: new_c_eff,
-                    text: out.summary,
+                    text: adopted_text,
                 }));
                 // 成功采用即清失败退避（2026-12-23 减法手术：旧 failures/
                 // no_progress/last_summary_tokens/救援轴记账全部退役——
@@ -1549,6 +1559,38 @@ impl AgentLoop {
             .await;
     }
 
+    /// B3 压缩工件化：把本次采纳新覆盖段 `history[from..to]` 的工具结果
+    /// 原文存档（per-call 文件 + index.md 追加索引），返回待追加到摘要
+    /// 尾部的「目录指针 + 回查约定」节。
+    ///
+    /// Best-effort 语义：archive root 未注入（测试/裸装配）、session_key
+    /// 为空、段内无工具结果、盘写全败——任一命中都返回 `None`，摘要原样
+    /// 采纳（与 B3 之前行为逐字节一致）；存档从不阻塞压缩采纳本身。
+    fn archive_newly_covered(
+        &self,
+        history: &[crate::types::ConversationTurn],
+        from: usize,
+        to: usize,
+        session_key: &str,
+    ) -> Option<String> {
+        if session_key.is_empty() {
+            return None;
+        }
+        let root = self.compaction_archive_root_path()?;
+        let from = from.min(history.len());
+        let to = to.min(history.len()).max(from);
+        let segment: Vec<&crate::types::ConversationTurn> = history[from..to].iter().collect();
+        // 无工具结果的段没有可搬家的原文——不出节（user/assistant 原文
+        // 已在 chat_log 无损落盘，档案只补工具结果这块结构化缺口）。
+        if segment.iter().all(|t| t.role != "tool") {
+            return None;
+        }
+        let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S%3f").to_string();
+        let outcome =
+            crate::compaction_archive::archive_segment(&root, session_key, &stamp, &segment, from);
+        crate::compaction_archive::render_archive_section(&outcome)
+    }
+
     /// `force_compression` 的参数化形态——`prefer_small=true` 时手动
     /// 入口（`/compact`）优先用 `agents.small_model` 跑摘要；自动压缩
     /// 路径维持 `false`（主模型，质量敏感不降档）。
@@ -1655,9 +1697,19 @@ impl AgentLoop {
             // consumed = new_c 原值，幂等行为不变）。
             let grounded = out.grounded;
             let new_c_eff = tool_safe_boundary(&history, out.consumed);
+            // B3 压缩工件化：被覆盖段 [current_c..new_c_eff] 的工具结果
+            // 原文存档（best-effort），摘要尾部追加「目录指针 + 回查约定」
+            // 节——压缩从「丢失」改「搬家」。存档失败/段内无工具结果 =
+            // 节缺席，摘要文本原样采纳（行为与 B3 之前逐字节一致）。
+            let archive_section =
+                self.archive_newly_covered(&history, current_c, new_c_eff, session_key);
+            let adopted_text = match archive_section {
+                Some(section) => format!("{}\n\n{section}", out.summary),
+                None => out.summary,
+            };
             instance.set_summary_cache(Some(crate::instance::SummaryCache {
                 covers_up_to: new_c_eff,
-                text: out.summary,
+                text: adopted_text,
             }));
             // F3 采纳计数：全前缀重摘归零，增量 +1（与 auto 路径同源语义，
             // 产物自报 `grounded`——校准轮降级成增量照常 +1；组件摘要不在
@@ -2368,7 +2420,9 @@ impl AgentLoop {
 // / 文本真相已上收 nemesis-prompts（aux 模块，真源归一）：
 // 七节 schema 与两类台账标题在此 re-export——本 crate 内既有 `super:*`
 // 消费方（branch_summary、ws2 测试）路径不变。
-pub(crate) use crate::prompt::{EXEC_LEDGER_HEADING, FILE_LEDGER_HEADING, SUMMARY_SCHEMA_SECTIONS};
+pub(crate) use crate::prompt::{
+    COMPACTION_ARCHIVE_HEADING, EXEC_LEDGER_HEADING, FILE_LEDGER_HEADING, SUMMARY_SCHEMA_SECTIONS,
+};
 
 /// 台账条目上限。长会话的文件操作无界膨胀会反噬摘要本身；超限保
 /// 首次出现顺序截断，并聚合一行诚实注记。
@@ -2621,8 +2675,8 @@ pub(crate) fn format_exec_ledger_section(exec: &[String]) -> Option<String> {
 fn strip_ledger_sections(text: &str) -> String {
     let file_word = FILE_LEDGER_HEADING.trim_start_matches('#').trim();
     let exec_word = EXEC_LEDGER_HEADING.trim_start_matches('#').trim();
-    let is_ledger_heading =
-        |l: &str| matches!(line_heading(l), Some(h) if h == file_word || h == exec_word);
+    let archive_word = COMPACTION_ARCHIVE_HEADING.trim_start_matches('#').trim();
+    let is_ledger_heading = |l: &str| matches!(line_heading(l), Some(h) if h == file_word || h == exec_word || h == archive_word);
     let mut kept: Vec<&str> = Vec::new();
     let mut in_ledger = false;
     for line in text.lines() {

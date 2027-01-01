@@ -2957,3 +2957,143 @@ fn registry_write_is_atomic_replace_without_temp_litter() {
     entries.sort();
     assert_eq!(entries, ["acp_sessions.json"], "原子写不得残留临时文件");
 }
+
+// ---------------------------------------------------------------------------
+// A1 修复：上下文持久化往返（persist_loop_context / restore_loop_context）
+// ---------------------------------------------------------------------------
+
+/// A1 修复回归锁背景：run_with_trace 绕过 finalize_turn_shared（store 写回
+/// 只在那里面），修复前 ACP 链路 store 恒空、水合只装 history 不恢复
+/// summary——压缩投影在 LRU 重装/进程重启后丢失，模型上下文回退全量
+/// 原始轮（压缩白做）。
+fn ctx_turn(role: &str, content: &str) -> nemesis_agent::types::ConversationTurn {
+    nemesis_agent::types::ConversationTurn {
+        role: role.to_string(),
+        content: content.to_string(),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        timestamp: chrono::Local::now().to_rfc3339(),
+        reasoning_content: None,
+        tool_name: None,
+        tool_result_projection: None,
+        image_refs: Vec::new(),
+    }
+}
+
+#[test]
+fn context_persist_restore_roundtrip_recovers_history_and_summary() {
+    let store = nemesis_agent::session::SessionStore::new_in_memory();
+    let key = "acp:ctx-roundtrip";
+    let a =
+        nemesis_agent::instance::AgentInstance::new(nemesis_agent::types::AgentConfig::default());
+    a.set_history(vec![
+        ctx_turn("user", "u1"),
+        ctx_turn("assistant", "a1"),
+        ctx_turn("user", "u2"),
+    ]);
+    a.set_summary_cache(Some(nemesis_agent::instance::SummaryCache {
+        covers_up_to: 2,
+        text: "SUMMARY-1".to_string(),
+    }));
+
+    persist_loop_context(&store, &a, key);
+
+    let b =
+        nemesis_agent::instance::AgentInstance::new(nemesis_agent::types::AgentConfig::default());
+    restore_loop_context(&store, &b, key);
+    let history = b.get_history();
+    assert_eq!(history.len(), 3, "history 应全量恢复");
+    assert_eq!(history[0].content, "u1");
+    assert_eq!(history[2].role, "user");
+    let cache = b.get_summary_cache();
+    assert!(
+        cache.is_some(),
+        "summary cache 必须随水合恢复（修复前恒 None = 压缩投影丢失）"
+    );
+    let cache = cache.unwrap();
+    assert_eq!(cache.covers_up_to, 2, "covers_up_to 应原样恢复");
+    assert_eq!(cache.text, "SUMMARY-1");
+}
+
+#[test]
+fn context_restore_without_summary_leaves_cache_none() {
+    let store = nemesis_agent::session::SessionStore::new_in_memory();
+    let key = "acp:ctx-nosum";
+    let a =
+        nemesis_agent::instance::AgentInstance::new(nemesis_agent::types::AgentConfig::default());
+    a.set_history(vec![ctx_turn("user", "u1"), ctx_turn("assistant", "a1")]);
+    persist_loop_context(&store, &a, key);
+
+    let b =
+        nemesis_agent::instance::AgentInstance::new(nemesis_agent::types::AgentConfig::default());
+    restore_loop_context(&store, &b, key);
+    assert_eq!(b.get_history().len(), 2, "history 照常恢复");
+    assert!(
+        b.get_summary_cache().is_none(),
+        "无摘要时 cache 必须保持 None（不得伪造空摘要投影）"
+    );
+}
+
+#[test]
+fn context_restore_maps_missing_covers_like_gateway() {
+    // legacy/self-heal 产物：store 有 history + summary 但 covers 字段缺失
+    // → gateway 同款映射（前置 system 轮数.max(1)）。无 system 轮时 = 1。
+    let store = nemesis_agent::session::SessionStore::new_in_memory();
+    let key = "acp:ctx-legacy";
+    store.get_or_create(key);
+    store.set_history(
+        key,
+        vec![
+            nemesis_agent::session::StoredMessage::from(&ctx_turn("user", "u1")),
+            nemesis_agent::session::StoredMessage::from(&ctx_turn("assistant", "a1")),
+            nemesis_agent::session::StoredMessage::from(&ctx_turn("user", "u2")),
+        ],
+    );
+    store.set_summary(key, "LEGACY-SUMMARY");
+    // 刻意不写 summary_covers_up_to（模拟 legacy 文件）。
+
+    let b =
+        nemesis_agent::instance::AgentInstance::new(nemesis_agent::types::AgentConfig::default());
+    restore_loop_context(&store, &b, key);
+    let cache = b
+        .get_summary_cache()
+        .expect("legacy summary 也必须恢复（浮动注入形态）");
+    assert_eq!(cache.text, "LEGACY-SUMMARY");
+    assert_eq!(
+        cache.covers_up_to, 1,
+        "无 system 轮的 legacy covers 映射 = system 前缀数.max(1) = 1"
+    );
+}
+
+#[test]
+fn context_persist_empty_instance_is_clean_noop() {
+    let store = nemesis_agent::session::SessionStore::new_in_memory();
+    let key = "acp:ctx-empty";
+    let a =
+        nemesis_agent::instance::AgentInstance::new(nemesis_agent::types::AgentConfig::default());
+    persist_loop_context(&store, &a, key);
+    let b =
+        nemesis_agent::instance::AgentInstance::new(nemesis_agent::types::AgentConfig::default());
+    restore_loop_context(&store, &b, key);
+    assert!(
+        b.get_history().is_empty(),
+        "空 instance 往返不得凭空造出历史"
+    );
+    assert!(b.get_summary_cache().is_none());
+}
+
+#[test]
+fn context_restore_empty_store_leaves_instance_untouched() {
+    let store = nemesis_agent::session::SessionStore::new_in_memory();
+    let key = "acp:ctx-fresh";
+    let b =
+        nemesis_agent::instance::AgentInstance::new(nemesis_agent::types::AgentConfig::default());
+    b.set_history(vec![ctx_turn("user", "seed")]);
+    restore_loop_context(&store, &b, key);
+    assert_eq!(
+        b.get_history().len(),
+        1,
+        "store 空时不得清掉调用方已有历史（fresh session 常态）"
+    );
+    assert!(b.get_summary_cache().is_none());
+}

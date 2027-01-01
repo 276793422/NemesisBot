@@ -427,17 +427,74 @@ impl Tool for ArcClientAdapter {
         // 锁获取在超时窗外（BUG-20261128-028，与 McpAdapter::execute 同族）：
         // 排队等锁是调度语义，不计入执行预算。
         let mut guard = self.client.lock().await;
-        let call = guard.call_tool(&self.mcp_tool.name, args_value);
-        let result = match timeout(self.timeout, call).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(e)) => {
-                return ToolResult::err(format!("MCP tool '{}' error: {}", self.mcp_tool.name, e));
+        // B63：等待时钟在场 = 任务轮询路径——用户在问题卡上作答的时间经
+        // begin_call/paused_total 从执行预算扣除（外推超时闸）。
+        let clock = guard.wait_clock();
+        if let Some(clock) = &clock {
+            clock.begin_call();
+        }
+        let budget = guard.call_budget(&self.mcp_tool).unwrap_or(self.timeout);
+        let call = guard.call_tool_with_task_support(
+            &self.mcp_tool.name,
+            args_value,
+            crate::tasks::TaskSupport::from_tool(&self.mcp_tool),
+        );
+
+        let result = match clock {
+            None => {
+                // 无等待时钟（mock/测试双与不装钩子的实现）= 既有路径：
+                // 单层 timeout 包裹。
+                match timeout(self.timeout.max(budget), call).await {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(e)) => {
+                        return ToolResult::err(format!(
+                            "MCP tool '{}' error: {}",
+                            self.mcp_tool.name, e
+                        ));
+                    }
+                    Err(_) => {
+                        return ToolResult::err(format!(
+                            "MCP tool '{}' timed out after {:?}",
+                            self.mcp_tool.name, self.timeout
+                        ));
+                    }
+                }
             }
-            Err(_) => {
-                return ToolResult::err(format!(
-                    "MCP tool '{}' timed out after {:?}",
-                    self.mcp_tool.name, self.timeout
-                ));
+            Some(clock) => {
+                // 任务路径：超时闸 = 预算 + 累计暂停（deadline 每轮重算——
+                // 暂停发生在循环中途也要顺延）；暂停期间只睡短切片（恢复
+                // 即醒），非暂停期睡到 deadline。绝不 timeout-drop 内层
+                // call future（任务轮询被 drop = server 侧任务悬挂无主）。
+                let started = std::time::Instant::now();
+                tokio::pin!(call);
+                loop {
+                    let deadline = started + budget + clock.paused_total();
+                    let now = std::time::Instant::now();
+                    if now >= deadline && !clock.is_paused() {
+                        return ToolResult::err(format!(
+                            "MCP tool '{}' timed out after {:?}",
+                            self.mcp_tool.name, budget
+                        ));
+                    }
+                    let nap = if clock.is_paused() {
+                        Duration::from_millis(250)
+                    } else {
+                        deadline.saturating_duration_since(now)
+                    };
+                    tokio::select! {
+                        biased;
+                        r = &mut call => match r {
+                            Ok(result) => break result,
+                            Err(e) => {
+                                return ToolResult::err(format!(
+                                    "MCP tool '{}' error: {}",
+                                    self.mcp_tool.name, e
+                                ));
+                            }
+                        },
+                        _ = tokio::time::sleep(nap) => {}
+                    }
+                }
             }
         };
 

@@ -77,3 +77,75 @@ fn sudo_is_not_a_pass_through_wrapper() {
     assert!(!has_opaque_wrapper("sudo git status"));
     assert_eq!(reduce_command("sudo git status"), "sudo *");
 }
+
+// —— wsl 透传（B48 五形态批次，2027-01-01）——
+//
+// r14 B48 语料 wrap008 漏网形态收口：`wsl [选项] [命令]` 命令执行面
+// 透传（选项文法见 wrapper_opts "wsl" 臂），管理子命令面刻意不建模
+// → Opaque fail-closed。`-e`/`--exec` 是选项段结束符特判（其后就是
+// 内层命令本身）。
+
+#[test]
+fn wsl_direct_form_passes_through_to_inner_command() {
+    // `wsl rm -rf build` 在 Linux 侧执行 rm——归约必须见内层命令
+    // （此前整段退 `wsl *`，宿主侧规则看不见内层）。
+    assert!(!has_opaque_wrapper("wsl rm -rf build"));
+    assert_eq!(reduce_command("wsl rm -rf build"), "rm *");
+}
+
+#[test]
+fn wsl_modeled_options_stay_transparent() {
+    // 带参选项（-d/-u/--cd/--shell-type）按两格消费后继续解析，内层
+    // 命令头不错位；敏感 flag 细化穿透 wsl（B26 同一机制作用于内层）。
+    assert_eq!(reduce_command("wsl -d Ubuntu rm -rf build"), "rm *");
+    assert_eq!(reduce_command("wsl -u root git status"), "git status");
+    assert_eq!(reduce_command("wsl --cd /tmp git status"), "git status");
+    assert_eq!(
+        reduce_command("wsl -u root git push --force origin main"),
+        "git push --force *"
+    );
+}
+
+#[test]
+fn wsl_exec_flag_ends_option_section() {
+    // `-e`/`--exec`「不经 shell 直接执行」：若按带参选项吞掉，`wsl -e
+    // rm -rf x` 的 rm 会错位成选项参数、内层头成 -rf，规则全部落空。
+    assert!(!has_opaque_wrapper("wsl -e rm -rf x"));
+    assert_eq!(reduce_command("wsl -e rm -rf x"), "rm *");
+    assert_eq!(reduce_command("wsl --exec rm -rf x"), "rm *");
+}
+
+#[test]
+fn wsl_management_options_are_opaque() {
+    // 管理子命令面（多参选项/管理形态）刻意不建模 → 不透明（猜错管理
+    // 面文法把载荷当命令头比不透传更危险）：不派生任何记忆规则。
+    for cmd in [
+        "wsl --import distro C:\\imgs C:\\tar",
+        "wsl --export Ubuntu C:\\bak",
+        "wsl --set-version Ubuntu 1",
+        "wsl --list --verbose",
+        "wsl --status",
+    ] {
+        assert!(has_opaque_wrapper(cmd), "应判不透明: {cmd}");
+        assert_eq!(reduce_command(cmd), "", "不透明不派生规则: {cmd}");
+    }
+}
+
+#[test]
+fn wsl_exe_and_path_forms_hit_wrapper_table() {
+    // basename 归一 + .exe 剥除（program_base）对 wsl 同样生效。
+    assert_eq!(reduce_command("wsl.exe rm -rf build"), "rm *");
+    assert_eq!(
+        reduce_command("C:\\Windows\\System32\\wsl.exe rm -rf build"),
+        "rm *"
+    );
+}
+
+#[test]
+fn wsl_interpreter_payload_stays_existing_boundary() {
+    // `wsl bash -c "…"` 解释器载荷是既有边界（r14 wrap 族拍板范围外）：
+    // 透传后归约停在解释器头 `bash *`，载荷判定归引号展平 flag 扫描与
+    // 出口闸（wrap009 语义，不因透传化变化）。
+    assert!(!has_opaque_wrapper("wsl bash -c \"rm -rf build\""));
+    assert_eq!(reduce_command("wsl bash -c \"rm -rf build\""), "bash *");
+}

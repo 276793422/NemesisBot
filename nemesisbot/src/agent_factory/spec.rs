@@ -547,6 +547,13 @@ pub fn build_agent_loop_from_spec(
     let spill_root =
         nemesis_path::resolve_spill_dir_in_workspace(&nemesis_path::workspace_dir(&shared.home));
     agent_loop.set_spill_root(spill_root);
+    // B3 压缩工件化：项目 loop 同主 workspace 锚（档案在主 workspace
+    // logs/ 下——项目目录是用户真实工作树，资产区树不落进去）。
+    agent_loop.set_compaction_archive_root(
+        nemesis_path::resolve_compaction_archive_dir_in_workspace(&nemesis_path::workspace_dir(
+            &shared.home,
+        )),
+    );
     // 指令链（AGENTS.md/CLAUDE.md）根锚项目目录——项目可带自己的指令
     // 文件，与主 workspace 互不影响。
     agent_loop.set_workspace_root(project_dir.clone());

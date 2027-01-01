@@ -11,9 +11,10 @@ use nemesis_config::McpConfig;
 use tracing::{info, warn};
 
 use crate::adapter::{self, Tool};
-use crate::client::{Client, McpClient};
+use crate::client::{Client, ElicitationHandler, McpClient};
 use crate::http_transport::{HttpTransport, sanitize_url_for_log};
 use crate::stdio_transport::StdioTransport;
+use crate::tasks::{FileTaskJournal, TaskJournal};
 use crate::types::{McpTool, Resource, ServerConfig, ServerInfo};
 
 // ---------------------------------------------------------------------------
@@ -55,6 +56,19 @@ pub struct McpManager {
     /// 单一消费点——stdio server 的相对路径命令随 gateway 部署形态
     /// （终端/托盘自启/任务计划的进程 cwd）漂移的根修。
     working_dir: Option<PathBuf>,
+    /// MCP Tasks 任务日志目录（B63；gateway 装配注入
+    /// `<workspace>/logs/mcp_tasks`；None = 任务句柄不落盘——崩溃后无从
+    /// 续轮询，CLI 直连/测试形态）。`discover_tools` 是单一消费点：
+    /// server 条目 `tasks` 显式 opt-in 且本槽在场时，具体 client 装箱前
+    /// 注入 `FileTaskJournal`；挂载成功后分离 sweep 恢复 pending 任务。
+    task_journal_root: Option<PathBuf>,
+    /// MCP elicitation 宿主回调（B68 经典实时面 + B63 任务 input_required
+    /// 面；gateway 装配注入问题卡桥接）。`discover_tools` 是单一消费点：
+    /// 具体 client 装箱前注入——`elicitation` 能力声明只在握手时决定
+    /// （handler 在场才向 server 声明），因此必须在 `initialize` 之前。
+    /// None = 经典实时 elicitation 回落传输默认处置（-32601），任务
+    /// input_required 无人应答（等待时钟不暂停，按预算/轮次照常收口）。
+    elicitation_handler: Option<Arc<dyn ElicitationHandler>>,
     /// server 名 → ack 时序列化配置指纹（BUG-20261217-019）。ack 语义：
     /// 该 server 的工具已成功挂载时刻的定义快照；热重载对账单一真相源
     /// （ghost = ack 在册但配置缺席；changed = 同名但指纹漂移）。
@@ -97,6 +111,8 @@ impl McpManager {
             browser_profile: None,
             image_sink: None,
             working_dir: None,
+            task_journal_root: None,
+            elicitation_handler: None,
             acked_servers: std::collections::HashMap::new(),
             runtime_stale_flags: std::sync::Mutex::new(std::collections::HashMap::new()),
             mounted_clients: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -142,6 +158,31 @@ impl McpManager {
     /// 当前生效的图像落盘槽（可观测面）。
     pub fn image_sink(&self) -> Option<&crate::adapter::McpImageSink> {
         self.image_sink.as_ref()
+    }
+
+    /// 设置 MCP Tasks 任务日志目录（B63；须在 `discover_tools` 之前调用，
+    /// 与 browser profile 同时序约定；None = 任务句柄不落盘旧行为）。
+    /// 每个 opt-in server 的 client 各持一份 `FileTaskJournal`
+    /// （`<root>/<sanitize(server)>.jsonl`）。
+    pub fn set_task_journal_root(&mut self, root: Option<PathBuf>) {
+        self.task_journal_root = root;
+    }
+
+    /// 当前生效的 MCP Tasks 任务日志目录（可观测面）。
+    pub fn task_journal_root(&self) -> Option<&std::path::Path> {
+        self.task_journal_root.as_deref()
+    }
+
+    /// 设置 MCP elicitation 宿主回调（B68/B63；须在 `discover_tools` 之前
+    /// 调用——能力声明只在握手时决定；None = 经典实时面回落传输默认
+    /// 处置 -32601）。
+    pub fn set_elicitation_handler(&mut self, handler: Option<Arc<dyn ElicitationHandler>>) {
+        self.elicitation_handler = handler;
+    }
+
+    /// 当前生效的 elicitation 宿主回调（可观测面）。
+    pub fn elicitation_handler(&self) -> Option<&Arc<dyn ElicitationHandler>> {
+        self.elicitation_handler.as_ref()
     }
 
     // -----------------------------------------------------------------------
@@ -687,14 +728,38 @@ impl McpManager {
         // 侧按 server 配置执行——未 opt-in 的 server 目录在场也不注入）。
         // cwd 锚点随此处注入（BUG-20261123-037）：stdio server 的相对
         // 路径命令按 workspace 根解析，不随 gateway 部署 cwd 漂移。
-        let mut client: Box<dyn Client> = match McpClient::from_server_config_with_profile_cwd(
+        let mut concrete = match McpClient::from_server_config_with_profile_cwd(
             server,
             self.browser_profile.as_deref(),
             self.working_dir.clone(),
         ) {
-            Ok(c) => Box::new(c),
+            Ok(c) => c,
             Err(e) => return Err(e.to_string()),
         };
+        // 注入面（装箱前 + initialize 前——elicitation 能力声明按 handler
+        // 在场与否在握手时决定）：
+        // - server label 恒注入（问题卡 `[MCP:<server>]` 前缀 / 任务日志
+        //   归属 / 日志检索键）；
+        // - elicitation handler 在场才注入（client 侧同一契约：None =
+        //   经典实时面回落传输默认处置 -32601）；
+        // - task support 按 server 条目 `tasks` 显式 opt-in（缺省 false =
+        //   普通 MCP server 零变化：握手不提议 2025-11-25、tools/call 不带
+        //   task 增强）；journal 在场才带上（崩溃续轮询面；CLI/测试形态
+        //   None = 句柄不落盘）。
+        concrete = concrete.with_server_label(&server.name);
+        if let Some(h) = &self.elicitation_handler {
+            concrete = concrete.with_elicitation_handler(h.clone());
+        }
+        if server.tasks {
+            let journal = self
+                .task_journal_root
+                .as_ref()
+                .map(|root| -> Arc<dyn TaskJournal> {
+                    Arc::new(FileTaskJournal::new(root, &server.name))
+                });
+            concrete = concrete.with_task_support(journal);
+        }
+        let mut client: Box<dyn Client> = Box::new(concrete);
         // B70 记账点：本 client 的目录陈旧旗标 Arc（与 manager 共享）。只在
         // **发现成功**后登记（见函数尾部）——失败臂 client 被丢弃、旗标
         // 永不再置位；记在 initialize 之前会把在册旧 client 的条目顶成死
@@ -752,11 +817,40 @@ impl McpManager {
             // 从此有人置位；失败臂登记表保持发现前的条目（在册旧 client
             // 的旗标与连接）不动。连接句柄同规则：目录非空才登记（零工具
             // = 无适配器持连接，与旧行为一致——连接随发现结束即释放）。
+            // B63 重启续轮询：opt-in server 挂载成功后分离 sweep（持共享
+            // 句柄锁跑 `resume_pending_tasks`——终态取数/过期取消/无能力
+            // 全取消都在 client 内部定性）。零工具 server 连接随发现结束
+            // 即释放，不 spawn（对死连接 sweep 无意义）。结果只进日志——
+            // 续完的结果不回灌对话（本轮会话早已结束，诚实边界）。
+            let sweep_shared = if server.tasks && !tools.is_empty() {
+                Some(shared.clone())
+            } else {
+                None
+            };
             self.note_runtime_stale_flag(&server.name, stale_flag);
             self.note_mounted_client(
                 &server.name,
                 if tools.is_empty() { None } else { Some(shared) },
             );
+            if let Some(sweep_shared) = sweep_shared {
+                let sweep_server = server.name.clone();
+                tokio::spawn(async move {
+                    let mut guard = sweep_shared.lock().await;
+                    match guard.resume_pending_tasks().await {
+                        Ok(n) if n > 0 => info!(
+                            server = %sweep_server,
+                            "[McpManager] MCP Tasks 重启续轮询处理 {} 条 pending 任务（结果进任务日志）",
+                            n
+                        ),
+                        Ok(_) => {}
+                        Err(e) => warn!(
+                            server = %sweep_server,
+                            "[McpManager] MCP Tasks 重启续轮询失败（条目留日志待下次挂载）: {}",
+                            e
+                        ),
+                    }
+                });
+            }
         }
         discovered.map_err(|e| format!("Failed to discover tools from '{}': {}", server.name, e))
     }

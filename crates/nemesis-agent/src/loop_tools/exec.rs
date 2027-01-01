@@ -243,7 +243,7 @@ impl CompiledDenyEntry {
     }
 }
 
-/// 内置默认词表编译（42 条单一真相源投影）。
+/// 内置默认词表编译（45 条单一真相源投影）。
 fn builtin_deny_entries() -> Vec<CompiledDenyEntry> {
     nemesis_tools::shell::DEFAULT_EXEC_DENY_ENTRIES
         .iter()
@@ -252,7 +252,7 @@ fn builtin_deny_entries() -> Vec<CompiledDenyEntry> {
 }
 
 /// 生效词表合成（2026-11-20 危险闸语义，单一纯函数，热读路径消费）：
-/// 0. `deny_enabled=false`（2026-12-09 总开关）= 内置 42 条与 custom
+/// 0. `deny_enabled=false`（2026-12-09 总开关）= 内置 45 条与 custom
 ///    替换表**整表不参与**（WARN 留痕——防线被 config 显式关闭必须是
 ///    有声动作）；`deny_extra` 不受总开关管辖，仍照常追加（关闭总闸
 ///    ≠ 作废用户显式意志）；

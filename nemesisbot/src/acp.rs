@@ -2076,28 +2076,24 @@ impl SessionFactory for RealSessionFactory {
             let _ = &gate; // no-security 编译下 gate 仍被 session 持有语义引用
             let instance = nemesis_agent::instance::AgentInstance::new(agent_loop.config().clone());
             let session_key = format!("acp:{session_id}");
-            // B67 历史水合：store 条目在（上轮落盘）→ 直接装载；store 双缺失
+            // B67 历史水合 + A1 修复：store → instance 全量上下文水合
+            //（history + summary cache，见 restore_loop_context）。store 双缺失
             // → get_or_create 走自愈重建（chat_log 回放，gateway 侧
             // get_or_create_instance 同一机制）。LRU 重装/进程重启后模型
-            // 上下文真·续上（轮边界 chat_log 行是持久真相源，见 LoopDriver）。
-            {
-                let sess_dir = crate::common::sessions_dir(&self.home);
-                let store = nemesis_agent::session::SessionStore::new_with_storage(&sess_dir);
-                let stored = store.get_or_create(&session_key);
-                if !stored.messages.is_empty() {
-                    let history: Vec<nemesis_agent::types::ConversationTurn> = stored
-                        .messages
-                        .into_iter()
-                        .map(nemesis_agent::types::ConversationTurn::from)
-                        .collect();
-                    instance.set_history(history);
-                }
-            }
+            // 上下文真·续上且压缩投影不丢。store Arc 进 LoopDriver：每轮
+            // prompt 收尾 persist_loop_context 写回（run_with_trace 绕过
+            // finalize_turn_shared，收尾补持久化）。
+            let sess_dir = crate::common::sessions_dir(&self.home);
+            let store = Arc::new(nemesis_agent::session::SessionStore::new_with_storage(
+                &sess_dir,
+            ));
+            restore_loop_context(&store, &instance, &session_key);
             Ok(Box::new(LoopDriver {
                 agent_loop,
                 instance: Arc::new(instance),
                 event_rx,
                 session_key,
+                store,
             }) as Box<dyn PromptDriver>)
         })
     }
@@ -2111,6 +2107,94 @@ struct LoopDriver {
     instance: Arc<nemesis_agent::instance::AgentInstance>,
     event_rx: tokio::sync::broadcast::Receiver<nemesis_types::agent::AgentEvent>,
     session_key: String,
+    /// 会话 store（A1 修复）：收尾 `persist_loop_context` 写回模型上下文
+    /// （history + summary 投影）。与 chat_log 的分工对齐 gateway 主链路：
+    /// store = 模型上下文真相源（含工具轮 + summary 投影 + trim 摘要兜底），
+    /// chat_log = 文本日志与 session/load 重放源。
+    store: Arc<nemesis_agent::session::SessionStore>,
+}
+
+/// 会话上下文水合（store → instance）：history + summary cache 一并恢复。
+/// gateway `AgentLoop::get_or_create_instance`（turn.rs）同款语义——A1 修复
+/// 前 ACP 只装 history、不恢复 summary：压缩投影只存在于 instance 内存，
+/// LRU 逐出/进程重启后模型上下文回退全量原始轮（压缩白做）+ self-heal
+/// 截断无摘要兜底。covers 缺失（legacy 文件/self-heal 重建产物）按 gateway
+/// 映射：前置 system 轮数.max(1) —— summary 浮动注入、全量 verbatim 发送。
+/// store 从未写过（修复前的旧会话）→ get_or_create 内部 self-heal（chat_log
+/// 回放）兜底，行为与修复前一致。
+fn restore_loop_context(
+    store: &nemesis_agent::session::SessionStore,
+    instance: &nemesis_agent::instance::AgentInstance,
+    session_key: &str,
+) {
+    let stored = store.get_or_create(session_key);
+    if stored.messages.is_empty() {
+        return;
+    }
+    let history: Vec<nemesis_agent::types::ConversationTurn> = stored
+        .messages
+        .into_iter()
+        .map(nemesis_agent::types::ConversationTurn::from)
+        .collect();
+    instance.set_history(history);
+    if stored.summary.is_empty() {
+        return;
+    }
+    let history = instance.get_history();
+    if history.is_empty() {
+        return;
+    }
+    let c = match stored.summary_covers_up_to {
+        Some(c) => c.clamp(1, history.len()),
+        None => history
+            .iter()
+            .take_while(|t| t.role == "system")
+            .count()
+            .max(1),
+    };
+    instance.set_summary_cache(Some(nemesis_agent::instance::SummaryCache {
+        covers_up_to: c,
+        text: stored.summary,
+    }));
+}
+
+/// 会话上下文持久化（instance → store）：summary cache + history 写回。
+/// `run_with_trace` 绕过 `finalize_turn_shared`（store 写回只在那里面）——
+/// A1 修复前 ACP 链路 store 恒空。写回与 gateway finalize 同构且**顺序一致**：
+/// 先写 summary+covers、再 set_history（其内部 trim_to_limit 读 covers 决定
+/// 可丢段——本轮刚压缩时若先写 history，trim 会拿旧 covers 判界，随后写入
+/// 的新 covers 相对被 drain 前移的历史虚高，后续 trim 可能丢掉摘要未覆盖的
+/// verbatim 轮）、save 落盘。gateway 的 cache_changed 闸（仅 cache 相对装载
+/// 快照变化才写 summary——防 turn 在飞时并发压缩已把更新摘要写入 store、
+/// 被 stale 快照覆盖）在此**无对应威胁面**：ACP 每会话 turn_lock 串行（无
+/// 并发 turn）、无实例池、无 /compact 旁路通道，进程内单写者——无条件写
+/// 回是冗余写，不是覆盖风险；None-cache 分支与 gateway 一致从不触碰
+/// store 摘要（不清空）。失败 warn 不上抛（尽力而为——写回失败降级
+/// self-heal 重建，不得影响已完成的 turn 结局投递）。
+fn persist_loop_context(
+    store: &nemesis_agent::session::SessionStore,
+    instance: &nemesis_agent::instance::AgentInstance,
+    session_key: &str,
+) {
+    let cache = instance.get_summary_cache();
+    let stored: Vec<nemesis_agent::session::StoredMessage> = instance
+        .get_history()
+        .iter()
+        .map(nemesis_agent::session::StoredMessage::from)
+        .collect();
+    store.get_or_create(session_key);
+    if let Some(cache) = cache {
+        store.set_summary(session_key, &cache.text);
+        store.set_summary_covers_up_to(session_key, Some(cache.covers_up_to));
+    }
+    store.set_history(session_key, stored);
+    if let Err(e) = store.save(session_key) {
+        tracing::warn!(
+            session_key = %session_key,
+            error = %e,
+            "[ACP] 会话上下文 store 写回失败——重装将走 chat_log 自愈重建（无摘要兜底）"
+        );
+    }
 }
 
 /// hook 事件 → `session/update` 载荷。TodoUpdated/ModeChanged/审批/
@@ -2247,6 +2331,9 @@ impl PromptDriver for LoopDriver {
             let row =
                 Self::assistant_row_text(cancel.is_cancelled(), done.as_ref(), error.as_ref());
             Self::persist_assistant_row(&self.session_key, &row);
+            // A1 修复：上下文持久化（assistant 行落盘后同点写 store——
+            // history + summary 投影；失败 warn 不上抛，不影响结局投递）。
+            persist_loop_context(&self.store, &self.instance, &self.session_key);
             // 结局判定（run_detached 同序：Done 优先；取消优先于一切——
             // token 已触发时结局必为 cancelled，符合 spec「即使底层异常
             // 也回 cancelled」）。

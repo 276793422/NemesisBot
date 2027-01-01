@@ -37,6 +37,10 @@ pub mod checkpoint;
 /// run_checks）真实执行后的管线侧确定性记账——交付证据 `$.delivery.checks`
 /// 的捕获源，见模块头诚实边界。
 pub mod checks_capture;
+/// 压缩工件化（B51 治本 · B3）：压缩采纳时把被覆盖段工具结果原文
+/// 存档 + 追加式索引，摘要只带「目录指针 + 回查约定」节——压缩从
+/// 「丢失」改「搬家」，模型可 read_file/grep 回读原文。
+pub mod compaction_archive;
 // Canvas widget：```canvas 块检出 + JS 语法预检（终答判定处消费）。
 pub mod canvas;
 /// （codemode）：`code_run` QuickJS 脚本工具——脚本内
@@ -99,6 +103,9 @@ pub mod loop_tools;
 /// （loop 侧接线在 `r#loop::mandate_guard`）。
 pub mod mandate_guard;
 pub mod mcp_bridge;
+/// B68/B63：MCP elicitation → Dashboard 问题卡桥（form schema 映射 +
+/// QuestionAsker 槽晚读；工厂按问题面判定装配）。
+pub mod mcp_elicitation;
 pub mod memory;
 pub mod message_preprocess;
 pub mod probe;

@@ -119,6 +119,10 @@ mod exec_deny_tests;
 // is_safe_command ×2 / 命令守卫参照）。
 #[cfg(test)]
 mod disk_format_drift_tests;
+// B48 五形态判定跨层 drift 测试（fork bomb 经典+具名 / dd 块设备 /
+// chmod 递归根：四点同判 + Guard 宽口径审批出路分层单列）。
+#[cfg(test)]
+mod b48_forms_drift_tests;
 // exec 段两键热读测试（2026-11-20 C4 热生效语义）：path 缺席=构造期
 // 旧行为 / mtime 现读 / 读坏保持上次值 / 装配臂同源语义 / execute 端到端。
 #[cfg(test)]

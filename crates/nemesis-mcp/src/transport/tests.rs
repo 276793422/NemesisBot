@@ -486,6 +486,7 @@ fn recorded_request_debug() {
     let rr = RecordedRequest {
         method: "m".into(),
         params: None,
+        id: None,
     };
     let debug = format!("{:?}", rr);
     assert!(debug.contains("\"m\""));
@@ -546,4 +547,187 @@ fn b68_server_request_reply_capability_request_minus_32601() {
         data.contains("sampling/createMessage") && data.contains("capability not declared"),
         "data 必须带方法名与能力未宣告语义，实际 {data}"
     );
+}
+
+// ===========================================================================
+// 入站钩子（B63/B68）：回执信封三结局 / 等待回补算法 / mock 入站脚本分发
+// ===========================================================================
+
+struct FixedHandler(InboundReply);
+
+#[async_trait]
+impl InboundRequestHandler for FixedHandler {
+    async fn handle_inbound(
+        &self,
+        _method: &str,
+        _params: Option<serde_json::Value>,
+    ) -> InboundReply {
+        self.0.clone()
+    }
+}
+
+fn tools_call_request(id: i64) -> TransportRequest {
+    TransportRequest {
+        jsonrpc: "2.0".into(),
+        id: Some(serde_json::Value::Number(id.into())),
+        method: "tools/call".into(),
+        params: Some(serde_json::json!({"name": "x"})),
+    }
+}
+
+#[test]
+fn b68_inbound_reply_envelope_three_outcomes() {
+    // Result：以给定 result 应答，id 原样回填
+    let ok = inbound_reply_envelope(
+        &serde_json::json!("srv-9"),
+        "elicitation/create",
+        InboundReply::Result(serde_json::json!({"action": "accept", "content": {"a": 1}})),
+    );
+    assert_eq!(
+        ok,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "srv-9",
+            "result": {"action": "accept", "content": {"a": 1}}
+        })
+    );
+
+    // Error：客户端明确拒绝（如规范要求回 -32602 的场景）
+    let rejected = inbound_reply_envelope(
+        &serde_json::json!(4),
+        "elicitation/create",
+        InboundReply::Error(TransportError::new(-32602, "url mode not supported")),
+    );
+    assert_eq!(rejected["id"], 4);
+    assert!(rejected.get("result").is_none());
+    assert_eq!(rejected["error"]["code"], -32602);
+
+    // Default：回落传输默认处置（ping 空 result / 其余 -32601）
+    let ping = inbound_reply_envelope(&serde_json::json!(1), "ping", InboundReply::Default);
+    assert_eq!(ping["result"], serde_json::json!({}));
+    let other = inbound_reply_envelope(
+        &serde_json::json!(1),
+        "elicitation/create",
+        InboundReply::Default,
+    );
+    assert_eq!(other["error"]["code"], -32601);
+}
+
+#[test]
+fn b68_rebate_wait_caps_cumulative_extension() {
+    // 额度内的等待全额回补、从额度扣减
+    let mut budget = MAX_INBOUND_WAIT_EXTENSION;
+    assert_eq!(
+        rebate_wait(Duration::from_secs(3), &mut budget),
+        Duration::from_secs(3)
+    );
+    assert_eq!(budget, MAX_INBOUND_WAIT_EXTENSION - Duration::from_secs(3));
+
+    // 超额度的等待只回补到封顶，额度归零
+    let mut budget = Duration::from_secs(10);
+    assert_eq!(
+        rebate_wait(Duration::from_secs(900), &mut budget),
+        Duration::from_secs(10)
+    );
+    assert_eq!(budget, Duration::ZERO);
+
+    // 额度耗尽后同一次 send 里的后续请求不再回补（循环发请求的 server
+    // 不能把一次调用拖成永挂）
+    assert_eq!(
+        rebate_wait(Duration::from_secs(5), &mut budget),
+        Duration::ZERO
+    );
+    assert_eq!(rebate_wait(Duration::ZERO, &mut budget), Duration::ZERO);
+
+    // 封顶值与调用级暂停上限同值（两处上限对齐才不会错位）
+    assert_eq!(
+        MAX_INBOUND_WAIT_EXTENSION,
+        crate::wait_clock::MAX_PAUSE_PER_CALL
+    );
+}
+
+#[tokio::test]
+async fn b68_mock_inbound_script_dispatches_to_handler_and_records_reply() {
+    let mut t = MockTransport::new_connected();
+    // mock 声明支持入站钩子
+    assert!(
+        t.set_inbound_handler(Some(Arc::new(FixedHandler(InboundReply::Result(
+            serde_json::json!({"action": "accept", "content": {"city": "Berlin"}})
+        )))))
+    );
+    t.add_success("tools/call", serde_json::json!({"content": []}));
+    t.queue_inbound(
+        "tools/call",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "srv-7",
+            "method": "elicitation/create",
+            "params": {"message": "city?", "requestedSchema": {}}
+        }),
+    );
+
+    let resp = t.send(&tools_call_request(1), 1000).await.unwrap();
+    assert!(resp.result.is_some());
+
+    let replies = t.take_inbound_replies();
+    assert_eq!(replies.len(), 1, "入站请求必须恰好回执一次");
+    assert_eq!(replies[0]["id"], "srv-7", "回执 id = server 请求 id");
+    assert_eq!(replies[0]["result"]["action"], "accept");
+    assert_eq!(replies[0]["result"]["content"]["city"], "Berlin");
+    // 回执一次消耗：再发同方法请求不会重复触发
+    t.add_success("tools/call", serde_json::json!({"content": []}));
+    t.send(&tools_call_request(2), 1000).await.unwrap();
+    assert!(t.take_inbound_replies().is_empty());
+}
+
+#[tokio::test]
+async fn b68_mock_inbound_without_handler_uses_default_reply() {
+    let mut t = MockTransport::new_connected();
+    t.add_success("tools/call", serde_json::json!({"content": []}));
+    t.queue_inbound(
+        "tools/call",
+        serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "elicitation/create"}),
+    );
+    t.send(&tools_call_request(1), 1000).await.unwrap();
+    let replies = t.take_inbound_replies();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["error"]["code"], -32601, "未装处理器 = 默认处置");
+
+    // 卸下处理器（None）同样回落默认处置
+    assert!(t.set_inbound_handler(None));
+    t.add_success("tools/call", serde_json::json!({"content": []}));
+    t.queue_inbound(
+        "tools/call",
+        serde_json::json!({"jsonrpc": "2.0", "id": 6, "method": "ping"}),
+    );
+    t.send(&tools_call_request(2), 1000).await.unwrap();
+    let replies = t.take_inbound_replies();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["result"], serde_json::json!({}));
+}
+
+#[tokio::test]
+async fn b68_shared_mock_inbound_handler_shared_across_clones() {
+    let t = SharedMockTransport::new();
+    assert!(Transport::set_inbound_handler(
+        &mut t.clone(),
+        Some(Arc::new(FixedHandler(InboundReply::Error(
+            TransportError::new(-32602, "form mode only")
+        ))))
+    ));
+    t.add_success("tools/call", serde_json::json!({"content": []}))
+        .await;
+    t.queue_inbound(
+        "tools/call",
+        serde_json::json!({"jsonrpc": "2.0", "id": 9, "method": "elicitation/create"}),
+    )
+    .await;
+
+    // 另一个克隆发包——处理器槽跨克隆共享
+    let mut writer = t.clone();
+    writer.send(&tools_call_request(1), 1000).await.unwrap();
+    let replies = t.take_inbound_replies().await;
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["error"]["code"], -32602);
+    assert_eq!(replies[0]["error"]["message"], "form mode only");
 }

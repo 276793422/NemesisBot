@@ -482,6 +482,18 @@ impl SharedResources {
         nemesis_path::workspace_config_dir(&self.workspace_dir())
             .join(nemesis_config::VAULT_DOMAIN_CONFIG_FILE)
     }
+
+    /// MCP elicitation 问题面判定（B68/B63）：交互常驻入口 **且** 事件
+    /// 广播面在场才给 manager 装 elicitation 宿主回调（MCP server→client
+    /// 的 `elicitation/create` 与任务 `input_required` 落 Dashboard 问题
+    /// 卡）。headless（`run`）/ ACP（编辑器协议）/ 测试 Default =
+    /// `false`——不装回调：经典实时面回落传输默认处置（-32601），任务
+    /// input_required 无人应答按预算/轮次诚实收口（ACP 卡面是远期项，
+    /// 不是安全旁路——审批/提问基建本就未装配）。
+    pub fn has_question_surface(&self) -> bool {
+        self.entrance == nemesis_agent::prompt::Entrance::Interactive
+            && self.agent_event_tx.is_some()
+    }
 }
 
 /// loop 级安全主闸裁决（off 档批 2026-12-02）：读 `<home>/config.json`

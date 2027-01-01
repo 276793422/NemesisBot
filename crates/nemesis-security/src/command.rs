@@ -445,8 +445,11 @@ fn get_blocklist() -> &'static BlockList {
             ("sudo", r"(?i)\bsudo\b"),
             ("chmod", r"(?i)\bchmod\s+[0-7]{3,4}\b"),
             // chmod_recursive：旧 `\bchmod\s+[0-7]{3,4}\b` 打不中
-            // `chmod -R 777 /`（旗标隔在中间）。
-            ("chmod_recursive", r"(?i)\bchmod\s+-[a-z]*r"),
+            // `chmod -R 777 /`（旗标隔在中间）。B48 批次补 GNU 长选项
+            // `--recursive`（旧 `-[a-z]*r` 的第二个 `-` 非 [a-z] 不匹配，
+            // `chmod --recursive 777 /` 整体漏）。短旗标臂保持无词边界
+            // （`-rf` 组合旗标的中段 r 必须命中——加 `\b` 会回归）。
+            ("chmod_recursive", r"(?i)\bchmod\s+(-[a-z]*r|--recursive\b)"),
             ("chown", r"(?i)\bchown\b"),
             ("runas", r"(?i)\brunas\b"),
             ("su_switch", r"(?i)\bsu\s+[-\w]*\b"),

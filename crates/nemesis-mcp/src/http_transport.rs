@@ -5,10 +5,12 @@
 //! responses).
 
 use async_trait::async_trait;
+use std::sync::Arc;
 use tokio::time::Duration;
 
 use crate::transport::{
-    Transport, TransportError, TransportRequest, TransportResponse, server_request_reply,
+    InboundReply, InboundRequestHandler, MAX_INBOUND_WAIT_EXTENSION, Transport, TransportError,
+    TransportRequest, TransportResponse, inbound_reply_envelope, rebate_wait,
 };
 
 // ---------------------------------------------------------------------------
@@ -47,6 +49,14 @@ pub struct HttpTransport {
     /// 往返后经 `take_tools_changed` 取走清零（语义与 stdio 同源，见
     /// Transport trait 默认方法注释）。
     tools_changed: std::sync::atomic::AtomicBool,
+    /// server→client 请求的入站处理器（client 经
+    /// [`Transport::set_inbound_handler`] 装入；None = SSE 流里扫到 server
+    /// 请求一律走默认处置，既有行为零变化）。
+    inbound: Option<Arc<dyn InboundRequestHandler>>,
+    /// 握手协商出的协议版本（client 经 [`Transport::set_protocol_version`]
+    /// 记录；设置后随每个请求发 `MCP-Protocol-Version` 头——MCP 规范：
+    /// 2025-06-18 起后续请求须声明协商版本，server 据此提示重握手）。
+    protocol_version: Option<String>,
 }
 
 impl HttpTransport {
@@ -90,6 +100,8 @@ impl HttpTransport {
             header_lines,
             resolved_headers: Vec::new(),
             tools_changed: std::sync::atomic::AtomicBool::new(false),
+            inbound: None,
+            protocol_version: None,
         })
     }
 }
@@ -160,6 +172,7 @@ impl std::fmt::Debug for HttpTransport {
             .field("connected", &self.connected)
             .field("header_lines", &self.header_lines.len())
             .field("resolved_headers", &masked)
+            .field("protocol_version", &self.protocol_version)
             .finish()
     }
 }
@@ -196,13 +209,27 @@ impl Transport for HttpTransport {
         } else {
             timeout_ms
         };
+        let timeout_dur = Duration::from_millis(effective_timeout);
+        let inbound = self.inbound.clone();
+        // B63/B68：装了入站处理器时改手动 deadline——响应流里扫到
+        // server→client 请求（如 `elicitation/create`）要等处理器（等用户
+        // 在问题卡上作答），reqwest 的整请求超时会在等待中途把响应流掐断
+        // （用户还没答，调用先超时失败）。手动 deadline 在等完处理器后外推
+        // （封顶 MAX_INBOUND_WAIT_EXTENSION）。未装处理器 = 既有 reqwest
+        // 超时路径，行为零变化。
+        let deadline = (inbound.is_some()).then(|| tokio::time::Instant::now() + timeout_dur);
 
         let mut req = self
             .client
             .post(&self.url)
-            .timeout(Duration::from_millis(effective_timeout))
             .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream");
+            .header("Accept", "application/json, text/event-stream")
+            // reqwest 整请求超时：未装处理器 = 既有时间闸；装了处理器则放宽到
+            // 「预算 + 回补上限」当硬兜底（真正的时间闸是上方手动 deadline）。
+            .timeout(match inbound.as_ref() {
+                Some(_) => timeout_dur + MAX_INBOUND_WAIT_EXTENSION,
+                None => timeout_dur,
+            });
 
         // 配置头（connect() 已解析现查；同名头已在解析期归一为后行胜，
         // reqwest 的追加语义不会产出重复鉴权头）。
@@ -214,8 +241,20 @@ impl Transport for HttpTransport {
         if let Some(ref sid) = self.session_id {
             req = req.header("Mcp-Session-Id", sid);
         }
+        // 协议版本头：仅握手协商后被记录才发（MCP 规范 2025-06-18 起的
+        // 后续请求要求；未记录 = 旧行为不发）。
+        if let Some(ref version) = self.protocol_version {
+            req = req.header("MCP-Protocol-Version", version);
+        }
 
-        let response = req.json(request).send().await.map_err(|e| {
+        let sending = req.json(request).send();
+        let response = match deadline {
+            Some(d) => tokio::time::timeout_at(d, sending)
+                .await
+                .map_err(|_| TransportError::timeout())?,
+            None => sending.await,
+        }
+        .map_err(|e| {
             // BUG-20261202-037：收敛 workspace 真相源（错误串内嵌 URL
             // query 凭据脱敏；补的是实际请求 URL 的脱敏形态）。
             TransportError::send_failed(format!(
@@ -274,7 +313,7 @@ impl Transport for HttpTransport {
             // 处无帽是摄取不对称面。读帽 256KB（超帽停读——错误路径响应读
             // 完即弃，无背压消费义务），进错误串再 prefix 截 8KB（定性信
             // 息在头部：状态短语/简短 reason；char 边界安全）。
-            let body = capped_error_body(response).await;
+            let body = with_deadline(deadline, capped_error_body(response)).await?;
             // MCP Streamable HTTP 会话生命周期：server 终止会话（重启/过期）
             // 后，对携带 Mcp-Session-Id 的请求按规范回 404。识别「带会话 id
             // 的 404」= 会话过期（无会话 id 的 404 = 端点/路径错，保持旧错误
@@ -293,19 +332,25 @@ impl Transport for HttpTransport {
         }
 
         if content_type.contains("text/event-stream") {
-            // B68：server→client 请求的 -32601 回执上下文（best-effort）。
+            // B68：server→client 请求的回执上下文（best-effort）。
             let replier = SseReplyContext {
                 client: &self.client,
                 url: &self.url,
                 session_id: self.session_id.as_deref(),
                 headers: &self.resolved_headers,
+                protocol_version: self.protocol_version.as_deref(),
+                inbound: inbound.as_ref(),
+                deadline,
             };
             // B70：目录变更旗标直通解析层（通知事件在流内被扫到即置位）。
             parse_sse_response(response, Some(&replier), Some(&self.tools_changed)).await
         } else {
             // BUG-20261114-046：成功路径响应体有帽读入——此前 `text()`
             // 整包无界（时间有界但字节无界，快管道超时窗口内 GB 级灌内存）。
-            let body = capped_response_body(response).await?;
+            let body = match with_deadline(deadline, capped_response_body(response)).await {
+                Ok(Ok(body)) => body,
+                Ok(Err(e)) | Err(e) => return Err(e),
+            };
             let trimmed = body.trim();
             if trimmed.is_empty() {
                 // 同 202 臂：空体成功只对通知（无 id）可容忍（部分 server
@@ -339,6 +384,15 @@ impl Transport for HttpTransport {
     fn take_tools_changed(&self) -> bool {
         self.tools_changed
             .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn set_inbound_handler(&mut self, handler: Option<Arc<dyn InboundRequestHandler>>) -> bool {
+        self.inbound = handler;
+        true
+    }
+
+    fn set_protocol_version(&mut self, version: Option<String>) {
+        self.protocol_version = version;
     }
 
     fn name(&self) -> &str {
@@ -380,6 +434,39 @@ const MAX_ERROR_BODY_MESSAGE_BYTES: usize = 8 * 1024;
 /// 与 stdio 16MB 帽注释同款威胁模型）。
 const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+/// 响应体读取错误映射（SSE chunk / JSON body 共用单一真相源）：reqwest
+/// 整请求超时在读体途中到点 → `is_timeout()` 成立 → 诚实 `timeout`（-3，
+/// 与 stdio 读循环同形态）；其余读错误 → `send_failed`（-2），串经
+/// `reqwest_error_for_log` 脱敏。
+///
+/// B63 复查修：此前读体错误一律 `send_failed`——流已建立（通知/保活先到）
+/// 后整请求超时到点被报成 "SSE read error: error decoding response body"，
+/// 超时伪装成解码错误，对模型/用户不可辨。
+fn body_read_error(e: reqwest::Error, label: &str) -> TransportError {
+    if e.is_timeout() {
+        return TransportError::timeout();
+    }
+    TransportError::send_failed(format!(
+        "{label}: {}",
+        nemesis_utils::http_redact::reqwest_error_for_log(&e)
+    ))
+}
+
+/// 手动 deadline 包装（仅装了入站处理器的请求启用：那时 reqwest 整请求
+/// 超时已放宽为硬兜底，真正的时间闸在这里——到点 = `TransportError::timeout`，
+/// 与 stdio 读循环同形态；`None` = 原样等待，既有 reqwest 超时路径）。
+async fn with_deadline<T>(
+    deadline: Option<tokio::time::Instant>,
+    fut: impl std::future::Future<Output = T>,
+) -> Result<T, TransportError> {
+    match deadline {
+        Some(d) => tokio::time::timeout_at(d, fut)
+            .await
+            .map_err(|_| TransportError::timeout()),
+        None => Ok(fut.await),
+    }
+}
+
 /// chunk 循环读到 EOF 或读帽（超帽停止消费），prefix 截到消息帽（char 边
 /// 界安全，`truncate_bytes_at_boundary` 单一真相源），超帽时尾部加诚实截
 /// 断注记。
@@ -420,13 +507,10 @@ async fn capped_error_body(mut response: reqwest::Response) -> String {
 async fn capped_response_body(mut response: reqwest::Response) -> Result<String, TransportError> {
     let mut bytes: Vec<u8> = Vec::new();
     loop {
-        let chunk = response.chunk().await.map_err(|e| {
-            // BUG-20261202-037：同上，真相源脱敏。
-            TransportError::send_failed(format!(
-                "Failed to read response: {}",
-                nemesis_utils::http_redact::reqwest_error_for_log(&e)
-            ))
-        })?;
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|e| body_read_error(e, "Failed to read response"))?;
         let Some(chunk) = chunk else { break };
         if bytes.len() + chunk.len() > MAX_RESPONSE_BODY_BYTES {
             return Err(TransportError::send_failed(format!(
@@ -443,32 +527,61 @@ async fn capped_response_body(mut response: reqwest::Response) -> Result<String,
 // SSE parsing
 // ---------------------------------------------------------------------------
 
-/// SSE 流内 server→client 请求的 best-effort 回执上下文（B68）。
+/// SSE 流内 server→client 请求的回执上下文（B68）。
 ///
 /// MCP Streamable HTTP：server→client 请求（ping / sampling/roots/
 /// elicitation）搭载在本次 POST 的 SSE 响应流里；回执 = 对 endpoint
 /// **再 POST** 一条 JSON-RPC 响应（规范允许客户端经 HTTP POST 回应
 /// server 发起的请求；内容单一真相源 =
-/// [`crate::transport::server_request_reply`]：`ping` 回空 result，其余
-/// 能力类请求回 `-32601` 错误响应）。携带回 POST 所需的最小面
-/// （client/endpoint/会话与鉴权头），`parse_sse_response` 是自由函数拿不到
-/// `self`——经本上下文传入。
+/// [`inbound_reply_envelope`]：装了入站处理器交其处置，否则 `ping` 回空
+/// result、其余能力类请求回 `-32601` 错误响应）。携带回 POST 所需的
+/// 最小面（client/endpoint/会话与鉴权头/协议版本），`parse_sse_response`
+/// 是自由函数拿不到 `self`——经本上下文传入。
 struct SseReplyContext<'a> {
     client: &'a reqwest::Client,
     url: &'a str,
     session_id: Option<&'a str>,
     headers: &'a [(String, String)],
+    /// 握手协商出的协议版本（回执 POST 同样带 `MCP-Protocol-Version`）。
+    protocol_version: Option<&'a str>,
+    /// 入站处理器（None = 默认处置）。
+    inbound: Option<&'a Arc<dyn InboundRequestHandler>>,
+    /// 手动 deadline（装了入站处理器时启用；None = reqwest 整请求超时管
+    /// 时间）。
+    deadline: Option<tokio::time::Instant>,
 }
 
 impl SseReplyContext<'_> {
-    /// 对 server→client 请求回执（`ping` = 空 result；其余 =
-    /// `-32601 Method not found`，能力未宣告）。
-    /// **best-effort**：任何失败只 warn 不上抛——回执失败不该杀正在读的
-    /// 响应流（server 可能马上就要吐本次调用的真响应；管道状态交既有
+    /// 对 server→client 请求回执。装了入站处理器 = 先同步 await 其处置
+    /// （可以等很久——等用户作答），再按结局 POST；未装 = 默认处置
+    /// （`ping` = 空 result；其余 = `-32601 Method not found`，能力未声明）。
+    ///
+    /// 返回 = 入站处理器的等待时长（未装处理器 = None），调用方据此回补
+    /// 读流 deadline（用户没答完不能先超时）。
+    ///
+    /// 回执 **best-effort**：任何失败只 warn 不上抛——回执失败不该杀正在
+    /// 读的响应流（server 可能马上就要吐本次调用的真响应；连接状态交既有
     /// 断链/重握手纪律管）。短超时（5s）防 server 不排 POST 时挂住读流。
     /// 回执 POST 的非 2xx 状态记 warn（可观测：server 拒收回执）。
-    async fn reply_to_server_request(&self, id: &serde_json::Value, method: &str) {
-        let body = server_request_reply(id, method);
+    async fn reply_to_server_request(
+        &self,
+        id: &serde_json::Value,
+        method: &str,
+        params: Option<serde_json::Value>,
+    ) -> Option<Duration> {
+        let handled = match self.inbound {
+            Some(handler) => {
+                let started = tokio::time::Instant::now();
+                let reply = handler.handle_inbound(method, params).await;
+                Some((reply, started.elapsed()))
+            }
+            None => None,
+        };
+        let reply = match &handled {
+            Some((reply, _)) => reply.clone(),
+            None => InboundReply::Default,
+        };
+        let body = inbound_reply_envelope(id, method, reply);
         let mut req = self.client.post(self.url).json(&body);
         for (name, value) in self.headers {
             req = req.header(name.as_str(), value.as_str());
@@ -476,7 +589,10 @@ impl SseReplyContext<'_> {
         if let Some(sid) = self.session_id {
             req = req.header("Mcp-Session-Id", sid);
         }
-        match tokio::time::timeout(std::time::Duration::from_secs(5), req.send()).await {
+        if let Some(version) = self.protocol_version {
+            req = req.header("MCP-Protocol-Version", version);
+        }
+        match tokio::time::timeout(Duration::from_secs(5), req.send()).await {
             Ok(Ok(resp)) if !resp.status().is_success() => tracing::warn!(
                 method = %method,
                 status = %resp.status(),
@@ -496,6 +612,7 @@ impl SseReplyContext<'_> {
                 "[mcp.http] reply to server-to-client request POST timed out (best-effort, continuing)"
             ),
         }
+        handled.map(|(_, waited)| waited)
     }
 }
 
@@ -525,19 +642,26 @@ async fn parse_sse_response(
     // R38 在 nemesis-providers 修过的同族缺陷；判定单一真相源
     // nemesis_utils::sse::push_chunk_incremental）。
     let mut utf8_pending: Vec<u8> = Vec::new();
+    // 手动 deadline（装了入站处理器时启用）与等待回补额度：等处理器的
+    // 时长外推 deadline，封顶 MAX_INBOUND_WAIT_EXTENSION。
+    let mut deadline = replier.and_then(|r| r.deadline);
+    let mut wait_budget = MAX_INBOUND_WAIT_EXTENSION;
 
     loop {
         if let Some((event_text, rest)) = take_complete_event(&buffer) {
             if let Some(json_str) = sse_data_payload(&event_text) {
                 match response_payload(&json_str)? {
                     SsePayload::Response(resp) => return Ok(resp),
-                    SsePayload::ServerRequest { id, method } => {
-                        // server→client 请求（B68）：best-effort 回执
-                        // （`ping` 空 result / 能力类请求 -32601）后继续
+                    SsePayload::ServerRequest { id, method, params } => {
+                        // server→client 请求（B68）：best-effort 回执后继续
                         // 读流——server 立刻降级，不再干等到自己超时。
-                        // 能力宣告仍保持 false（不假装支持）。
+                        // 装了入站处理器时回执内容 = 其处置结局（如
+                        // elicitation 应答），等待时长回补 deadline。
                         if let Some(ctx) = replier {
-                            ctx.reply_to_server_request(&id, &method).await;
+                            let waited = ctx.reply_to_server_request(&id, &method, params).await;
+                            if let (Some(d), Some(waited)) = (deadline.as_mut(), waited) {
+                                *d += rebate_wait(waited, &mut wait_budget);
+                            }
                         }
                         buffer = rest;
                         continue;
@@ -566,13 +690,9 @@ async fn parse_sse_response(
             continue;
         }
 
-        let chunk = response.chunk().await.map_err(|e| {
-            // BUG-20261202-037：同上，真相源脱敏。
-            TransportError::send_failed(format!(
-                "SSE read error: {}",
-                nemesis_utils::http_redact::reqwest_error_for_log(&e)
-            ))
-        })?;
+        let chunk = with_deadline(deadline, response.chunk())
+            .await?
+            .map_err(|e| body_read_error(e, "SSE read error"))?;
 
         match chunk {
             Some(bytes) => {
@@ -631,12 +751,14 @@ async fn parse_sse_response(
 enum SsePayload {
     /// 带 `id` 的 JSON-RPC 响应（含错误响应）。
     Response(TransportResponse),
-    /// server→client 请求（B68）：携带 id + method，由调用方 best-effort
-    /// 回执（`ping` 空 result / 其余 `-32601`）后继续读流（回执通道 =
-    /// 向 endpoint 再 POST 响应）。
+    /// server→client 请求（B68）：携带 id + method + params，由调用方
+    /// best-effort 回执（装了入站处理器 = 其处置结局；否则 `ping` 空
+    /// result / 其余 `-32601`）后继续读流（回执通道 = 向 endpoint 再
+    /// POST 响应）。
     ServerRequest {
         id: serde_json::Value,
         method: String,
+        params: Option<serde_json::Value>,
     },
     /// JSON-RPC 通知（无 `id`）或非 JSON 垃圾载荷——跳过（trace 已记）。
     Skipped,
@@ -649,10 +771,10 @@ enum SsePayload {
 /// 判定 SSE `data:` 载荷类别：无 `id` 字段 = 通知，跳过；
 /// `id` + `method` 并存 = server→client 请求（JSON-RPC
 /// 响应永不携带 `method`，此前误归响应形态，id 撞车即被吞成空成功）——
-/// B68 起抽出 id/method 交调用方回执（`ping` 空 result / 其余 -32601；
-/// 此前静默跳过，server 干等到自己超时）；非 JSON = 垃圾，跳过（与 stdio
-/// Notification/ServerRequest/Garbage 分类同语义）；带 `id` 无 `method` 但
-/// 形状非法 = 协议违例，硬报错（保留旧失败面）。
+/// B68 起抽出 id/method/params 交调用方回执（`ping` 空 result / 其余
+/// -32601；此前静默跳过，server 干等到自己超时）；非 JSON = 垃圾，跳过
+/// （与 stdio Notification/ServerRequest/Garbage 分类同语义）；带 `id`
+/// 无 `method` 但形状非法 = 协议违例，硬报错（保留旧失败面）。
 fn response_payload(json_str: &str) -> Result<SsePayload, TransportError> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) else {
         tracing::trace!("[mcp.http] SSE data 非 JSON，跳过");
@@ -675,6 +797,7 @@ fn response_payload(json_str: &str) -> Result<SsePayload, TransportError> {
         return Ok(SsePayload::ServerRequest {
             id: value.get("id").cloned().unwrap_or(serde_json::Value::Null),
             method: method.to_string(),
+            params: value.get("params").filter(|p| !p.is_null()).cloned(),
         });
     }
     serde_json::from_value(value)

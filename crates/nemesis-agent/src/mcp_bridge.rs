@@ -50,7 +50,17 @@ impl crate::r#loop::Tool for McpToolBridge {
         context: &crate::context::RequestContext,
     ) -> Result<String, String> {
         let args_value = serde_json::from_str(args).unwrap_or(serde_json::json!({}));
-        let result = self.inner.execute(args_value).await;
+        // B63/B68：本次调用的会话身份进 task-local（mcp server→client 的
+        // 实时 elicitation / 任务 input_required 请求经入站分发器在**同一
+        // task 内**取回，问题卡按会话路由）。包在 execute 内侧 = task-local
+        // 不跨 spawn 的天然满足（见 nemesis-mcp call_context 模块注释）。
+        let call_ctx = nemesis_mcp::call_context::CallContext {
+            session_key: Some(context.session_key.clone()),
+            chat_id: Some(context.chat_id.clone()),
+        };
+        let result =
+            nemesis_mcp::call_context::with_call_context(call_ctx, self.inner.execute(args_value))
+                .await;
         if result.is_error {
             let msg = if result.content.is_empty() {
                 "MCP tool returned an error".to_string()

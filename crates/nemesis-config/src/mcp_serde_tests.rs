@@ -344,6 +344,27 @@ fn mcp_server_browser_profile_serde_roundtrip() {
     assert_eq!(back, opted);
 }
 
+/// `tasks` 键——缺省 false（普通 MCP server 零变化，存量配置零迁移）；
+/// true round-trip 无损；false 序列化跳过（typed save 不新增噪音键）。
+#[test]
+fn mcp_server_tasks_serde_roundtrip() {
+    // 缺省 → false。
+    let plain: McpServerConfig = serde_json::from_str(r#"{"name":"s","command":"node"}"#).unwrap();
+    assert!(!plain.tasks);
+    // false 序列化跳过。
+    let out = serde_json::to_string(&plain).unwrap();
+    assert!(!out.contains("tasks"), "false 不得落盘: {out}");
+
+    // true 保留 + 序列化带出 + round-trip 无损。
+    let opted: McpServerConfig =
+        serde_json::from_str(r#"{"name":"s","command":"node","tasks":true}"#).unwrap();
+    assert!(opted.tasks);
+    let out = serde_json::to_string(&opted).unwrap();
+    assert!(out.contains(r#""tasks":true"#), "true 必须落盘: {out}");
+    let back: McpServerConfig = serde_json::from_str(&out).unwrap();
+    assert_eq!(back, opted);
+}
+
 // Builder
 
 #[test]
