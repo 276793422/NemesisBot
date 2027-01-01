@@ -3332,3 +3332,45 @@ async fn test_download_file_capped_parallel_skips_empty_tail_segments_when_cappe
         .expect("帽 8 空尾段场景下载成功（反转区间不进队）");
     assert_eq!(std::fs::read(&dest).unwrap(), body, "过滤空段后全覆盖");
 }
+
+/// BUG-20270101-012 回归锁：预分配臂（open/set_len 失败）同样不留半成品。
+/// 探测 206 + Content-Range 总长 u64::MAX（max_bytes=u64::MAX 放行总长闸）
+/// → `set_len(u64::MAX)`：Windows SetEndOfFile 收 i64(-1) = 参数非法、
+/// Unix `ftruncate(-1)` = EINVAL——全平台确定性失败。旧代码 `?` 直返不清理
+/// → 0 字节 ghost 滞留（变异红锚 = dest 仍存在断言）；修复后与
+/// run_parallel_segments 失败臂同款清理。
+#[tokio::test]
+async fn test_download_file_capped_parallel_preallocate_failure_cleans_up() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+        let resp = "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/18446744073709551615\r\nConnection: close\r\n\r\n";
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, resp.as_bytes()).await;
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, b"\x00").await;
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("prealloc-fail.bin");
+    let dest_str = dest.to_str().unwrap().to_string();
+
+    let pool = ConnectionPool::with_defaults();
+    let err = pool
+        .download_file_capped_parallel(
+            &format!("http://{}/huge.bin", addr),
+            &dest_str,
+            u64::MAX,
+            8 * 1024,
+        )
+        .await
+        .unwrap_err();
+    server.await.unwrap();
+    assert!(err.contains("preallocate"), "必须死在预分配臂: {err}");
+    assert!(
+        !dest.exists(),
+        "预分配失败不留 0 字节 ghost（清理臂必须跑）"
+    );
+}

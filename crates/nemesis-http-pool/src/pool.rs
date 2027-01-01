@@ -444,11 +444,19 @@ impl ConnectionPool {
             .create(true)
             .write(true)
             .truncate(true)
-            .open(dest_path)
-            .map_err(|e| format!("open dest: {}", e))?;
-        main.set_len(total)
-            .map_err(|e| format!("preallocate: {}", e))?;
-        drop(main);
+            .open(dest_path);
+        let prealloc = match main {
+            Ok(f) => f.set_len(total).map_err(|e| format!("preallocate: {}", e)),
+            Err(e) => Err(format!("open dest: {}", e)),
+        };
+        if let Err(pre_err) = prealloc {
+            // 预分配臂（open/set_len 失败）同样不留半成品（BUG-20270101-012）：
+            // set_len 失败（现实触发：大档案 2GiB 帽下磁盘满 ENOSPC）时文件
+            // 已被 truncate 建为 0 字节 ghost——与 run_parallel_segments 失败
+            // 臂同款清理（NotFound 视为成功；open 失败臂本无文件，同理无害）。
+            let _ = Self::cleanup_partial_download(dest_path).await;
+            return Err(pre_err);
+        }
 
         let res = self
             .run_parallel_segments(url, dest_path, total, segment_bytes)
