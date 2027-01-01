@@ -194,7 +194,7 @@ jobs:
           cargo build --release --manifest-path plugins/fixture-native-plugin/Cargo.toml
           cargo build --release --manifest-path plugins/fixture-pure-plugin/Cargo.toml
 
-      - name: cargo nextest --workspace (partition ${{ matrix.shard }}/3)
+      - name: cargo nextest --workspace (partition ${{ matrix.shard }}/${{ strategy.job-total }})
         # 雷区 11（2026-09-01 nemesis_web 实录）：GH ubuntu runner 默认
         # ulimit -n 1024，fd 表进程级终生持有——nemesis_web 全量跑到 ~400
         # 个后耗尽，后续上千个连坐 panic（Os error 24）。跑前抬高，不改代码。
@@ -206,9 +206,12 @@ jobs:
         # 1,386 个 Linux 绿测试会被陪葬）。新增此类测试不挂标记会在本
         # job 红出来——有兜底，不静默。
         # Passed floor（BUG-20261127-032，同 UAT 切段守卫哲学）：partition
-        # 参数 typo 会静默退化成小集合假绿，floor 拦住。全量 ~3800+，三分
-        # 片公平份额 ~1250+，hash 不平衡下最坏桶也 >800——floor 500 只拦
-        # typo 级退化，不拦正常波动。
+        # 参数 typo 会静默退化成小集合假绿，floor 拦住。
+        # BUG-20270101-025：floor 500 为 2026-11-27 定标（当时全量 ~3800、
+        # 片份额 ~1250）；绿跑实测分片 12457-12555（2027-01-01 run
+        # 53098062903 s1/s2/s3），floor 8000 ≈ 64%——拦 typo 级退化与套件
+        # 静默缩水，不拦正常波动。分母改 strategy.job-total 自维护（同
+        # BUG-20270101-023 ci.yml 侧）。
         run: |
           echo "=== disk before test build ==="
           df -h /
@@ -221,7 +224,7 @@ jobs:
           # --no-fail-fast + --failure-output final：与 ci.yml:667 成熟形态
           # 对齐——fail-fast 在首个红即取消整桶（Cancelling due to test
           # failure），nightly 要全量体检报告不许半途腰斩。
-          cargo nextest run --workspace --no-fail-fast --failure-output final --partition hash:${{ matrix.shard }}/3 2>&1 | tee nextest-s${{ matrix.shard }}.log
+          cargo nextest run --workspace --no-fail-fast --failure-output final --partition hash:${{ matrix.shard }}/${{ strategy.job-total }} 2>&1 | tee nextest-s${{ matrix.shard }}.log
           # BUG-20261128-008：守卫 grep 模式 `[0-9]+/[0-9]+ tests passed` 与
           # nextest 真实摘要（`Summary [...] N tests run: N passed, M skipped`）
           # 永不匹配 → n 恒空 → 全绿分片也 exit 1（shard2 11126 全过假红实锤）。
@@ -232,9 +235,9 @@ jobs:
           # grep；`|| true` 兜底：守卫自身失败必走下面 ::error:: 显式红并带
           # 诊断，而不是 pipefail+bash -e 的无痕秒死。
           n=$(sed 's/\x1b\[[0-9;]*m//g' nextest-s${{ matrix.shard }}.log | grep -oE '[0-9]+ tests run' | grep -oE '^[0-9]+' | tail -1 || true)
-          echo "nextest shard ${{ matrix.shard }} executed: ${n:-0} passed (floor 500)"
-          if [ -z "$n" ] || [ "$n" -lt 500 ]; then
-            echo "::error::nextest shard ${{ matrix.shard }} passed ${n:-0} < floor 500（partition 参数 typo 或套件未跑完，不许假绿）"
+          echo "nextest shard ${{ matrix.shard }} executed: ${n:-0} passed (floor 8000)"
+          if [ -z "$n" ] || [ "$n" -lt 8000 ]; then
+            echo "::error::nextest shard ${{ matrix.shard }} passed ${n:-0} < floor 8000（partition 参数 typo 或套件未跑完，不许假绿）"
             exit 1
           fi
 
@@ -391,7 +394,11 @@ jobs:
         segment:
           - name: core
             uat_args: "--exclude T-XFER --exclude T-MRG"
-            min_pass: 37
+            # BUG-20270101-024：37 为 2026-10-10 定标；core 注册 69（总 82−
+            # xfer 6−mrg 7），CI 绿跑 executed-passed=64 双跑一致（run
+            # 53098062903 / 53085395115，诚实 SKIP=VM 资产族 5），floor 55 =
+            # 64−9——任何 FAIL/0 执行另有红闸，floor 专拦测试静默缩水。
+            min_pass: 55
           - name: xfer
             uat_args: "--filter T-XFER"
             min_pass: 6
