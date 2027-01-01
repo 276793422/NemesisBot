@@ -810,12 +810,35 @@ jobs:
         # 证明结构性根因——libs 健康 2.5min、nextest >43min 未完赛（兄弟片
         # 25-28min）：hash 按测试名分桶不按时长，shard6 桶切片 ≈ 全套件 25-30%，
         # 健康机也进不了 45min 窗，重试无解。8 片把切片绝对值压回窗内。
+        # （分母后续 8→10 未随注释——硬编码分母漂移的实存样本，即
+        # BUG-20270101-023 的风险本体。）
+        # BUG-20270101-023：分母改 strategy.job-total 自维护（分片增减免同步改），
+        # 步后新增 tests-run floor 守卫拦空片/小片假绿。
         # --failure-output final（2026-10-18）：失败详情只进收尾 recap——默认
         # immediate 在中段流打 panic 现场，wrapper 只留 stderr 尾 100 行=现场
         # 结构性丢失（sup_env 两连红实录：失败在 7959/9139 位，panic 文本永不
         # 入日志）。final 把详情挪进 Summary 前的 recap（必然落在尾窗）。
         shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\.github\scripts\build-with-watchdog.ps1" -Tag "nextest-s${{ matrix.shard }}" -MaxMinutes 115 -TailOut 200 -TailErr 100 -BuildCommand "cargo nextest run --workspace --no-fail-fast --failure-output final --partition hash:${{ matrix.shard }}/10"
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\.github\scripts\build-with-watchdog.ps1" -Tag "nextest-s${{ matrix.shard }}" -MaxMinutes 115 -TailOut 200 -TailErr 100 -BuildCommand "cargo nextest run --workspace --no-fail-fast --failure-output final --partition hash:${{ matrix.shard }}/${{ strategy.job-total }}"
+
+      # BUG-20270101-023 tests-run floor 守卫（同 ET workspace-tests floor /
+      # cluster-uat min_pass 哲学）：--partition 空片/小片 nextest exit 0 = 假绿，
+      # 分片并入集后该份额测试静默不跑。Summary 落 wrapper 的 RUNNER_TEMP
+      # 日志（err 流实测在），ANSI 剥离后取 "N tests run" 对地板校验。
+      # 绿跑分片实测 3862-3942（2026-12-31 run 53046710001 s1/s6/s10），
+      # floor 2500 ≈ 65%——拦退化片与套件静默缩水，不拦正常波动。
+      - name: Shard tests-run floor guard (shard ${{ matrix.shard }})
+        shell: bash
+        run: |
+          n=$(cat "$RUNNER_TEMP/nextest-s${{ matrix.shard }}-build.out.log" \
+                   "$RUNNER_TEMP/nextest-s${{ matrix.shard }}-build.err.log" 2>/dev/null \
+              | sed 's/\x1b\[[0-9;]*m//g' \
+              | grep -oE '[0-9]+ tests run' | grep -oE '^[0-9]+' | tail -1 || true)
+          echo "nextest shard ${{ matrix.shard }} executed: ${n:-0} tests run (floor 2500)"
+          if [ -z "$n" ] || [ "$n" -lt 2500 ]; then
+            echo "::error::nextest shard ${{ matrix.shard }} 只跑了 ${n:-0} 个测试 < floor 2500（partition 漂移或套件缩水，不许假绿）"
+            exit 1
+          fi
 
   frontend:
     name: Frontend typecheck + vitest + build (Linux)
