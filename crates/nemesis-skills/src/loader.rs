@@ -733,7 +733,8 @@ impl SkillsLoader {
 
     /// Static helper to load a single skill (no &self needed).
     fn scan_single_skill_static(skill_dir: &Path, skill_md: &Path) -> Result<SkillInfo> {
-        let content = std::fs::read_to_string(skill_md)?;
+        // BUG-20270102-002：整读族封顶（BUG-20261229-007 横向漏点——成员版 :429 同形态已帽）。
+        let content = nemesis_utils::fsutil::read_text_capped(skill_md, SKILL_MD_READ_CAP)?;
         let dir_name = skill_dir
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
