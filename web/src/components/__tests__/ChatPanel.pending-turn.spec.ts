@@ -398,6 +398,98 @@ describe('切页恢复：悬空 user 行的「处理中」占位与轮询', () =
     w.unmount()
   })
 
+  it('多条幻影同吞（BUG-20270101-018 busy 连发覆盖登记）→ 连段撤回 + 条数 toast', async () => {
+    prepareSession()
+    requestMock.mockImplementation((_mod: string, cmd: string) => {
+      if (cmd === 'inbox_status') return Promise.resolve({ available: true, busy: false })
+      return Promise.resolve({})
+    })
+    // toast 是模块级单例，跨用例残留——负向断言前先清场。
+    const { useToast } = await import('../../composables/useToast')
+    useToast().toasts.splice(0)
+    vi.useFakeTimers()
+    const w = mount(ChatPanel)
+    await flushPromises()
+
+    // 事故形态：steer/queue 模式 busy 连发两条，均被半开连接静默吞没——
+    // 两条都是无 seq 乐观行，后发 markInflightTurn 覆盖前发登记。只撤尾行
+    // 的旧形态把前发幻影永久留在视图里（假「已发送」= 静默丢失）。
+    const chat = useChatStore()
+    chat.messages.push(
+      { role: 'user', content: '第一条吞没', timestamp: new Date().toISOString(), optimistic: true } as any,
+      { role: 'user', content: '第二条吞没', timestamp: new Date().toISOString(), optimistic: true } as any,
+    )
+    chat.inflightTurns['s1'] = { sentAt: Date.now() - 31_000, content: '第二条吞没' }
+
+    feedHistory(lastRequestId(), [])
+    await flushPromises()
+
+    // 连段撤回：两条都消失 + 条数 toast；占位从不出现。
+    expect(w.text()).not.toContain('第一条吞没')
+    expect(w.text()).not.toContain('第二条吞没')
+    expect(useToast().toasts.some(t => t.message.includes('2 条消息未能送达'))).toBe(true)
+    expect(w.find('.typing-indicator').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('段边界：认领行截断连段扩展（BUG-20270101-018）', async () => {
+    prepareSession()
+    requestMock.mockImplementation((_mod: string, cmd: string) => {
+      if (cmd === 'inbox_status') return Promise.resolve({ available: true, busy: false })
+      return Promise.resolve({})
+    })
+    const { useToast } = await import('../../composables/useToast')
+    useToast().toasts.splice(0)
+    vi.useFakeTimers()
+    const w = mount(ChatPanel)
+    await flushPromises()
+
+    const chat = useChatStore()
+    chat.messages.push(
+      { role: 'user', content: '已认领行', timestamp: new Date().toISOString(), optimistic: true, seq: 5 } as any,
+      { role: 'user', content: '尾幻影', timestamp: new Date().toISOString(), optimistic: true } as any,
+    )
+    chat.inflightTurns['s1'] = { sentAt: Date.now() - 31_000, content: '尾幻影' }
+
+    feedHistory(lastRequestId(), [])
+    await flushPromises()
+
+    // 尾幻影撤回，认领行（seq 在场 = 环里出现过）保留。
+    expect(w.text()).not.toContain('尾幻影')
+    expect(w.text()).toContain('已认领行')
+    expect(useToast().toasts.some(t => t.message.includes('未能送达'))).toBe(true)
+    w.unmount()
+  })
+
+  it('段边界：pendingDelivery 行截断连段扩展，徽标行保留（BUG-20270101-018）', async () => {
+    prepareSession()
+    requestMock.mockImplementation((_mod: string, cmd: string) => {
+      if (cmd === 'inbox_status') return Promise.resolve({ available: true, busy: false })
+      return Promise.resolve({})
+    })
+    const { useToast } = await import('../../composables/useToast')
+    useToast().toasts.splice(0)
+    vi.useFakeTimers()
+    const w = mount(ChatPanel)
+    await flushPromises()
+
+    // 在队行（待投递）在前、吞没幻影在尾：只撤幻影，队列行不受清算波及。
+    const chat = useChatStore()
+    chat.messages.push(
+      { role: 'user', content: '排队行', timestamp: new Date().toISOString(), optimistic: true, pendingDelivery: true } as any,
+      { role: 'user', content: '尾幻影', timestamp: new Date().toISOString(), optimistic: true } as any,
+    )
+    chat.inflightTurns['s1'] = { sentAt: Date.now() - 31_000, content: '尾幻影' }
+
+    feedHistory(lastRequestId(), [])
+    await flushPromises()
+
+    expect(w.text()).not.toContain('尾幻影')
+    expect(w.text()).toContain('排队行')
+    expect(w.find('.pending-delivery-badge').exists()).toBe(true)
+    w.unmount()
+  })
+
   it('迟到旧轮询拍不误杀新会话骨架（会话围栏）', async () => {
     const sessionStore = useSessionStore()
     sessionStore.sessions = [
