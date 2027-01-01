@@ -1345,8 +1345,8 @@ pub(crate) async fn on_draft_delivered(
         {
             crate::board::review::DraftReviewOutcome::EstopParked => {
                 // 急停停车：不挂卡不重做（人工确认卡挂出违反冻结语义）；
-                // release 后 watcher 重入 review_issue → pre-branch 重跑
-                // 初评（解析/落盘/in_review 幂等）。
+                // release 后经 resume_issue_review 初评重入臂（BUG-20270101-021）
+                // 重跑初评（解析/落盘/done 幂等）。
                 info!(
                     "[ReqDev] 起草单 {} 初评被 estop 冻结，已停车（释放后自动恢复）",
                     draft_issue.number

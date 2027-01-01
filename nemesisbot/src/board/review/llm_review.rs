@@ -201,7 +201,8 @@ pub(crate) enum DraftReviewOutcome {
     /// 初评出了三态结论（PASS / FAIL / UNSURE）。
     Verdict(nemesis_board::ReviewOutput),
     /// estop 挂起：已停车登记（`ParkedKind::Issue`），调用方直接返回
-    /// 不挂卡不重做——release 后 watcher 重入 `review_issue` 重跑初评。
+    /// 不挂卡不重做——release 后经 resume_issue_review 初评重入臂
+    /// （BUG-20270101-021）重跑初评。
     EstopParked,
     /// 评审故障（loop 缺席 / LLM 调用失败 / 三轮解析全败）：诚实降级
     /// 照常挂人工卡附说明，评审故障不造卡假象。
@@ -221,8 +222,9 @@ pub(crate) enum DraftReviewOutcome {
 /// estop 两道闸：入口 [`estop_fuse_engaged`]（挂起即停车登记，不烧
 /// LLM 配额）；LLM 调用中途被 estop 打断时 raw 落系统终态文本——此时
 /// 补一次停车登记（幂等去重）并按 [`DraftReviewOutcome::EstopParked`]
-/// 返回（release watcher 重入 review_issue → pre-branch 重跑初评），
-/// 不走评审故障降级臂（急停期间挂人工确认卡违反冻结语义）。
+/// 返回（release 后经 resume_issue_review 初评重入臂重跑初评，
+/// BUG-20270101-021），不走评审故障降级臂（急停期间挂人工确认卡违反
+/// 冻结语义）。
 #[cfg(feature = "requirement-dev")]
 pub(crate) async fn run_draft_preliminary_review(
     deps: &super::BoardReviewDeps,

@@ -98,6 +98,37 @@ fn resume_issue_review(deps: &BoardReviewDeps, issue_id: i64) -> ResumeOutcome {
         return ResumeOutcome::Missing;
     };
     if issue.status != IssueStatus::InReview {
+        // BUG-20270101-021：requirement-dev 起草单「交付即完成」——机器初评
+        // 中途被 estop 停车时单据已提前转 done，此闸让位 = 停车条目被
+        // release watcher 排干后无人接手（replay 只扫 in_review、flow.recover
+        // 仅启动期），项目停在 pending_confirm 且无确认卡直至重启。补初评
+        // 重入臂：done + req_draft 来源 + 项目仍在 pending_confirm（人工闸
+        // 未动）→ 重入交付处理器补跑初评挂卡（解析/落盘/done/挂卡全幂等）。
+        #[cfg(feature = "requirement-dev")]
+        if issue.status == IssueStatus::Done
+            && issue
+                .origin
+                .as_ref()
+                .is_some_and(|o| o.origin_type == nemesis_board::REQ_DRAFT_ORIGIN_TYPE)
+            && let Some(project_id) = issue.project_id
+            && let Ok(project) = deps.store.get_project(project_id)
+            && project.status == nemesis_board::models::ProjectStatus::PendingConfirm.as_str()
+        {
+            info!(
+                "[BoardReview] resume：起草单 {}（done + 项目 pending_confirm）重入交付处理器补跑初评挂卡",
+                issue.number
+            );
+            archive_resume_handoffs(&deps.workspace, &[&issue.number]);
+            let deps2 = deps.clone();
+            let draft = issue.clone();
+            tokio::spawn(async move {
+                let _ = crate::board::orchestration::requirement_dev::draft::on_draft_delivered(
+                    &deps2, &draft,
+                )
+                .await;
+            });
+            return ResumeOutcome::Launched;
+        }
         info!(
             "[BoardReview] resume：issue {issue_id} 状态已是 {}（非 in_review），让位不重评",
             issue.status
