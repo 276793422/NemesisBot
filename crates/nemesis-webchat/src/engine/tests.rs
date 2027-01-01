@@ -441,3 +441,67 @@ fn eval_outcome_normal_string_and_valueless_ok_unchanged() {
     let undef = serde_json::json!({ "result": { "type": "undefined" } });
     assert_eq!(super::parse_eval_outcome(&undef).unwrap(), "");
 }
+
+// BUG-20270101-017：SelectorList 候选契约的 act 消费面（click + Enter 键
+// 焦点）必须按序逐候选试、首个命中即用——此前 6 个位点只试首候选，适配
+// 器文档承诺的「站点改版旧选择器兜底」在非 JS 求值面失效（数组第二候选
+// 永远轮不到，turn 直接 403/502 死，尽管可用选择器就在配置里）。
+#[tokio::test]
+async fn act_first_hit_iterates_candidates_first_hit_wins_bug20270101_017() {
+    let tried = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = tried.clone();
+    let res = super::act_first_hit(&["new".to_string(), "old".to_string()], |sel| {
+        let log = log.clone();
+        async move {
+            log.borrow_mut().push(sel.clone());
+            if sel == "old" {
+                Ok(())
+            } else {
+                Err(format!("未找到元素: {sel}"))
+            }
+        }
+    })
+    .await;
+    assert!(res.is_ok(), "首候选未命中后次候选命中应成功: {res:?}");
+    assert_eq!(*tried.borrow(), vec!["new".to_string(), "old".to_string()]);
+}
+
+#[tokio::test]
+async fn act_first_hit_all_miss_reports_full_candidate_list_bug20270101_017() {
+    let tried = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = tried.clone();
+    let res = super::act_first_hit(&["a".to_string(), "b".to_string()], |sel| {
+        let log = log.clone();
+        async move {
+            log.borrow_mut().push(sel.clone());
+            Err::<(), _>(format!("未找到元素: {sel}"))
+        }
+    })
+    .await;
+    let err = res.unwrap_err();
+    assert!(
+        err.contains('a') && err.contains('b'),
+        "全败错误现场须携带完整候选清单: {err}"
+    );
+    assert_eq!(tried.borrow().len(), 2, "全部候选都须试过（不只首候选）");
+}
+
+#[tokio::test]
+async fn act_first_hit_first_hit_stops_iteration_bug20270101_017() {
+    let tried = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = tried.clone();
+    let res = super::act_first_hit(&["one".to_string(), "two".to_string()], |sel| {
+        let log = log.clone();
+        async move {
+            log.borrow_mut().push(sel.clone());
+            Ok(())
+        }
+    })
+    .await;
+    assert!(res.is_ok());
+    assert_eq!(
+        *tried.borrow(),
+        vec!["one".to_string()],
+        "首候选命中即停，不继续点后续候选"
+    );
+}
