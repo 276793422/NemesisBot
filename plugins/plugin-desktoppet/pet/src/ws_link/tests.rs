@@ -159,7 +159,10 @@ fn finish_engine_gone(handle: &JoinHandle<()>, lines_rx: LinesRx, gw: &mut GwSoc
 fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
     let t0 = Instant::now();
     while !cond() {
-        if t0.elapsed() > Duration::from_secs(3) {
+        // (BUG-20270101-014) 3s 预算在满载 CI VM 上被吹（auth_ok 已送达、
+        // 授权路径线程调度慢一步即红，两日三面复红），放宽到 10s；
+        // 成功路径仍是条件成立即返回，不加常量延迟。
+        if t0.elapsed() > Duration::from_secs(10) {
             return false;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -402,9 +405,13 @@ fn live_roundtrip_against_fake_gateway() {
     let mut gw = accept_ws(&listener, Duration::from_secs(10));
     assert_eq!(read_auth_token(&mut gw), token);
     gw.send(Message::text(FAKE_AUTH_OK)).expect("发 auth_ok");
+    // (BUG-20270101-014) 失败时带现场值，区分「预算被吹」与「真未授予」。
+    let granted = wait_until(|| lease.supervisors() == 1 && link_online());
     assert!(
-        wait_until(|| lease.supervisors() == 1 && link_online()),
-        "auth 成功后租约应被授予且在线态置位（B2 接线）"
+        granted,
+        "auth 成功后租约应被授予且在线态置位（B2 接线）：supervisors={} online={}",
+        lease.supervisors(),
+        link_online()
     );
     assert!(lease.ever_had_supervisor(), "首连看门狗应被取消");
 
