@@ -232,9 +232,12 @@ pub fn rules() -> Vec<(&'static str, Rule)> {
             "nemesis-guest",
             Rule::Only(&["nemesis-exec-protocol", "nemesis-utils"]),
         ),
+        // (BUG-20270102-004) 心跳读 HEARTBEAT.md 改走 nemesis_utils::fsutil::
+        // read_text_capped（读取上限家族规范单点），与 state/cron/devices/
+        // loop/migrate 同形；utils 是基建叶，入白名单。
         (
             "nemesis-heartbeat",
-            Rule::Only(&["nemesis-path", "nemesis-types"]),
+            Rule::Only(&["nemesis-path", "nemesis-types", "nemesis-utils"]),
         ),
         (
             "nemesis-state",
