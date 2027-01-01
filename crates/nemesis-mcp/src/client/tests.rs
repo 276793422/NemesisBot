@@ -3274,6 +3274,59 @@ async fn resume_without_negotiated_capability_cancels_pending() {
 }
 
 #[tokio::test]
+async fn resume_terminal_fetch_timeout_bounded_by_sweep_budget() {
+    // BUG-20270101-022 回归锁：resume 终态取数（tasks/result）此前把
+    // budget=0 哨兵当预算喂 finish_terminal_task → task_budget_left_ms
+    // 推导出 u64::MAX 超时——逃逸 resume_sweep_budget_ms。sweep 经
+    // manager 持共享 client 锁全程，server 对 tasks/get 答 completed
+    // 但对 tasks/result 不应答 = 该 server 工具面排队砖化到重启。
+    // 断言面 = mock 登记的请求超时（timeouts_ms 按请求序与 requests
+    // 对位）：终态取数必须与状态探测共用有界超时。
+    let mock = tasks_mock_with_init().await;
+    mock.add_success(
+        "tasks/get",
+        serde_json::json!({"taskId": "old-9", "status": "completed"}),
+    )
+    .await;
+    // tasks/result 故意不排队响应：server 对取数不应答的现实对应；
+    // mock 以 send_failed 立即报错（Err 臂照常 terminalize + 计数）。
+
+    let journal = Arc::new(JournalProbe::default());
+    journal
+        .record_created(&TaskJournalEntry {
+            task_id: "old-9".into(),
+            server: "tasks-server".into(),
+            tool: "long_job".into(),
+            created_at_ms: unix_now_ms(),
+        })
+        .unwrap();
+
+    let cfg = fast_cfg();
+    let mut client =
+        McpClient::new(Box::new(mock.clone())).with_task_support_config(cfg, Some(journal.clone()));
+
+    let resolved = client.resume_pending_tasks().await.unwrap();
+    assert_eq!(resolved, 1, "取数失败臂也 terminalize + 计数");
+
+    let reqs = mock.take_requests().await;
+    let idx = reqs
+        .iter()
+        .position(|r| r.method == "tasks/result")
+        .expect("终态取数必须发起");
+    let timeouts = mock.take_timeouts_ms().await;
+    let recorded = timeouts[idx];
+    assert!(
+        recorded != u64::MAX,
+        "终态取数超时不得是 u64::MAX（budget=0 哨兵推导）: {recorded}"
+    );
+    assert!(
+        recorded <= cfg.resume_sweep_budget_ms,
+        "终态取数超时必须被 sweep 预算收窄: {recorded} > {}",
+        cfg.resume_sweep_budget_ms
+    );
+}
+
+#[tokio::test]
 async fn classic_realtime_elicitation_answered_during_tools_call() {
     let mock = shared_mock_with_init().await;
     mock.add_success("tools/call", completed_tool_result("done"))

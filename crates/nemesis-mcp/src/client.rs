@@ -1541,7 +1541,8 @@ impl McpClient {
         let mut round: u64 = 0;
         loop {
             if task.status.is_terminal() {
-                return self.finish_terminal_task(task, budget_ms, started).await;
+                let remaining_ms = self.task_budget_left_ms(budget_ms, started);
+                return self.finish_terminal_task(task, remaining_ms).await;
             }
 
             let remaining_ms = self.task_budget_left_ms(budget_ms, started);
@@ -1671,11 +1672,15 @@ impl McpClient {
     /// 按工具结果语义回上层，模型看到失败文本）；cancelled → 取消错误；
     /// 任务在取数前被 server 回收（-32602）时 failed 臂回落 statusMessage
     /// 合成错误结果（规范：statusMessage SHOULD 带诊断）。
+    ///
+    /// `result_timeout_ms` 由调用方给定（BUG-20270101-022）：drive 路径传
+    /// 任务预算剩余（budget=0 的「不限」语义保留——用户显式意志）；resume
+    /// 路径传 sweep 有界超时（与状态探测同界——sweep 持共享 client 锁
+    /// 全程，取数永挂 = 该 server 工具面砖化）。
     async fn finish_terminal_task(
         &mut self,
         task: TaskView,
-        budget_ms: u64,
-        started: Instant,
+        result_timeout_ms: u64,
     ) -> ClientResult<ToolCallResult> {
         match task.status {
             TaskStatus::Cancelled => {
@@ -1690,9 +1695,7 @@ impl McpClient {
                 )))
             }
             TaskStatus::Completed | TaskStatus::Failed => {
-                let remaining_ms = self
-                    .task_budget_left_ms(budget_ms, started)
-                    .max(MIN_RESULT_WAIT_MS);
+                let remaining_ms = result_timeout_ms.max(MIN_RESULT_WAIT_MS);
                 match self
                     .send_request_timed(
                         METHOD_TASKS_RESULT,
@@ -1864,7 +1867,11 @@ impl McpClient {
             };
             match self.fetch_task_timed(&entry.task_id, timeout_ms).await {
                 Ok(task) if task.status.is_terminal() => {
-                    match self.finish_terminal_task(task, 0, Instant::now()).await {
+                    // BUG-20270101-022：终态取数与状态探测共用同一有界超时
+                    // ——此前 budget=0 哨兵经 task_budget_left_ms 推导出
+                    // u64::MAX，逃逸 sweep 预算（取数永挂 = sweep 持共享
+                    // client 锁不释放，该 server 工具面排队砖化到重启）。
+                    match self.finish_terminal_task(task, timeout_ms).await {
                         Ok(result) => {
                             tracing::info!(
                                 task_id = %entry.task_id,
