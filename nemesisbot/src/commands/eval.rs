@@ -410,7 +410,6 @@ async fn run_eval(
         // 用绝对路径（user_profile_dir 已处理 USERPROFILE/home_dir 回退），
         // 覆盖非默认 home 的部署形态。
         let user_profile = user_profile_dir();
-        let prof_str = user_profile.display().to_string();
         // 实测（2026-08-18，SbieIni 受控实验）：`set section key value` 是
         // **覆盖**语义（重复 set 只剩最后一条）；`set section key:序号` 写出
         // `key:1=...` 编辑语法行——Sandboxie 运行时**不认**。列表型 key 的
@@ -422,28 +421,9 @@ async fn run_eval(
         // credentials*）、密钥环（.gnupg / Microsoft\Crypto）、git 内联
         // token（.gitconfig）。已知边界：Windows 凭据管理器（DPAPI）是 API
         // 而非文件路径，ClosedFilePath 管不了——文档化为已知限制。
-        for closed in [
-            format!(r"{prof_str}\.ssh\"),
-            format!(r"{prof_str}\.aws\"),
-            format!(r"{prof_str}\.azure\"),
-            format!(r"{prof_str}\.gcloud\"),
-            format!(r"{prof_str}\.gnupg\"),
-            format!(r"{prof_str}\.kube\"),
-            format!(r"{prof_str}\.docker\"),
-            format!(r"{prof_str}\.terraform.d\"),
-            format!(r"{prof_str}\.npmrc"),
-            format!(r"{prof_str}\.netrc"),
-            format!(r"{prof_str}\.pypirc"),
-            format!(r"{prof_str}\.cargo\credentials*"),
-            format!(r"{prof_str}\.gitconfig"),
-            format!(r"{prof_str}\AppData\Local\Google\Chrome\User Data\"),
-            format!(r"{prof_str}\AppData\Local\Microsoft\Edge\User Data\"),
-            format!(r"{prof_str}\AppData\Local\BraveSoftware\Brave-Browser\User Data\"),
-            format!(r"{prof_str}\AppData\Local\Vivaldi\User Data\"),
-            format!(r"{prof_str}\AppData\Roaming\opera software\"),
-            format!(r"{prof_str}\AppData\Roaming\Mozilla\Firefox\Profiles\"),
-            format!(r"{prof_str}\AppData\Roaming\Microsoft\Crypto\"),
-        ] {
+        // （2026-08-19） 凭据关闭面（profile 20 条 + BUG-20270101-015 bot
+        // 自身凭据五件套）——清单构造收进 eval_closed_file_paths 纯函数。
+        for closed in eval_closed_file_paths(&user_profile, &real_home) {
             sbieini_append(&sbieini, &eval_box, "ClosedFilePath", &closed)?;
         }
 
@@ -1391,6 +1371,57 @@ fn proxy_target_host(real_base: &str) -> String {
         .map(|(_, r)| r)
         .unwrap_or(real_base);
     rest.split(['/', '?', ':']).next().unwrap_or("").to_string()
+}
+
+/// 6f.1 ClosedFilePath 完整清单（纯函数，可测）。
+///
+/// BUG-20270101-015：补 bot 自身凭据面——真实 home 的 config.json（模型
+/// 真 key）/ config.cluster.json（集群 token）/ config.quic.json（QUIC
+/// 身份钥）/ workspace/config/credentials.yaml / workspace/config/vault.enc。
+/// Sandboxie 是「隔离写、放行读」模型，此前这些路径盒内可读：主 deny
+/// 信号（outbox-deny-*）对它们沉默，检测只剩 tool_trace 凭据扫描兜底
+/// （依赖 key 模式命中，非保证）；--allow-network 下构成真实外泄通道。
+/// 路径全部走生产装配同款真相源（credentials_path_for_home /
+/// resolve_vault_path_in_workspace / workspace_path），不手拼镜像。
+/// 已知边界（文档化不修）：真实 workspace 数据文件（非凭据）盒内仍可读
+/// ——Sandboxie 读模型使然，且 SbieDll.dll 装载路径在 workspace/tools/
+/// sandboxie 下，整树封闭会破坏盒进程加载。
+#[cfg(target_os = "windows")]
+fn eval_closed_file_paths(user_profile: &Path, real_home: &Path) -> Vec<String> {
+    let prof_str = user_profile.display().to_string();
+    let home_str = real_home.display().to_string();
+    vec![
+        format!(r"{prof_str}\.ssh\"),
+        format!(r"{prof_str}\.aws\"),
+        format!(r"{prof_str}\.azure\"),
+        format!(r"{prof_str}\.gcloud\"),
+        format!(r"{prof_str}\.gnupg\"),
+        format!(r"{prof_str}\.kube\"),
+        format!(r"{prof_str}\.docker\"),
+        format!(r"{prof_str}\.terraform.d\"),
+        format!(r"{prof_str}\.npmrc"),
+        format!(r"{prof_str}\.netrc"),
+        format!(r"{prof_str}\.pypirc"),
+        format!(r"{prof_str}\.cargo\credentials*"),
+        format!(r"{prof_str}\.gitconfig"),
+        format!(r"{prof_str}\AppData\Local\Google\Chrome\User Data\"),
+        format!(r"{prof_str}\AppData\Local\Microsoft\Edge\User Data\"),
+        format!(r"{prof_str}\AppData\Local\BraveSoftware\Brave-Browser\User Data\"),
+        format!(r"{prof_str}\AppData\Local\Vivaldi\User Data\"),
+        format!(r"{prof_str}\AppData\Roaming\opera software\"),
+        format!(r"{prof_str}\AppData\Roaming\Mozilla\Firefox\Profiles\"),
+        format!(r"{prof_str}\AppData\Roaming\Microsoft\Crypto\"),
+        // BUG-20270101-015：bot 自身凭据五件套。
+        format!(r"{home_str}\config.json"),
+        format!(r"{home_str}\config.cluster.json"),
+        format!(r"{home_str}\config.quic.json"),
+        nemesis_config::credentials::credentials_path_for_home(real_home)
+            .display()
+            .to_string(),
+        nemesis_path::resolve_vault_path_in_workspace(&crate::common::workspace_path(real_home))
+            .display()
+            .to_string(),
+    ]
 }
 
 /// Split an api_base into `(origin, base_path)`: `https://h:8080/v1` →

@@ -2639,3 +2639,42 @@ async fn hardening_without_compliance_bails_honestly() {
         "bail 文案必须说明功能归属: {msg}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20270101-015 回归锁：ClosedFilePath 清单必须覆盖 bot 自身凭据五件套
+// （真实 home 的 config.json / config.cluster.json / config.quic.json /
+// credentials.yaml / vault.enc）——Sandboxie「隔离写放行读」下这些路径此前
+// 盒内可读，主 deny 信号沉默，--allow-network 下构成真实外泄通道。
+// 同时锚定原 20 条 profile 凭据面首尾不被重构丢失。
+// ---------------------------------------------------------------------------
+#[test]
+fn closed_paths_cover_real_home_credentials() {
+    let prof = Path::new(r"C:\Users\u");
+    let home = Path::new(r"C:\bots\nb");
+    let v = eval_closed_file_paths(prof, home);
+    let has = |needle: &str| v.iter().any(|p| p == needle);
+    // 原 profile 凭据面（首尾抽样）。
+    assert!(has(r"C:\Users\u\.ssh\"), "profile .ssh missing");
+    assert!(
+        has(r"C:\Users\u\AppData\Roaming\Microsoft\Crypto\"),
+        "profile Crypto missing"
+    );
+    // bot 自身凭据五件套。
+    assert!(has(r"C:\bots\nb\config.json"), "real config.json missing");
+    assert!(
+        has(r"C:\bots\nb\config.cluster.json"),
+        "real config.cluster.json missing"
+    );
+    assert!(
+        has(r"C:\bots\nb\config.quic.json"),
+        "real config.quic.json missing"
+    );
+    assert!(
+        has(r"C:\bots\nb\workspace\config\credentials.yaml"),
+        "real credentials.yaml missing"
+    );
+    assert!(
+        has(r"C:\bots\nb\workspace\config\vault.enc"),
+        "real vault.enc missing"
+    );
+}
