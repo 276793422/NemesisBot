@@ -318,6 +318,42 @@ fn approval_pending_survives_restart_and_stale_respondable() {
     );
 }
 
+// BUG-20270101-010：find_pending 碰撞序回归锁——同 short_id 多行 pending
+// （跨重启残留 + 内存碰撞检测只看同代 map）时必须命中台账最早行
+// （created_at ASC, id ASC）。故意后插旧行排掉「idx_approvals_short 的
+// (short_id,rowid) 序恰与插入序同向」的巧合：依赖查询计划细节序的实现
+// 在此红。审计补裁（respond_stale_im）按命中行记账，命中错行 = 审计行
+// 错位 + 误导回复。
+#[test]
+fn approval_find_pending_short_collision_hits_oldest() {
+    let (_dir, path) = temp_db("collide");
+    let journal = SqliteApprovalJournal::open(&path).expect("open");
+    let mut old = sample_approval("req-old", Some("deadbeef"));
+    old.created_at = "2026-10-16T10:00:00+08:00".to_string();
+    let mut new = sample_approval("req-new", Some("deadbeef"));
+    new.created_at = "2026-10-16T11:00:00+08:00".to_string();
+    // 先插新的再插旧的：rowid 序与 created_at 序刻意相反。
+    journal.record_pending(&new).expect("pending new");
+    journal.record_pending(&old).expect("pending old");
+
+    let hit = journal.find_pending("deadbeef").expect("collision hit");
+    assert_eq!(hit.id, "req-old", "must hit the OLDEST pending row");
+
+    // 旧行消化后 → 命中次旧行（补裁逐条收敛，不吃旧账）。
+    journal
+        .record_decision(
+            "req-old",
+            ApprovalDecision::Expired,
+            Some("超时"),
+            "timeout",
+        )
+        .expect("decide old");
+    let hit2 = journal
+        .find_pending("deadbeef")
+        .expect("next collision hit");
+    assert_eq!(hit2.id, "req-new");
+}
+
 // --- 交付账本 ---
 
 #[test]

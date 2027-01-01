@@ -187,6 +187,12 @@ impl ApprovalJournal for SqliteApprovalJournal {
         Vec::new()
     }
 
+    /// 按 full id 或 short_id 命中 pending 行。同 short_id 多行 pending
+    /// 时（跨重启残留 + 内存碰撞检测只看同代 map，BUG-20270101-010）
+    /// 必须命中台账最早行——显式 ORDER BY 钉死确定性，不依赖查询计划
+    /// 的实现细节序（idx_approvals_short 的 (short_id,rowid) 序恰与插入
+    /// 序同向是巧合不是契约；审计补裁按命中行记账，命中错行 = 审计行
+    /// 错位）。序口径与 pending_entries 一致（created_at, id）。
     #[cfg(feature = "sqlite")]
     fn find_pending(&self, id_or_short: &str) -> Option<ApprovalJournalEntry> {
         self.db
@@ -194,7 +200,8 @@ impl ApprovalJournal for SqliteApprovalJournal {
                 conn.query_row(
                     &format!(
                         "SELECT {ENTRY_COLUMNS} FROM approvals \
-                         WHERE status = 'pending' AND (id = ?1 OR short_id = ?1) LIMIT 1"
+                         WHERE status = 'pending' AND (id = ?1 OR short_id = ?1) \
+                         ORDER BY created_at ASC, id ASC LIMIT 1"
                     ),
                     params![id_or_short],
                     row_entry,

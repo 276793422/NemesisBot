@@ -133,11 +133,12 @@ fn account_delivery(
     }
 }
 
-/// 出箱前可投递性裁决：sweep 此前只看箱内
-/// next_retry_at，不复查交付状态——已拒绝的交付（reject 只清 deliveries 侧
-/// 到期、不清箱）到期后仍会被重投，拒绝语义被投递回泼。重投前先查交付：
-/// 义务已终（notify_state != pending）或交付已拒绝 = 清箱停车；查询瞬时
-/// 失败 = 本 tick 跳过不清债（下 tick 重试，宁迟不丢）。
+/// 出箱前可投递性裁决：confirm/reject 已在同事务清箱（BUG-20261205-042），
+/// 但通道接受的「UPDATE 账面 + 调用方清箱」仍是两步非原子（notify.rs
+/// Ok 臂 mark_delivery_channel_accepted 后 notify_remove_by_delivery，
+/// 中途失败 = 账面已升、箱内残留）——重投前复查交付：义务已终
+/// （notify_state != pending）或交付已拒绝 = 清箱停车；查询瞬时失败 =
+/// 本 tick 跳过不清债（下 tick 重试，宁迟不丢）。
 pub(crate) enum SweepAction {
     /// 交付在账且义务仍 pending、未拒绝 → 正常重投。
     Dispatch,
