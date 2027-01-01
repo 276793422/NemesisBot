@@ -82,6 +82,11 @@ pub const MAX_CHUNK_BYTES: usize = 8 * 1024;
 /// 监督任务轮询子进程退出的间隔。
 const SUPERVISE_INTERVAL: Duration = Duration::from_millis(200);
 
+/// file-tail 泵单轮读块大小（BUG-20270102-005）：分块排干到 EOF——单轮
+/// 内存有界，不再 `read_to_end` 把两轮 poll 之间的输出洪峰一次性装进
+/// 临时 Vec（镜像文件设计上不设帽，洪峰可达数百 MB）。
+const TAIL_PUMP_READ_CHUNK: usize = 64 * 1024;
+
 /// `background_output wait_secs` 的钳制上限（秒）——工具调用不该长阻塞
 /// dispatch（要任务终态就走本参数显式等待，不做 sleep 长轮询）。
 pub const MAX_OUTPUT_WAIT_SECS: u64 = 30;
@@ -269,6 +274,19 @@ impl OutputBuffer {
     /// 的调用方永久跳过中段字节（字节洞）。
     pub(crate) fn next_read_offset(&self, offset: u64, consumed: usize) -> u64 {
         offset.max(self.dropped) + consumed as u64
+    }
+
+    /// 收养回灌种子（BUG-20270102-005）：把真实 span 坐标与尾部字节一次
+    /// 性装入——终态等价于「无界整读全量 append 后被环形挤掉头部」
+    /// （produced=total_span、dropped=total_span-保留量），但零中间大分
+    /// 配。`total_span` 是收养回灌段的真实字节数（坐标诚实性：total_bytes
+    /// 报真实产量，不因有界回灌缩水）；`tail` 取末尾 ≤max 字节装缓冲。
+    pub(crate) fn seed_tail(&mut self, total_span: u64, tail: &[u8]) {
+        let keep = (tail.len() as u64).min(total_span).min(self.max as u64) as usize;
+        let kept = &tail[tail.len() - keep..];
+        self.buf = kept.to_vec();
+        self.produced = total_span;
+        self.dropped = total_span - keep as u64;
     }
 }
 
@@ -1800,20 +1818,25 @@ impl BackgroundProcessRegistry {
                 continue;
             }
             let log_path = PathBuf::from(&rec.log_path);
-            // 日志回灌：从 log_offset（子进程输出起始字节）读到 EOF → 内存
-            // 缓冲。文件缺席 = 回灌跳过（warn；进程活着照常收养——输出
+            // 日志回灌（有界，BUG-20270102-005）：从 log_offset（子进程
+            // 输出起始字节）到 EOF 只读**尾部 ≤max_output 字节**——镜像
+            // 文件设计上不设帽，旧行为 read_to_end 会把重启期间的全量输
+            // 出一次性装进临时 Vec（数百 MB 级内存尖峰）。坐标经
+            // seed_tail 对齐真实 span（与旧全量回灌的环形终态逐坐标等
+            // 价）。文件缺席 = 回灌跳过（warn；进程活着照常收养——输出
             // 可见性降级，不炸收养）。
             let output = Arc::new(Mutex::new(OutputBuffer::new(self.max_output)));
+            // 回灌终点（produced 空间坐标）：泵从这里的文件字节位置续读，
+            // 与回灌内容无缝衔接（零重复零缺口的接缝坐标）。
+            let mut backfill_end = rec.log_offset;
             match std::fs::File::open(&log_path) {
                 Ok(mut f) => {
-                    use std::io::{Read, Seek, SeekFrom};
-                    if f.seek(SeekFrom::Start(rec.log_offset)).is_ok() {
-                        let mut backfill = Vec::new();
-                        let _ = f.read_to_end(&mut backfill);
-                        if !backfill.is_empty() {
-                            output.lock().await.append(&backfill);
-                        }
+                    let (span, tail, end) =
+                        read_backfill_tail(&mut f, rec.log_offset, self.max_output);
+                    if !tail.is_empty() {
+                        output.lock().await.seed_tail(span, &tail);
                     }
+                    backfill_end = end;
                 }
                 Err(e) => tracing::warn!(
                     job = rec.id,
@@ -1852,8 +1875,17 @@ impl BackgroundProcessRegistry {
             // id 空间让位：后续新 start 不得撞收养 id（fetch_max 单调）。
             self.next_id.fetch_max(rec.id + 1, Ordering::Relaxed);
             // file-tail 泵：轮询镜像文件新字节 → 内存缓冲（子进程是 tee
-            // 写者，泵只喂内存不双写文件）；终态后做最后一轮排干再退场。
-            tokio::spawn(file_tail_pump(log_path, output, status.clone()));
+            // 写者，泵只喂内存不双写文件）；起始坐标 = 回灌终点（
+            // BUG-20270102-005：旧行为从 0 起泵——整个镜像文件（含头注
+            // 记 + 已回灌段）被重读一遍进缓冲：头注记污染模型可见输出 +
+            // 重启前输出全量重复 + produced 坐标虚增，违反「坐标单调不
+            // 丢不重」分页契约）；终态后做最后一轮排干再退场。
+            tokio::spawn(file_tail_pump(
+                log_path,
+                output,
+                status.clone(),
+                backfill_end,
+            ));
             // 收养监督：无 Child 句柄——pid 探活轮询 + kill 旗标走 detach
             // 停止阶梯（外部 kill 指令形态）。
             tokio::spawn(supervise_detached(rec.pid, status.clone(), kill_flag));
@@ -2012,17 +2044,65 @@ async fn supervise_detached(
     }
 }
 
+/// 有界回灌读侧（BUG-20270102-005）：从镜像文件读 `[log_offset, EOF)` 的
+/// **尾部 ≤max_output 字节**（超帽先 seek 跳到尾窗起点——与
+/// `exec::read_capture_file_capped` 同纪律；不跳 = 读成 span 头部）。
+/// 调用方无需预 seek。返回 `(坐标 span, 尾字节, 读终点)`——`坐标 span`
+/// 语义：完整读到（含超帽被钳形态，got==want）= 真实 span（seed_tail 后
+/// produced=span，total_bytes 诚实不缩水）；IO 部分读失败（got<want，近
+/// 死代码）= 实读字节数（泵从断点续传坐标最终对齐）。纯文件操作，收养
+/// 路径与测试共用。
+fn read_backfill_tail(
+    f: &mut std::fs::File,
+    log_offset: u64,
+    max_output: usize,
+) -> (u64, Vec<u8>, u64) {
+    use std::io::{Read, Seek, SeekFrom};
+    let span = f
+        .metadata()
+        .map(|m| m.len())
+        .unwrap_or(0)
+        .saturating_sub(log_offset);
+    let want = span.min(max_output as u64) as usize;
+    // 尾窗起点：未钳 = log_offset（span 起点）；钳 = span 终点前推 want。
+    let start_pos = log_offset + span - want as u64;
+    if f.seek(SeekFrom::Start(start_pos)).is_err() {
+        return (0, Vec::new(), log_offset);
+    }
+    let mut tail = vec![0u8; want];
+    let mut got = 0usize;
+    while got < want {
+        match f.read(&mut tail[got..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got += n,
+        }
+    }
+    tail.truncate(got);
+    let coord_span = if got == want && span > 0 {
+        span
+    } else {
+        got as u64
+    };
+    (coord_span, tail, start_pos + got as u64)
+}
+
 /// 收养任务的 file-tail 泵：短开短关轮询镜像文件新字节 → 内存输出缓冲
 /// （**不双写文件**——子进程经继承句柄才是 tee 写者，泵只喂内存）。
+/// `start_offset` 是文件字节起始坐标（收养路径传回灌终点，BUG-20270102-005
+/// 前 hardcoded 0 导致整文件重读）。
 /// 排干顺序保证：先读后查终态——监督任务判死置终态后泵再做最后一轮
-/// 排干（进程死了文件即终局，不会漏尾字节）。文件消失（守卫在册不该
-/// 发生；防御臂）= 泵空转至终态退场。
+/// 排干（进程死了文件即终局，不会漏尾字节）。单轮**分块排干到 EOF**
+/// （[`TAIL_PUMP_READ_CHUNK`] 步进，BUG-20270102-005：`read_to_end` 会把
+/// 两轮 poll 之间的输出洪峰一次性装进临时 Vec，镜像文件不设帽=数百 MB
+/// 级内存尖峰面；分块后单块内存有界，洪峰字节照常全部流经环形缓冲）。
+/// 文件消失（守卫在册不该发生；防御臂）= 泵空转至终态退场。
 async fn file_tail_pump(
     path: PathBuf,
     output: Arc<Mutex<OutputBuffer>>,
     status: Arc<Mutex<Option<JobStatus>>>,
+    start_offset: u64,
 ) {
-    let mut offset: u64 = 0;
+    let mut offset: u64 = start_offset;
     let mut warned = false;
     loop {
         match std::fs::File::open(&path) {
@@ -2030,10 +2110,15 @@ async fn file_tail_pump(
                 use std::io::{Read, Seek, SeekFrom};
                 warned = false;
                 if f.seek(SeekFrom::Start(offset)).is_ok() {
-                    let mut chunk = Vec::new();
-                    if f.read_to_end(&mut chunk).is_ok() && !chunk.is_empty() {
-                        offset += chunk.len() as u64;
-                        output.lock().await.append(&chunk);
+                    let mut chunk = vec![0u8; TAIL_PUMP_READ_CHUNK];
+                    loop {
+                        match f.read(&mut chunk) {
+                            Ok(0) | Err(_) => break, // EOF / 读失败：本轮排干结束
+                            Ok(n) => {
+                                offset += n as u64;
+                                output.lock().await.append(&chunk[..n]);
+                            }
+                        }
                     }
                 }
             }
