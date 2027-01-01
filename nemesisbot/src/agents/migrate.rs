@@ -828,14 +828,31 @@ pub struct MigrateCommitDeps {
     pub self_node_id: String,
 }
 
-/// B 端 `agent_migrate_commit` 主体（同步）：载荷校验 → 同 id 冲突拒绝 →
-/// landing 在场检查 → vault import 先行（fail fast）→ rename 落位 →
-/// record 改写 → upsert → 清 landing。独立 TaskDb 连接（多连接 WAL
-/// 既定形态，与 gateway 主连接互不阻塞）。
+/// B 端 store 持久化闸（BUG-20270101-011）：taskstore-sqlite 裁剪构建下
+/// agents 记录层是 no-op stub，commit 的物理副作用会真实发生而记录写不进
+/// （跨重启蒸发假成功）——真相源消费者不得挂 stub（cluster 侧 InMemory
+/// 降级同族先例），fail-closed 诚实拒绝，A 端收到 Err 回滚。细节见
+/// docs/BUG_FIX/BUG-20270101-011。
+fn migrate_commit_store_gate() -> Result<(), String> {
+    if nemesis_taskstore::SQLITE_COMPILED {
+        Ok(())
+    } else {
+        Err("本节点 taskstore-sqlite 未编译——agents 记录无法持久化，\
+             迁移 commit 拒绝（避免实体落地后跨重启蒸发）"
+            .to_string())
+    }
+}
+
+/// B 端 `agent_migrate_commit` 主体（同步）：store 持久化闸 → 载荷校验 →
+/// 同 id 冲突拒绝 → landing 在场检查 → vault import 先行（fail fast）→
+/// rename 落位 → record 改写 → upsert → 清 landing。独立 TaskDb 连接
+/// （多连接 WAL 既定形态，与 gateway 主连接互不阻塞）。
 pub fn handle_migrate_commit(
     deps: &MigrateCommitDeps,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    // ⓪ 先于一切副作用（BUG-20270101-011）。
+    migrate_commit_store_gate()?;
     // ① parse + 校验（agent_id 将成为 B 端目录名——严格校验）。
     let agent_id = payload
         .get("agent_id")

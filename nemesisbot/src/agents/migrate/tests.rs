@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 use super::{
     MigrateCommitDeps, handle_migrate_commit, journal_exists, journal_path, landing_files_dir,
-    migrate_staging_root, migrate_task_id, rewrite_record_for_target, sweep_migrating,
-    tombstone_exists, tombstone_path, validate_migrate_agent_id, write_journal, write_tombstone,
+    migrate_commit_store_gate, migrate_staging_root, migrate_task_id, rewrite_record_for_target,
+    sweep_migrating, tombstone_exists, tombstone_path, validate_migrate_agent_id, write_journal,
+    write_tombstone,
 };
 use nemesis_taskstore::agents::{kind as agent_kind, status as agent_status};
 use nemesis_taskstore::{AgentRecord, SqliteAgentsStore, TaskDb};
@@ -1226,3 +1227,23 @@ fn tombstone_and_journal_atomic_write() {
         "原子写不得残留临时文件: {leftovers:?}"
     );
 }
+
+// -- BUG-20270101-011 回归锁：B 端 commit store 持久化闸 ------------------
+
+/// 闸极性必须与 SQLITE_COMPILED 编译期常量一致：全量构建放行、裁剪构建
+/// 拒绝。本测试在两种构建形态下都编译都运行（默认测试构建=全量 assert
+/// 放行；customize IoT 裁剪构建 assert 拒绝），恒 Err 极性变异即刻红。
+#[test]
+fn migrate_commit_store_gate_matches_sqlite_compiled() {
+    assert_eq!(
+        migrate_commit_store_gate().is_ok(),
+        nemesis_taskstore::SQLITE_COMPILED,
+        "store 闸极性必须跟随 SQLITE_COMPILED（全量放行/裁剪拒绝）"
+    );
+}
+
+// 诚实边界：拒绝分支（Err 臂）在生产裁剪 bin（dev-deps 不参与）才可达，
+// 本仓测试构建经 dev-dependencies 统一恒开 taskstore sqlite（resolver 2
+// 纪律），测试不可观测该臂——裁剪形态编译验证走
+// `cargo check -p nemesisbot --no-default-features --features cluster`
+// （BUG-20270101-011 验收记录）。
