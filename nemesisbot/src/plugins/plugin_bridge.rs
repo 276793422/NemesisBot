@@ -976,7 +976,14 @@ impl InstallApprover for LateInstallApprover {
                 Ok(Ok(verdict)) => Err(verdict
                     .note
                     .filter(|n| !n.trim().is_empty())
-                    .unwrap_or_else(|| "用户拒绝了插件安装".to_string())),
+                    .unwrap_or_else(|| {
+                        // BUG-20270101-013：空注记系统裁决按系统语义兜底，不伪造「用户拒绝」。
+                        if verdict.system {
+                            "插件安装审批卡由系统裁决（超时/清理），非用户显式拒绝".to_string()
+                        } else {
+                            "用户拒绝了插件安装".to_string()
+                        }
+                    })),
                 Ok(Err(e)) => Err(format!("审批请求失败: {e}")),
                 Err(e) => Err(format!("审批任务失败: {e}")),
             }

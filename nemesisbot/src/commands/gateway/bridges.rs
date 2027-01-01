@@ -200,10 +200,17 @@ impl nemesis_skills::install_gate::InstallGate for GatewaySkillsInstallGate {
         match wait {
             Ok(Ok(verdict)) if verdict.approved => InstallDecision::Approve,
             Ok(Ok(verdict)) => InstallDecision::Deny {
+                // BUG-20270101-013：空注记系统裁决按系统语义兜底，不伪造「用户拒绝」。
                 reason: verdict
                     .note
                     .filter(|n| !n.trim().is_empty())
-                    .unwrap_or_else(|| "用户拒绝了安装".to_string()),
+                    .unwrap_or_else(|| {
+                        if verdict.system {
+                            "安装审批卡由系统裁决（超时/清理），非用户显式拒绝".to_string()
+                        } else {
+                            "用户拒绝了安装".to_string()
+                        }
+                    }),
             },
             Ok(Err(e)) => InstallDecision::Deny {
                 reason: format!("审批请求失败: {e}"),

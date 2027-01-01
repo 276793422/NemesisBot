@@ -245,10 +245,17 @@ async fn manage_trust(
             }))
         }
         Ok(verdict) => {
+            // BUG-20270101-013：空注记系统裁决按系统语义兜底，不伪造「用户拒绝」。
             let note = verdict
                 .note
                 .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| "用户拒绝了信任请求".to_string());
+                .unwrap_or_else(|| {
+                    if verdict.system {
+                        "信任审批卡由系统裁决（超时/清理），非用户显式拒绝".to_string()
+                    } else {
+                        "用户拒绝了信任请求".to_string()
+                    }
+                });
             audit_trust(security, plugin, "deny", &format!("信任审批被拒：{note}"));
             Ok(serde_json::json!({
                 "plugin": plugin,

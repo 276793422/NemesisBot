@@ -202,14 +202,23 @@ pub fn drift_escalation_gate(
                 .filter(|n| !n.is_empty())
                 .map(|n| format!(": {n}"))
                 .unwrap_or_default();
-            audit(
-                "rejected",
-                &format!("{reason}; user rejected or approval timeout{note}"),
-            );
+            // BUG-20270101-013：022 消费侧横扫补臂——拒绝裁决按来源分流
+            // （单一真相源 [`ApprovalVerdict::denial_reason`]）：系统裁决
+            // （超时/清理）的审计链按系统语义入链，模型回灌不再断言
+            // 「the user declined」（伪造用户动作）。
+            let audit_why = v.denial_reason(&reason);
+            let (head, who) = if v.system {
+                (
+                    "AUTO-DENIED BY SYSTEM",
+                    "the approval card was resolved by the system (timeout/cleanup), not by an explicit user decision",
+                )
+            } else {
+                ("USER REJECTED", "the user declined to approve")
+            };
+            audit("rejected", &audit_why);
             Some(format!(
-                "⛔ POLICY ESCALATION — USER REJECTED [layer:security|policy:drift_escalation] This session shows drift (same failing pattern repeated {streak} times) and the user declined to approve this {}-risk operation. Do NOT retry. Inform the user.{note}",
+                "⛔ POLICY ESCALATION — {head} [layer:security|policy:drift_escalation] This session shows drift (same failing pattern repeated {streak} times) and {who} for this {}-risk operation. Do NOT retry. Inform the user.{note}",
                 danger.trim().to_ascii_lowercase(),
-                note = note,
             ))
         }
         Err(e) => {

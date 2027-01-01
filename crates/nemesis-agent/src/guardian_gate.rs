@@ -86,8 +86,20 @@ pub(crate) async fn guardian_gate(
                             .filter(|n| !n.is_empty())
                             .map(|n| format!(": {n}"))
                             .unwrap_or_default();
+                        // BUG-20270101-013：022 消费侧横扫补臂——系统裁决
+                        // （denied_system：超时/estop·orphan 清理/fail-closed）
+                        // 不得叙述成「USER REJECTED / the user declined」；
+                        // 按 av.system 分流头与主语。
+                        let (head, who) = if av.system {
+                            (
+                                "AUTO-DENIED BY SYSTEM",
+                                "the approval was resolved by the system (timeout/cleanup), not by an explicit user decision",
+                            )
+                        } else {
+                            ("USER REJECTED", "the user declined to approve")
+                        };
                         GuardianGate::Blocked(format!(
-                            "⛔ GUARDIAN FLAGGED — USER REJECTED [layer:guardian|policy:guardian_mode={}] The safety judge flagged this operation ({}: {}) and the user declined to approve. Do NOT retry. Inform the user.{}",
+                            "⛔ GUARDIAN FLAGGED — {head} [layer:guardian|policy:guardian_mode={}] The safety judge flagged this operation ({}: {}) and {who}. Do NOT retry. Inform the user.{}",
                             guardian_mode, v.recommendation, v.rationale, note
                         ))
                     }
@@ -128,8 +140,17 @@ pub(crate) async fn guardian_gate(
                             .filter(|n| !n.is_empty())
                             .map(|n| format!(": {n}"))
                             .unwrap_or_default();
+                        // BUG-20270101-013：同上——系统裁决不叙述成用户拒绝。
+                        let (head, who) = if v.system {
+                            (
+                                "AUTO-DENIED BY SYSTEM",
+                                "the approval card was resolved by the system (timeout/cleanup), not by an explicit user decision",
+                            )
+                        } else {
+                            ("USER REJECTED", "the user declined to approve")
+                        };
                         GuardianGate::Blocked(format!(
-                            "⛔ GUARDIAN UNAVAILABLE — USER REJECTED [layer:guardian|policy:guardian_failure_policy=ask] Safety judge failed ({}) and the user declined to approve. Do NOT retry. Inform the user.{}",
+                            "⛔ GUARDIAN UNAVAILABLE — {head} [layer:guardian|policy:guardian_failure_policy=ask] Safety judge failed ({}) and {who}. Do NOT retry. Inform the user.{}",
                             guardian_err, note
                         ))
                     }

@@ -203,3 +203,49 @@ fn gate_strict_threshold_escalates_earlier() {
         .expect("strict @3 must escalate");
     assert!(blocked.contains("POLICY ESCALATION"), "{blocked}");
 }
+
+// ── gate 审批裁决消费（BUG-20270101-013 回归锁） ──
+
+/// 系统裁决（denied_system——超时/清理的常态化结果）经 drift 升格闸
+/// 消费时，回灌按系统语义呈现（AUTO-DENIED BY SYSTEM），不得叙述成
+/// 「USER REJECTED / the user declined」（伪造用户动作）。
+#[test]
+fn gate_system_denied_verdict_reports_system_semantics() {
+    // gate 触发即实发 alert——与持锁断言 HUB 的测试互斥（同款纪律）。
+    let _serial = crate::alert::HUB_TEST_LOCK.lock();
+    struct MockSystemDeny;
+    impl crate::auditor::ApprovalManager for MockSystemDeny {
+        fn is_running(&self) -> bool {
+            true
+        }
+        fn request_approval_sync(
+            &self,
+            _request_id: &str,
+            _operation: &str,
+            _target: &str,
+            _risk_level: &str,
+            _reason: &str,
+            _timeout_secs: u64,
+        ) -> Result<crate::auditor::ApprovalVerdict, String> {
+            Ok(crate::auditor::ApprovalVerdict::denied_system(
+                "审批超时自动拒绝",
+            ))
+        }
+    }
+    let plugin = make_plugin().with_security_level(Some("basic".to_string()));
+    plugin
+        .auditor()
+        .set_approval_manager(std::sync::Arc::new(MockSystemDeny));
+    plugin.set_session_drift("sess-sys", 12); // Elevated @basic
+    let blocked = drift_escalation_gate(&plugin, "sess-sys", "exec", "HIGH", None)
+        .expect("elevated drift + HIGH must gate");
+    assert!(
+        blocked.contains("POLICY ESCALATION — AUTO-DENIED BY SYSTEM"),
+        "系统裁决必须按系统语义回灌: {blocked}"
+    );
+    assert!(blocked.contains("审批超时自动拒绝"), "{blocked}");
+    assert!(
+        !blocked.contains("USER REJECTED") && !blocked.contains("the user declined"),
+        "系统裁决不得叙述成用户拒绝: {blocked}"
+    );
+}

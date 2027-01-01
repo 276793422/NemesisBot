@@ -203,6 +203,50 @@ mod limits_cov {
         super::super::limits::clear_all();
     }
 
+    /// （BUG-20270101-013 回归锁）超限 → **系统裁决**（denied_system）→
+    /// 头部按系统语义回灌 + note 标签「系统归因」（不得标注「用户备注」
+    /// 或叙述「用户拒绝」——超时是无人值守卡片的常态结局，不是用户决定）。
+    #[cfg(feature = "security")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn limit_overrun_system_denied_reports_system_semantics() {
+        let _logs = capture_logs();
+        let _guard = LIMITS_LOCK.lock().await;
+        let category: &'static str = "cov_lim_sysdeny";
+        set_rule(category, 1);
+
+        let plugin = sec_plugin();
+        plugin
+            .auditor()
+            .set_approval_manager(Arc::new(super::FakeApprovalManager::system_denied()));
+        let mut agent_loop = sec_loop();
+        agent_loop.set_security_plugin(plugin);
+        agent_loop.register_tool("cov_limited_d".to_string(), Box::new(LimitedTool(category)));
+        let ctx = sec_ctx();
+
+        let _ = agent_loop
+            .handle_tool_call(&sec_call("cov_limited_d", "{}"), &ctx)
+            .await;
+        let out = agent_loop
+            .handle_tool_call(&sec_call("cov_limited_d", "{}"), &ctx)
+            .await;
+        assert!(
+            out.contains("RATE LIMIT — AUTO-DENIED BY SYSTEM"),
+            "系统裁决必须按系统语义回灌: {out}"
+        );
+        assert!(
+            out.contains("系统归因: 审批超时自动拒绝"),
+            "系统注记必须带「系统归因」标签: {out}"
+        );
+        assert!(
+            !out.contains("用户拒绝")
+                && !out.contains("USER REJECTED")
+                && !out.contains("用户备注"),
+            "系统裁决不得叙述成用户拒绝: {out}"
+        );
+
+        super::super::limits::clear_all();
+    }
+
     /// 超限 → 无审批通道 → fail-closed 拒绝（Err 臂）。
     #[cfg(feature = "security")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -247,6 +291,9 @@ enum ApproveBehavior {
     /// 模拟人工裁决延迟（真实 WebApprovalManager 最长 300s，这里用短
     /// sleep 保持测试时长可控）。同步阻塞对齐真实 asker 的同步语义。
     SlowApproveMs(u64),
+    /// （BUG-20270101-013 回归锁）：系统裁决（denied_system——超时/清理
+    /// 的常态化结果）不得被消费臂叙述成「用户拒绝」。
+    SystemDeny,
 }
 
 /// 审批管理器假件（is_running=true，裁决按构造而定）。
@@ -260,6 +307,9 @@ impl FakeApprovalManager {
     }
     fn rejected() -> Self {
         Self(ApproveBehavior::Reject)
+    }
+    fn system_denied() -> Self {
+        Self(ApproveBehavior::SystemDeny)
     }
 }
 
@@ -291,6 +341,9 @@ impl nemesis_security::auditor::ApprovalManager for FakeApprovalManager {
                 std::thread::sleep(std::time::Duration::from_millis(ms));
                 Ok(nemesis_security::auditor::ApprovalVerdict::approved())
             }
+            ApproveBehavior::SystemDeny => Ok(
+                nemesis_security::auditor::ApprovalVerdict::denied_system("审批超时自动拒绝"),
+            ),
         }
     }
 }
@@ -457,6 +510,39 @@ async fn guardian_flagged_user_rejected_denies() {
     assert!(out.contains("Do NOT retry"), "必须明示不要原样重试: {out}");
 }
 
+/// （BUG-20270101-013 回归锁）judge flag → **系统裁决**（denied_system）→
+/// 头部按系统语义回灌（不得叙述成「USER REJECTED / the user declined」——
+/// 超时是无人值守卡片的常态结局，不是用户决定），且必须拦截不放行。
+#[cfg(feature = "security")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guardian_flagged_system_denied_reports_system_semantics() {
+    let _logs = capture_logs();
+    let mut agent_loop = sec_loop();
+    guardian_setup(
+        &mut agent_loop,
+        JudgeBehavior::Flag,
+        Some(FakeApprovalManager::system_denied()),
+        "",
+    );
+    agent_loop.register_tool("shell".to_string(), Box::new(OkTool("executed_ok")));
+    let out = agent_loop
+        .handle_tool_call(&critical_call(), &sec_ctx())
+        .await;
+    assert!(
+        out.contains("GUARDIAN FLAGGED — AUTO-DENIED BY SYSTEM"),
+        "系统裁决必须按系统语义回灌: {out}"
+    );
+    assert!(out.contains("审批超时自动拒绝"), "系统注记必须带上: {out}");
+    assert!(
+        !out.contains("USER REJECTED") && !out.contains("the user declined"),
+        "系统裁决不得叙述成用户拒绝: {out}"
+    );
+    assert!(
+        !out.contains("executed_ok"),
+        "系统裁决必须拦截不放行: {out}"
+    );
+}
+
 /// judge Err + failure_policy=allow → 显式放行执行。
 #[cfg(feature = "security")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -509,6 +595,33 @@ async fn guardian_failure_policy_ask_rejected_denies() {
     assert!(
         out.contains("GUARDIAN UNAVAILABLE — USER REJECTED"),
         "ask + 拒绝必须回灌结构化文案: {out}"
+    );
+}
+
+/// （BUG-20270101-013 回归锁）judge Err + ask + **系统裁决** → 系统语义
+/// 头部（不得叙述成用户拒绝）。
+#[cfg(feature = "security")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guardian_failure_policy_ask_system_denied_reports_system_semantics() {
+    let _logs = capture_logs();
+    let mut agent_loop = sec_loop();
+    guardian_setup(
+        &mut agent_loop,
+        JudgeBehavior::Fail,
+        Some(FakeApprovalManager::system_denied()),
+        "ask",
+    );
+    agent_loop.register_tool("shell".to_string(), Box::new(OkTool("executed_ok")));
+    let out = agent_loop
+        .handle_tool_call(&critical_call(), &sec_ctx())
+        .await;
+    assert!(
+        out.contains("GUARDIAN UNAVAILABLE — AUTO-DENIED BY SYSTEM"),
+        "ask + 系统裁决必须按系统语义回灌: {out}"
+    );
+    assert!(
+        !out.contains("USER REJECTED") && !out.contains("the user declined"),
+        "系统裁决不得叙述成用户拒绝: {out}"
     );
 }
 

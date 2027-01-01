@@ -1469,22 +1469,38 @@ impl AgentLoop {
                                 );
                             }
                             Ok(av) => {
+                                // BUG-20270101-013：022 消费侧横扫补臂——系统
+                                // 裁决（超时/清理）按系统语义回灌，note 标签
+                                // 随来源（用户备注/系统归因），不伪造「用户拒绝」。
+                                let (head, who, note_label) = if av.system {
+                                    (
+                                        "AUTO-DENIED BY SYSTEM",
+                                        "审批卡由系统裁决（超时/清理），非用户显式拒绝",
+                                        "系统归因",
+                                    )
+                                } else {
+                                    ("USER REJECTED", "用户拒绝了本次超限放行", "用户备注")
+                                };
+                                warn!(
+                                    "[AgentLoop] Rate limit on {}: {}",
+                                    tool_call.name,
+                                    if av.system {
+                                        "system denied override"
+                                    } else {
+                                        "user rejected override"
+                                    }
+                                );
                                 let note = av
                                     .note
                                     .as_deref()
                                     .map(str::trim)
                                     .filter(|n| !n.is_empty())
-                                    .map(|n| format!("用户备注: {n}"))
+                                    .map(|n| format!("{note_label}: {n}"))
                                     .unwrap_or_default();
-                                warn!(
-                                    "[AgentLoop] Rate limit on {}: user rejected override",
-                                    tool_call.name
-                                );
                                 return format!(
-                                    "⛔ RATE LIMIT — USER REJECTED [layer:limits|category:{}] {}。用户拒绝了本次超限放行。Do NOT retry. Inform the user.{}",
+                                    "⛔ RATE LIMIT — {head} [layer:limits|category:{}] {}。{who}。Do NOT retry. Inform the user.{note}",
                                     over.category,
                                     over.denial_message(),
-                                    note
                                 );
                             }
                             Err(e) => {

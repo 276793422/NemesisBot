@@ -4729,3 +4729,51 @@ fn test_system_cleanup_verdict_lands_as_system_semantics() {
             .collect::<Vec<_>>()
     );
 }
+
+/// BUG-20270101-013：credential 闸直调臂（request_credential_use_approval）
+/// 的系统裁决（denied_system）必须按系统语义入链——reason 走
+/// verdict_denial_reason 单一真相源（「approval denied by system: 注记」），
+/// 不得叙述成「rejected: <系统注记>」（与 user 拒绝不可区分；022 消费侧
+/// 横扫补臂的回归锁）。
+#[test]
+fn test_credential_use_system_denial_lands_as_system_semantics() {
+    struct MockSystemDeny;
+    impl ApprovalManager for MockSystemDeny {
+        fn is_running(&self) -> bool {
+            true
+        }
+        fn request_approval_sync(
+            &self,
+            _request_id: &str,
+            _operation: &str,
+            _target: &str,
+            _risk_level: &str,
+            _reason: &str,
+            _timeout_secs: u64,
+        ) -> Result<ApprovalVerdict, String> {
+            Ok(ApprovalVerdict::denied_system("审批超时自动拒绝"))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let auditor = manual_audit_harness(MockSystemDeny, &dir);
+    let v = auditor
+        .request_credential_use_approval("vault_read", "budget exceeded", None)
+        .unwrap();
+    assert!(!v.approved);
+    assert!(v.system, "mock 必须产生系统裁决");
+    let events = auditor.get_audit_log(AuditFilter::default());
+    assert!(
+        events.iter().any(|e| e.decision == "denied"
+            && e.policy_rule == "security.credential_gate"
+            && e.reason.contains("credential use on vault_read")
+            && e.reason.contains("approval denied by system")
+            && e.reason.contains("审批超时自动拒绝")
+            && !e.reason.contains("user rejected")),
+        "credential 系统裁决应按系统语义入链: {:?}",
+        events
+            .iter()
+            .filter(|e| e.policy_rule == "security.credential_gate")
+            .map(|e| (e.decision.as_str(), e.reason.as_str()))
+            .collect::<Vec<_>>()
+    );
+}

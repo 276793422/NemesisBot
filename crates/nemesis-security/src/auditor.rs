@@ -189,25 +189,40 @@ impl ApprovalVerdict {
             system: true,
         }
     }
+
+    /// BUG-20270101-013：拒绝归因文案单一真相源的方法形态——022 的
+    /// [`verdict_denial_reason`] 升 pub 供跨 crate 消费臂共用（guardian
+    /// 升级/故障、policy drift 升格、rate-limit 回灌臂此前各自手拼文案、
+    /// 无视 `system`，把超时/急停清理叙述成「user rejected / the user
+    /// declined」）。
+    pub fn denial_reason(&self, prefix: &str) -> String {
+        let note = self
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        if self.system {
+            match note {
+                Some(n) => format!("{prefix}; approval denied by system: {n}"),
+                None => format!("{prefix}; approval denied by system"),
+            }
+        } else {
+            match note {
+                Some(n) => format!("{prefix}; user rejected: {n}"),
+                None => format!("{prefix}; user rejected or approval timeout"),
+            }
+        }
+    }
 }
 
 /// BUG-20261221-022：拒绝裁决的归因文案单一真相源——按裁决来源（
 /// [`ApprovalVerdict::system`]）分流：系统裁决（超时/并发/estop·orphan
 /// 清理/fail-closed）不套「user rejected」前缀，如实呈现「谁拒绝」。
 /// `prefix` = 各审批臂的上下文前缀（如 "guardian judge failed (...)"）。
+/// 本体已上移 [`ApprovalVerdict::denial_reason`]（013 消费侧横扫），
+/// crate 内旧调用点经此委托。
 fn verdict_denial_reason(v: &ApprovalVerdict, prefix: &str) -> String {
-    let note = v.note.as_deref().map(str::trim).filter(|n| !n.is_empty());
-    if v.system {
-        match note {
-            Some(n) => format!("{prefix}; approval denied by system: {n}"),
-            None => format!("{prefix}; approval denied by system"),
-        }
-    } else {
-        match note {
-            Some(n) => format!("{prefix}; user rejected: {n}"),
-            None => format!("{prefix}; user rejected or approval timeout"),
-        }
-    }
+    v.denial_reason(prefix)
 }
 
 /// (devtool-upgrade): 审批请求的来源通道上下文。
@@ -917,13 +932,14 @@ impl SecurityAuditor {
                 let why = if v.approved {
                     format!("credential use on {tool} approved by user ({reason})")
                 } else {
-                    let note = v.note.as_deref().map(str::trim).filter(|n| !n.is_empty());
-                    match note {
-                        Some(n) => format!("credential use on {tool} rejected: {n} ({reason})"),
-                        None => format!(
-                            "credential use on {tool} rejected or approval timeout ({reason})"
-                        ),
-                    }
+                    // BUG-20270101-013：022 消费侧横扫补臂——credential 闸
+                    // 直调臂同走拒绝归因单一真相源（verdict_denial_reason）：
+                    // 系统裁决（超时/清理）按系统语义入链，不再叙述成
+                    // 「rejected: <系统注记>」（与 user 拒绝不可区分）。
+                    format!(
+                        "{} ({reason})",
+                        verdict_denial_reason(&v, &format!("credential use on {tool}"))
+                    )
                 };
                 audit_verdict(if v.approved { "approved" } else { "denied" }, why);
                 Ok(v)
