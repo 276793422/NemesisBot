@@ -43,8 +43,11 @@ export function useInboxStatus() {
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let sessionId = ''
 
-  /** Fetch a fresh snapshot. `sid` updates the session the queries target. */
-  async function refresh(sid?: string) {
+  /** Fetch a fresh snapshot. `sid` updates the session the queries target.
+   *  返回本次快照（失败 = null）——探测调用方（detectPendingTurn 残局
+   *  裁决）需要区分「后端明确 idle」与「查询失败」，后者保守不裁决。
+   *  既有调用方忽略返回值，行为不变。 */
+  async function refresh(sid?: string): Promise<InboxStatusData | null> {
     if (sid !== undefined) {
       // 换目标先清旧快照（2026-09-24，先判断再展示）：旧会话的排队数/
       // queue 放行态不得短暂带到新会话（mode 兜底 'steer' 开放态）。
@@ -56,8 +59,10 @@ export function useInboxStatus() {
       const s = await request('agent', 'inbox_status', { session_id: target })
       // 丢弃陈旧会话的乱序响应（会话切换 + 轮询并发时旧快照后到）。
       if (target === sessionId) status.value = s
+      return s
     } catch {
       if (target === sessionId) status.value = null
+      return null
     }
   }
 

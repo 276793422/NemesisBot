@@ -23,7 +23,7 @@ vi.mock('../../composables/useWebSocket', async () => {
   const { ref } = await import('vue')
   return {
     connect: vi.fn(),
-    send: vi.fn(),
+    send: vi.fn(() => true),
     sendHistoryRequest: vi.fn(),
     onMessage: vi.fn(),
     addMessageHandler: vi.fn(),
@@ -734,6 +734,131 @@ describe('缺陷 D：busy 中 resync（subagent_reply mid-turn）保留活时间
     await flushPromises()
     expect(chat.messages).toHaveLength(3)
     expect(chat.streaming).toBe(false)
+    w.unmount()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 六轮复查（2027-01-01）：landed 臂 work_current 回填复活（epoch 闸替代
+// flag 闸）。既有 flag 闸（!pendingTurn && !streaming）在 landed 上下文
+// （setBusy(false) 后、无轮询在场）恒拦——2026-11-23 第四道修复的回填
+// 自诞生从未生效（请求发出、响应恒弃）。
+// ---------------------------------------------------------------------------
+
+describe('六轮复查：landed 臂过程视图回填真正生效', () => {
+  it('landed 后 work_current 快照回落 → 采纳（半开吞帧场景的过程视图回填）', async () => {
+    prepareSession()
+    // work_current 挂起（landed 臂的补拉在途）；其余即时回。
+    let releaseWork!: (v: any) => void
+    requestMock.mockImplementation((_mod: string, cmd: string) => {
+      if (cmd === 'inbox_status') return Promise.resolve({ available: true, busy: true })
+      if (cmd === 'work_current') return new Promise(res => { releaseWork = res })
+      return Promise.resolve({})
+    })
+    vi.useFakeTimers()
+    const w = await mountWithHistory()
+    const chat = useChatStore()
+    await sendFromUI(w, 'run echo L1')
+
+    // watchdog 触发 → 磁盘已落（半开吞帧形态：回复落盘，work 帧丢失）。
+    await vi.advanceTimersByTimeAsync(45_000)
+    await flushPromises()
+    feedHistory(lastRequestId(), [
+      { role: 'user', content: 'q1' },
+      { role: 'assistant', content: 'a1' },
+      { role: 'user', content: 'run echo L1' },
+      { role: 'assistant', content: 'L1 完成' },
+    ])
+    await flushPromises()
+    expect(chat.streaming).toBe(false)
+    // 补拉请求在途（landed 臂发出）。
+    expect(requestMock).toHaveBeenCalledWith('chat', 'work_current', { session_id: 's1' })
+
+    // 快照回落 → epoch 闸放行（landed 后无任何 stop）→ 采纳。
+    releaseWork({ work: { started_at_ms: 1000, rounds: [{ text: '工具轮', tools: [] }] } })
+    await flushPromises()
+    expect(chat.pendingWork).not.toBeNull()
+    w.unmount()
+  })
+
+  it('landed 补拉挂起期间新发送（接管世代+1）→ 迟到快照退位不采纳', async () => {
+    prepareSession()
+    let releaseWork!: (v: any) => void
+    requestMock.mockImplementation((_mod: string, cmd: string) => {
+      if (cmd === 'inbox_status') return Promise.resolve({ available: true, busy: true })
+      if (cmd === 'work_current') return new Promise(res => { releaseWork = res })
+      return Promise.resolve({})
+    })
+    vi.useFakeTimers()
+    const w = await mountWithHistory()
+    const chat = useChatStore()
+    await sendFromUI(w, 'run echo L2')
+
+    await vi.advanceTimersByTimeAsync(45_000)
+    await flushPromises()
+    feedHistory(lastRequestId(), [
+      { role: 'user', content: 'q1' },
+      { role: 'assistant', content: 'a1' },
+      { role: 'user', content: 'run echo L2' },
+      { role: 'assistant', content: 'L2 完成' },
+    ])
+    await flushPromises()
+    expect(chat.streaming).toBe(false)
+
+    // 补拉挂起窗口内用户新发送（stop → 世代+1）：旧 turn 快照不得污染
+    // 新 turn 的过程视图（第五轮同族危害经 epoch 路径不得重开）。
+    await sendFromUI(w, 'run echo L3')
+    releaseWork({ work: { started_at_ms: 1000, rounds: [{ text: '旧turn的轮', tools: [] }] } })
+    await flushPromises()
+    expect(chat.pendingWork).toBeNull()
+    w.unmount()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 七轮复查（2027-01-01）：watchdog 定时器跨会话切换串扰。切换 watch 此前
+// 只清 pendingWatchdogReload 旗标、不清定时器本体——A 发送武装 watchdog →
+// A 轮静默 → 切到忙碌的 B → onWatchdog 开火读 B 的 streaming、拉 B 的
+// 历史、拿 A 的发送文本在 B 磁盘扫锚：同文锚在场 → 对 B 做 mid-turn
+// replace + setBusy(B,false)（活轮打成假空闲）；无锚 → 续查烧穿放弃臂，
+// A 的卡顿 toast 打在 B 的观看上下文。修复 = 切换 watch 顶部（P4 早退
+// 分支之前）clearWatchdog，A 的恢复职责移交 pending-turn 轮询。
+// ---------------------------------------------------------------------------
+
+describe('七轮复查：watchdog 定时器跨会话切换串扰', () => {
+  it('A 发送武装 watchdog → 切到忙碌的 B → 45s 开火不得在 B 上下文恢复（不发 history、不杀 B busy）', async () => {
+    prepareSession()
+    vi.useFakeTimers()
+    const w = await mountWithHistory()
+    const chat = useChatStore()
+    const sessionStore = useSessionStore()
+    await sendFromUI(w, 'run echo L1')
+
+    // 切到 B（完整切换链：reset + 重拉）+ B 忙碌（另一轮真实在跑）。
+    sessionStore.sessions.push(
+      { id: 's2', channel: 'web', startTime: '', lastTime: '', messageCount: 1, firstMessage: 'B', model: '' } as any,
+    )
+    chat.setBusy('s2', true)
+    sessionStore.currentId = 's2'
+    await flushPromises()
+    // 喂 s2 历史（尾部 user 行 = B 的轮在跑、回复未落盘）——否则 loadHistory
+    // 10s 安全超时会触发失败重试链（2s/4s 退避）发出额外 history 请求，
+    // 与串扰拉取混在一起。尾部 user 不触发 detect 的 assistant 清算臂，
+    // busy 保持 true 并起 pending-turn 轮询（request-only，无 history）。
+    feedHistory(lastRequestId(), [
+      { role: 'user', content: 's2 的问题' },
+    ])
+    await flushPromises()
+
+    const histAtSwitch = countHistoryRequests()
+    await vi.advanceTimersByTimeAsync(45_000)
+    await flushPromises()
+
+    // watchdog 已随切换清除：45s 处不得发出 watchdog 恢复拉取（修复前
+    // reloadLatest 在此开火 → history 请求 +1）。
+    expect(countHistoryRequests()).toBe(histAtSwitch)
+    // B 活轮 busy 不被串扰误杀（修复前 landed 误判路径会 setBusy(B,false)）。
+    expect(chat.isBusy('s2')).toBe(true)
     w.unmount()
   })
 })

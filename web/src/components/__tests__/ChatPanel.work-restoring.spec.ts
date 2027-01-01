@@ -8,7 +8,8 @@ import { mount, flushPromises } from '@vue/test-utils'
 //   起点不用 Date.now() 从零走表（执行用时撒谎）。
 // - B2（组件级）：detectPendingTurn 起轮置 workRestoring → 占位行渲染
 //   「恢复中」骨架（work_current 快照落地前不裸等）；快照采纳后骨架让位
-//   给真时间线；null 盲区不解骨架（等轮询下一拍）；死轮停轮骨架收口。
+//   给真时间线；null 盲区不解骨架（等轮询下一拍）；2027-01-01 起探测
+//   idle（确凿残局）直接清算、骨架从不出现。
 // - A4：live 过程占位行无头像（头像只属于答案）。
 
 const requestMock = vi.fn()
@@ -20,7 +21,7 @@ vi.mock('../../composables/useWebSocket', async () => {
   const { ref } = await import('vue')
   return {
     connect: vi.fn(),
-    send: vi.fn(),
+    send: vi.fn(() => true),
     sendHistoryRequest: vi.fn(),
     onMessage: vi.fn(),
     addMessageHandler: vi.fn(),
@@ -149,7 +150,7 @@ describe('B2：恢复中骨架生命周期（占位行不裸等 work_current）'
     w.unmount()
   })
 
-  it('死轮停轮 → 骨架一并收口', async () => {
+  it('探测 idle（确凿残局）→ 直接清算，骨架从不出现', async () => {
     prepareSession()
     requestMock.mockImplementation((_mod: string, cmd: string) => {
       if (cmd === 'inbox_status') return Promise.resolve({ available: true, busy: false })
@@ -161,15 +162,12 @@ describe('B2：恢复中骨架生命周期（占位行不裸等 work_current）'
 
     feedHistory(lastRequestId(), [{ role: 'user', content: 'lost turn' }])
     await flushPromises()
-    expect(w.find('.work-restoring').exists()).toBe(true)
-
-    // 两次死轮达上限 → 停轮，骨架随 stopPendingTurnPolling 收口。
-    await vi.advanceTimersByTimeAsync(4000)
-    await flushPromises()
-    expect(w.find('.work-restoring').exists()).toBe(true)
-    await vi.advanceTimersByTimeAsync(4000)
-    await flushPromises()
+    // 2027-01-01 骨架先查后端再立：探测 busy=false → 不立骨架直接清算，
+    // 「先亮后灭」形态退役。
     expect(w.find('.work-restoring').exists()).toBe(false)
+    expect(w.find('.typing-indicator').exists()).toBe(false)
+    // 盘上悬空 user 行保留展示。
+    expect(w.text()).toContain('lost turn')
     w.unmount()
   })
 

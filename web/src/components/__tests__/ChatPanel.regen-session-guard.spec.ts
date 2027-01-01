@@ -31,7 +31,7 @@ vi.mock('../../composables/useWebSocket', async () => {
   h.wsStatus = ref<'connected' | 'disconnected'>('connected')
   return {
     connect: vi.fn(),
-    send: vi.fn(),
+    send: vi.fn(() => true),
     sendHistoryRequest: vi.fn(),
     onMessage: vi.fn((fn: (data: any) => void) => { h.wsHandler = fn }),
     addMessageHandler: vi.fn(),

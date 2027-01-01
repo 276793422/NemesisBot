@@ -52,7 +52,7 @@ vi.mock('../../composables/useWebSocket', async () => {
   const { ref } = await import('vue')
   return {
     connect: vi.fn(),
-    send: vi.fn(),
+    send: vi.fn(() => true),
     sendHistoryRequest: vi.fn(),
     onMessage: vi.fn(),
     addMessageHandler: vi.fn(),

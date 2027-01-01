@@ -1476,11 +1476,26 @@ function handleWSMessage(data: any) {
         }
         // Skip addMessage if the watchdog already recovered this exact
         // response from session_log (late-arriving live frame, same tail).
+        // 九轮复查（2027-01-01）：同文比对加 seq 精确化——seq 双方在场且不等
+        // = 环里两条不同的行，必非重复。此前纯文本比对会把「连续两条逐字节
+        // 同文的 assistant 回复」（排队两 turn 转正/模型对同文提问输出相同
+        // 短答）的第二条误吃：视图丢行，且游标已推进到该帧 seq（上方 L2 块
+        // 先行）——增量补拉恒跳过，此行直到全量 reload 才能回来。seq 任一方
+        // 缺席（乐观回显行/watchdog replace 恢复行不透传 seq/legacy 无 seq
+        // 帧）维持文本判定——那三类正是本臂的设计目标场景（回声盖章/迟到
+        // live 帧去重）；sync 回放路径无此问题（consumeReplayRow 的已盖章
+        // 边界闸天然放行后续同文行，BUG-20261217-026 修复形态）。
+        const frameSeq = typeof data.data?.seq === 'number' ? data.data.seq : undefined
         const isDuplicateRecovery =
           !!last &&
           last.role === incomingRole &&
           incomingContent != null &&
-          last.content === incomingContent
+          last.content === incomingContent &&
+          !(
+            last.seq !== undefined &&
+            frameSeq !== undefined &&
+            last.seq !== frameSeq
+          )
         if (!isDuplicateRecovery) {
           // 2026-10-30：assistant 响应落地时，把本 turn 活时间线挂载到该
           // 消息（实时 push + work_current 恢复共用同一缓冲；flush 即取走，
@@ -1507,7 +1522,7 @@ function handleWSMessage(data: any) {
             sourceNode: data.data.source_node,
             // A1：环 seq 随消息存档——历史响应 last_seq 到达后据此剔除
             // 「先于快照渲染」的重复 assistant 帧。
-            seq: typeof data.data?.seq === 'number' ? data.data.seq : undefined,
+            seq: frameSeq,
             // 压缩注记徽标（2026-11-09）：帧 note_kind 透传——compaction=静态
             // 折叠徽标 / compaction_start=进行中动画徽标（不落盘，临时态）。
             noteKind: data.data.note_kind,
@@ -1538,8 +1553,8 @@ function handleWSMessage(data: any) {
           // 重复帧盖 legacy 无 seq 行）。盖章后该行获得确认标记：sync 回放
           // 消费面（consumeReplayRow）把它剔出候选、A1 语义面一致；游标
           // 推进（上方 L2 块）本就先行，此处只补行侧锚。
-          if (typeof data.data?.seq === 'number' && last.seq === undefined) {
-            last.seq = data.data.seq
+          if (frameSeq !== undefined && last.seq === undefined) {
+            last.seq = frameSeq
           }
         }
         // HOOK 注入轮停止按钮（2026-11-20）：system_notice 帧（hook 提示词
@@ -2915,7 +2930,12 @@ function handleHistoryResponse(data: any) {
       // 拉取——若本轮实际还在跑（landed 误判残差，锚扫描/重锚双保险后
       // 应极罕见），后端活累加器快照接管回填过程视图；turn 真收尾时后端
       // 槽已清，null 盲区反向闸让本次拉取自然 no-op。
-      void refreshWorkCurrent(effectiveSid.value)
+      // epoch 闸（2027-01-01 六轮复查）：本调用点在 setBusy(false) 之后，
+      // streaming/pendingTurn 双 false——既有 flag 闸恒拦，此回填自诞生
+      // 从未生效（请求发出、响应恒弃）。改走 epoch 闸：捕获时刻起无任何
+      // stop（新发送接管/切换）才采纳；半开吞帧场景（回复落盘但 work/
+      // deliverables 帧丢失）由此真正拿到过程视图回填。
+      void refreshWorkCurrent(effectiveSid.value, { epoch: pendingTurnEpoch })
       nextTick(() => {
         if (!restoreViewportAnchor(viewportAnchor)) scrollToBottomIfNear()
       })
@@ -3188,6 +3208,21 @@ let retrySecsTimer: number | null = null
 let pendingTurnTimer: number | null = null
 let pendingTurnDeadPolls = 0
 let pendingTurnStartedAt = 0
+// 2027-01-01 半开连接吞消息修复：起轮前探测在途标记（防 detect 高频调用
+// 双发 inbox_status 探测）。查询在途时新到的 detect 直接 return；标记在
+// stopPendingTurnPolling 统一清（回复到场/清算等收尾路径都会经过它）。
+let pendingTurnProbing = false
+// 接管世代（2027-01-01 四轮复查）：stopPendingTurnPolling 每次递增——stop =
+// 轮询态清场 = 在途探测/在途拍全部作废。发起时捕获世代，回落裁决前验证：
+// 不符（期间发生过发送接管/切换/清算）则回落的 busy 快照属于接管前的旧世
+// 界，不得对接管后的新状态执行起轮/清算——否则「恢复轮询在途拍 × 用户发
+// 送」交错会把刚发出的消息按死轮清算误撤（假「未能送达」toast 诱导重发 =
+// 重复投递）。会话围栏（sid 比对）是世代的子集：切换必经 stop 递增。
+let pendingTurnEpoch = 0
+// 幻影撤回的「近期发送」保护窗：发送后 30s 内后端即使报 idle 也不判死
+// （turn 准入有延迟，刚发的消息可能还没把 busy 顶起来）——保守回落旧
+// 占位 + 轮询形态，由死轮计数兜底清算。超窗 + idle + 无重试 = 确凿残局。
+const PENDING_TURN_RECENT_SEND_MS = 30 * 1000
 const PENDING_TURN_POLL_MS = 4000
 const PENDING_TURN_MAX_DEAD_POLLS = 2
 const PENDING_TURN_MAX_MS = 15 * 60 * 1000
@@ -3222,18 +3257,92 @@ function stopPendingTurnPolling() {
   retryStatus.value = null
   stopRetrySecsTick()
   pendingTurnDeadPolls = 0
+  // 2027-01-01：探测在途标记统一在此清——查询回调里 tail 变 assistant /
+  // streaming 接管等路径都走 stop，探测标记不清会让后续 detect 全被挡死。
+  pendingTurnProbing = false
+  // 接管世代递增（2027-01-01 四轮复查）：作废全部在途探测/在途拍——它们
+  // 回落时凭世代不符退位（见 pendingTurnEpoch 注释）。
+  pendingTurnEpoch += 1
 }
 
-/** 历史加载完成后检测「尾部悬空 user 行」（非本地发送态）——命中则启动
- *  处理中占位 + 轮询；尾部已是 assistant（或空/加载中）则停轮。幂等。
- *  B2（2026-09-22）：检测条件放宽——除悬空 user 行外，本会话有「在飞
- *  turn 登记」（发送后切走再切回，chat_log 可能连 user 行都还没落）同样
- *  启动占位 + 轮询，消除「纯空视图无任何反馈」的空窗。尾部已是
- *  assistant = 回复已到场（历史渲染或实时帧），登记完成使命一并清除。 */
-function detectPendingTurn() {
+/** 幻影乐观行撤回（2027-01-01 半开连接吞消息修复）：尾部行 = 乐观回显
+ *  （optimistic）+ 未盖章（seq 缺席 = 环里从未出现对应 user 行——回声帧
+ *  与补拉认领都会盖章）+ 本会话在飞登记在场。三者齐备 = 该消息从未到达
+ *  服务器（半开僵尸连接吞没等），撤回气泡；缺任一不动（保守——盘上悬空
+ *  user 行保留展示是既有诚实语义，登记缺席交给其他链路）。返回是否撤了。
+ *  pendingDelivery 行除外（2027-01-01 二轮复查补）：该标记 = sendRaw 返回
+ *  false 的诚实入队标记——消息还在前端队列等重连 flush 投递，并未丢失；
+ *  撤回气泡 = 对用户说谎且诱导重发（重连后新旧两条重复投递）。僵尸形态
+ *  （sendRaw 返回 true 被静默吞没）不带此标记，不受影响。 */
+function revokePhantomOptimisticTail(sid: string | null): boolean {
   const msgs = chatStore.messages
   const last = msgs[msgs.length - 1]
-  const sid = effectiveSid.value
+  if (!last || last.role !== 'user' || !last.optimistic || last.seq !== undefined) return false
+  if (!sid || !chatStore.inflightTurnOf(sid)) return false
+  if (last.pendingDelivery) return false
+  msgs.pop()
+  return true
+}
+
+/** 残局清算（2027-01-01）：探测/死轮裁决「后端 idle + 尾部悬空」后的收口
+ *  ——幻影乐观行撤回 + toast 告知；盘上悬空 user 行保留展示（诚实停轮，
+ *  既有语义）；在飞登记/过程缓冲照死轮清算同款清账。 */
+function settleDanglingResidue(sid: string | null) {
+  if (revokePhantomOptimisticTail(sid)) {
+    toast.warn('上一条消息未能送达服务器（连接曾中断），已撤回，请重发')
+  }
+  chatStore.clearInflightTurn(sid)
+  // R263 同款：死轮的时间线/交付物缓冲一并撤下（后端 idle，不会有帧来
+  // flush；空缓冲时均为 no-op）。
+  chatStore.adoptWorkSnapshot(null)
+  chatStore.flushPendingDeliverables()
+  stopPendingTurnPolling()
+}
+
+/** 待送达徽标生命周期（2027-01-01 三轮复查）：徽标只承诺「已入队等重连
+ *  flush」。auth_ok（wsStatus→connected）即队列开闸——消息已交给传输层，
+ *  标记随即解除：正常送达由回声帧/补拉盖章收编（badge 条件含 seq 缺席，
+ *  本就自然熄灭）；被半开连接吞没则行退化为普通幻影乐观行，切页探测的
+ *  残局清算恢复撤回能力（否则标记永挂 + revoke 的 pendingDelivery 排除
+ *  把清算撤回永久拦死，假「待送达」无恢复路径）。immediate 覆盖卸载窗口
+ *  内重连的形态（重挂载时补清；badge 只在本面板可见，覆盖可见生命周期
+ *  即完整）。已知边界：auth_ok 置位后 flush 若再撞断线（消息留队），到下
+ *  次 auth_ok 前的秒级窗口内 badge 缺席——欠陈述，无重复投递危害。 */
+watch(() => wsStatus.value === 'connected', (up) => {
+  if (!up) return
+  for (const m of chatStore.messages) {
+    if (m.pendingDelivery) m.pendingDelivery = false
+  }
+}, { immediate: true })
+
+/** 起轮（占位 + 骨架 + 轮询 + work_current 首拉）——探测裁决 busy=true /
+ *  证据不足（近期发送/限流重试中/查询失败）时的保守路径，与旧行为一致。 */
+function startPendingTurnPollingNow(sid: string | null) {
+  if (pendingTurnTimer !== null) return
+  pendingTurnDeadPolls = 0
+  pendingTurnStartedAt = Date.now()
+  pendingTurn.value = true
+  // B2（2026-11-19 切换恢复整改）：恢复期立起「过程视图恢复中」骨架——
+  // work_current 回包落地前占位行不再裸等（快照采纳后让位给真时间线；
+  // null 盲区不解骨架，轮询下一拍继续）。
+  chatStore.workRestoring = true
+  pendingTurnTimer = window.setInterval(() => {
+    void pollPendingTurn()
+  }, PENDING_TURN_POLL_MS)
+  // 2026-10-30：起轮即拉一次 work_current——切走再切回的全量恢复不等待
+  // 首个 4s 轮询节拍（长任务中途切回立见完整过程视图）。pollAlive：
+  // 挂起期间发送接管（stop 清 pendingTurn）→ 迟到旧 turn 快照不得 adopt。
+  void refreshWorkCurrent(sid, { pollAlive: true })
+}
+
+/** 悬空判定的同步守卫段（detectPendingTurn 与探测回调共用）：返回 true =
+ *  已就地处置（回复到场清账 / 无悬空 / streaming 接管），调用方不得继续
+ *  立骨架；false = 确属「悬空 + 非本地发送态」，进入探测/裁决。探测回调
+ *  里复跑此段：探测在途期间回复可能已到场（迟到 busy 快照不得给已完结
+ *  轮次立骨架）。 */
+function resolvePendingTurnGuards(sid: string | null): boolean {
+  const msgs = chatStore.messages
+  const last = msgs[msgs.length - 1]
   // 尾部 assistant = 回复已到场——无论历史渲染还是实时帧，在飞登记清账。
   // D-3：busy 一并清算——重挂载补偿的 reset 不再清 busy 表（按会话隔离），
   // 卸载窗口内完成的轮次（完成帧丢失）靠此处收尾，否则输入框永锁。
@@ -3241,13 +3350,13 @@ function detectPendingTurn() {
     chatStore.setBusy(sid, false)
     chatStore.clearInflightTurn(sid)
     stopPendingTurnPolling()
-    return
+    return true
   }
   const inflight = !!chatStore.inflightTurnOf(sid)
   const dangling = (!!last && last.role === 'user') || inflight
   if (!dangling) {
     stopPendingTurnPolling()
-    return
+    return true
   }
   // 本地发送态（streaming）不接管——占位已由 streaming 渲染。但切走再切回
   // （重挂载 reset 清了前端缓冲，busy 表不清 → streaming=true）时过程视图
@@ -3257,23 +3366,90 @@ function detectPendingTurn() {
   if (streaming.value) {
     stopPendingTurnPolling()
     void refreshWorkCurrent(sid)
-    return
+    return true
   }
-  if (pendingTurnTimer === null) {
-    pendingTurnDeadPolls = 0
-    pendingTurnStartedAt = Date.now()
-    pendingTurn.value = true
-    // B2（2026-11-19 切换恢复整改）：恢复期立起「过程视图恢复中」骨架——
-    // work_current 回包落地前占位行不再裸等（快照采纳后让位给真时间线；
-    // null 盲区不解骨架，轮询下一拍继续）。
-    chatStore.workRestoring = true
-    pendingTurnTimer = window.setInterval(() => {
-      void pollPendingTurn()
-    }, PENDING_TURN_POLL_MS)
-    // 2026-10-30：起轮即拉一次 work_current——切走再切回的全量恢复不等待
-    // 首个 4s 轮询节拍（长任务中途切回立见完整过程视图）。
-    void refreshWorkCurrent(sid)
-  }
+  return false
+}
+
+/** 历史加载完成后检测「尾部悬空 user 行」（非本地发送态）——命中则探测
+ *  后端后启动占位 + 轮询；尾部已是 assistant（或空/加载中）则停轮。幂等。
+ *  B2（2026-09-22）：检测条件放宽——除悬空 user 行外，本会话有「在飞
+ *  turn 登记」（发送后切走再切回，chat_log 可能连 user 行都还没落）同样
+ *  纳入恢复面，消除「纯空视图无任何反馈」的空窗。尾部已是
+ *  assistant = 回复已到场（历史渲染或实时帧），登记完成使命一并清除。
+ *
+ *  2027-01-01 半开连接吞消息修复（骨架先查后端再立）：悬空 + 非 streaming
+ *  时不再无条件立「恢复中」骨架——先探测 agent.inbox_status：后端确实在
+ *  跑（busy）照常立骨架；后端 idle 且无重试在途且发送已超保护窗 = 确凿
+ *  残局（消息被僵尸连接吞没 / 轮次已死），直接清算（幻影撤回 + 诚实停
+ *  轮），不立「正在恢复过程视图」误导。证据不足（查询失败 / 近期发送 /
+ *  限流重试中）回落旧形态（立骨架 + 轮询，死轮计数兜底）。 */
+function detectPendingTurn() {
+  const sid = effectiveSid.value
+  if (resolvePendingTurnGuards(sid)) return
+  if (pendingTurnTimer !== null || pendingTurnProbing) return
+  // 探测裁决（2027-01-01）：先查后端再立骨架。
+  pendingTurnProbing = true
+  const probeEpoch = pendingTurnEpoch
+  void (async () => {
+    const snap = await refreshInbox(sid || '')
+    // 探测在途期间的接管（切换 / 本地发送 / 清算——都经 stop 递增世代）：
+    // 快照归属已由 composable 围栏丢弃，回落的裁决输入属于旧世界。只
+    // return，不摘 probing——自己的标记已随 stop 统一清口摘除，此刻标记若
+    // 非空则属于接管后的新探测，不得误摘。
+    if (effectiveSid.value !== sid || pendingTurnEpoch !== probeEpoch) {
+      return
+    }
+    // 复跑同步守卫：探测在途期间回复可能已到场 / streaming 可能已接管。
+    if (resolvePendingTurnGuards(sid)) {
+      pendingTurnProbing = false
+      return
+    }
+    if (snap === null) {
+      // 查询失败（后端不可用/断线中）——证据不足，保守回落旧形态
+      // （立骨架 + 轮询，死轮计数兜底）。
+      pendingTurnProbing = false
+      startPendingTurnPollingNow(sid)
+      return
+    }
+    if (snap.busy !== false) {
+      // 后端确实在跑（busy=true）——照常立骨架 + 轮询。busy 缺席（畸形
+      // 快照）按证据不足处理，同走保守路径。
+      pendingTurnProbing = false
+      startPendingTurnPollingNow(sid)
+      return
+    }
+    // 后端明确 idle（busy === false）：先排除限流重试在途（重试等待期
+    // busy 可能是 false，但轮次活着——占位要显示「第 N/M 次重试」进度）。
+    let retrying = false
+    try {
+      const rs = await request('agent', 'retry_status', { session_id: sid || '' })
+      retrying = !!rs?.retrying
+    } catch {
+      /* 查不到按无重试处理 */
+    }
+    if (effectiveSid.value !== sid || pendingTurnEpoch !== probeEpoch) {
+      // 同臂①：接管世代不符，回落的全部输入属于旧世界。
+      return
+    }
+    if (retrying) {
+      pendingTurnProbing = false
+      startPendingTurnPollingNow(sid)
+      return
+    }
+    // 近期发送保护窗：发送 30s 内后端报 idle 不判死（turn 准入延迟窗口，
+    // 刚入环的消息可能还没把 busy 顶起来）——回落旧形态交给死轮计数。
+    const rec = chatStore.inflightTurnOf(sid)
+    if (rec && Date.now() - rec.sentAt < PENDING_TURN_RECENT_SEND_MS) {
+      pendingTurnProbing = false
+      startPendingTurnPollingNow(sid)
+      return
+    }
+    // 确凿残局：后端 idle + 无重试 + 超保护窗——直接清算（幻影撤回 + 诚实
+    // 停轮），不立「正在恢复过程视图」骨架。
+    pendingTurnProbing = false
+    settleDanglingResidue(sid)
+  })()
 }
 
 /** Work 时间线活查询（2026-10-30 ChatPanel 长任务时间线改造）：chat.work_current
@@ -3286,13 +3462,33 @@ function detectPendingTurn() {
  *  分桶，异会话覆盖窗口不复存在；本闸保留——返回 work:null 是查询盲区不是
  *  「没有在跑的工作」，照单全收会把
  *  正在展示的 live 块清空收起；真正清空走 pollPendingTurn 死轮清算路径）、
- *  后端不可用/旧版无命令静默（回落环回放兜底）。 */
-async function refreshWorkCurrent(sid: string | null) {
+ *  后端不可用/旧版无命令静默（回落环回放兜底）。
+ *  opts.pollAlive（2027-01-01 五轮复查）：poll 上下文调用方（起轮直拍 +
+ *  拍内刷新）传 true——work_current 挂起期间可能发生「本地发送接管」
+ *  （stop 清 pendingTurn、streaming=true），既有 turn 悬置闸对接管态恒放行
+ *  （streaming=true），迟到响应会把旧 turn 的活累加器快照 adopt 进新 turn
+ *  的过程视图且可残留整轮。resolution 时要求轮询仍在（不变量：poll 存活
+ *  必 !streaming——发送接管与 guards streaming 臂都会停轮递增世代）。
+ *  opts.epoch（2027-01-01 六轮复查）：landed 补拉上下文（watchdog landed 臂
+ *  在 turn 本地收尾后调用，streaming/pendingTurn 双 false）——既有 flag 闸在
+ *  此上下文恒拦，第四道修复（2026-11-23）的回填自诞生从未生效。epoch 闸
+ *  替代 flag 闸：挂起期间发生过任何 stop（新发送接管/切换/清理）→ 世代
+ *  不符 → 迟到快照退位（接管污染危害不重开）；无 stop → 采纳（turn 真
+ *  收尾时后端槽已清，null 反向闸自然 no-op）。 */
+async function refreshWorkCurrent(
+  sid: string | null,
+  opts: { pollAlive?: boolean; epoch?: number } = {},
+) {
   if (!sid) return
   try {
     const res = await request('chat', 'work_current', { session_id: sid })
     if (effectiveSid.value !== sid) return
-    if (!pendingTurn.value && !streaming.value) return
+    if (opts.epoch !== undefined) {
+      if (pendingTurnEpoch !== opts.epoch) return
+    } else {
+      if (opts.pollAlive && !pendingTurn.value) return
+      if (!pendingTurn.value && !streaming.value) return
+    }
     if (res?.work == null) return
     // preserveLiveStreams（2026-11-25 观看端闪屏修复）：思考流/插话流进行中
     // 时保留 live 缓冲——周期轮询拍的 adopt 若无条件清空，思考卡/插话预览
@@ -3309,19 +3505,36 @@ async function refreshWorkCurrent(sid: string | null) {
 
 async function pollPendingTurn() {
   if (!pendingTurn.value) return
+  const sid = effectiveSid.value
+  // 接管世代（2027-01-01 四轮复查）：拍内任何 await 间隙都可能发生「本地
+  // 发送接管」（stop 递增世代）——迟到的旧拍此后一律退位。会话围栏是世代
+  // 的子集（切换必经 stop 递增），保留作防御纵深。
+  const pollEpoch = pendingTurnEpoch
   if (Date.now() - pendingTurnStartedAt > PENDING_TURN_MAX_MS) {
-    chatStore.clearInflightTurn(effectiveSid.value) // B2：硬上限到期清账
+    chatStore.clearInflightTurn(sid) // B2：硬上限到期清账
     stopPendingTurnPolling()
     return
   }
   // busy 快照（查询失败 available:false → busy=false → 走死轮计数，
   // 不会卡死轮询）。
-  await refreshInbox(effectiveSid.value || '')
+  await refreshInbox(sid || '')
+  // 围栏①（2027-01-01 二轮复查补 + 四轮复查扩世代）：切换 watch / 发送接管
+  // 停的是定时器，拦不住在途拍——迟到旧拍此后一律不得动共享轮询态/在飞
+  // 登记/死轮计数。危害面实例：拍挂起期间用户发送（接管，世代+1），拍回
+  // 落 busy=false 旧快照 → 死轮凑满 → settle 撤回刚发送的消息 + 假「未能
+  // 送达」toast 诱导重复投递。
+  if (effectiveSid.value !== sid || pendingTurnEpoch !== pollEpoch) return
   const busy = inboxStatus.value?.busy === true
   // BUG 2026-09-21 ①：同拍查限流重试态——retrying 时占位区显示进度文案。
   // 查询失败静默（retryStatus 保持旧值/空，不影响停轮判定）。
   try {
-    const rs = await request('agent', 'retry_status', { session_id: effectiveSid.value || '' })
+    const rs = await request('agent', 'retry_status', { session_id: sid || '' })
+    // 围栏③（2027-01-01 六轮复查）：retry_status 是 fence① 与 fence② 之间
+    // 唯一有无围栏 await 的裸写——挂起期间接管/切换（stop 已清 retryStatus
+    // 与秒级 tick）后迟到响应会复活 retryStatus 并重启 tick（interval 体
+    // 不自停，泄漏到下次 stop；异会话场景=新会话占位显示旧会话重试条）。
+    // 迟到旧拍在此整体退位，后续 refreshWorkCurrent/sync 也不做。
+    if (effectiveSid.value !== sid || pendingTurnEpoch !== pollEpoch) return
     retryStatus.value = rs?.retrying
       ? { retry: rs.retry, max_retries: rs.max_retries, wait_secs: rs.wait_secs, remaining_secs: rs.remaining_secs, model: rs.model, label: rs.label }
       : null
@@ -3339,21 +3552,39 @@ async function pollPendingTurn() {
   // loadHistory——后者是 prepend 翻页通道，重拉全量会重复插行。assistant
   // 行落盘后 sync 返回该事件 append 到尾部，syncMissedChat 内部的
   // detectPendingTurn 停轮清占位。同拍刷新 work 时间线快照（活累加器
-  // 全量，叙述轮推进可见）。
-  await refreshWorkCurrent(effectiveSid.value)
+  // 全量，叙述轮推进可见）。pollAlive：拍挂起期间发送接管 → 本拍
+  // 迟到的旧 turn 快照不得 adopt 进新 turn 视图（五轮复查）。
+  await refreshWorkCurrent(sid, { pollAlive: true })
   await syncMissedChat()
+  // 围栏②：同围栏①（世代 + 会话双验证）。
+  if (effectiveSid.value !== sid || pendingTurnEpoch !== pollEpoch) return
   if (!busy) {
-    pendingTurnDeadPolls += 1
-    if (pendingTurnDeadPolls >= PENDING_TURN_MAX_DEAD_POLLS) {
-      // B2：轮次已死（重启/异常）——登记一并清账，悬空 user 行保留展示
-      // （诚实停轮，与 steer 悬空形态一致）。
-      chatStore.clearInflightTurn(effectiveSid.value)
-      // R263（BUG-20261030-208）横向同类：死轮的时间线/交付物缓冲一并撤下
-      // ——后端已重启，不会有 assistant 帧来 flush（live 块无可挂载），
-      // 残留只会永挂输入区上方。
-      chatStore.adoptWorkSnapshot(null)
-      chatStore.flushPendingDeliverables()
-      stopPendingTurnPolling()
+    // 近期发送保护窗（2027-01-01 四轮复查）：与 detect 探测保护窗同语义
+    // ——turn 准入延迟窗口内后端报 idle 不判死。缺此窗的危害链：保护窗
+    // 起轮（探测证据不足回落）后，2 拍 idle（8s）就够死轮清算——撤回
+    // 「已送达但准入慢」的消息 + 假「未能送达」toast 诱导重发 = 重复投递。
+    // 真被半开吞没的消息窗口过后照常诚实清算（30s 窗 + 2 拍，不多兜 8s）。
+    const rec = chatStore.inflightTurnOf(sid)
+    const inSendWindow = !!rec && Date.now() - rec.sentAt < PENDING_TURN_RECENT_SEND_MS
+    if (!inSendWindow) {
+      pendingTurnDeadPolls += 1
+      if (pendingTurnDeadPolls >= PENDING_TURN_MAX_DEAD_POLLS) {
+        // 幻影撤回（2027-01-01 半开连接吞消息修复）：尾部乐观行（无 seq =
+        // 从未被环认领）+ 在飞登记在场 = 消息从未到达服务器——撤回气泡 +
+        // 诚实 toast，不留幻影。盘上悬空 user 行（已落盘）不在此列。
+        if (revokePhantomOptimisticTail(sid)) {
+          toast.warn('上一条消息未能送达服务器（连接曾中断），已撤回，请重发')
+        }
+        // B2：轮次已死（重启/异常）——登记一并清账，悬空 user 行保留展示
+        // （诚实停轮，与 steer 悬空形态一致）。
+        chatStore.clearInflightTurn(sid)
+        // R263（BUG-20261030-208）横向同类：死轮的时间线/交付物缓冲一并撤下
+        // ——后端已重启，不会有 assistant 帧来 flush（live 块无可挂载），
+        // 残留只会永挂输入区上方。
+        chatStore.adoptWorkSnapshot(null)
+        chatStore.flushPendingDeliverables()
+        stopPendingTurnPolling()
+      }
     }
   } else {
     pendingTurnDeadPolls = 0
@@ -3662,11 +3893,23 @@ async function sendValidated(
   if (isDefaultChat.value && fileTree.currentFile.value) {
     sendModuleData.open_files = [fileTree.currentFile.value]
   }
-  send(content, voicePlayback.value, {
+  // 半开连接吞消息修复（2027-01-01 发送结果诚实化）：send() 返回 false =
+  // 未能即时发出（断线/认证窗口，消息进前端 messageQueue 等重连 flush）
+  // ——乐观行打「待送达」标记 + 诚实 toast，不再把入队当送达。（sendRaw
+  // 对半开僵尸连接返回 true 是前端无法分辨的形态，由 detectPendingTurn
+  // 的探测裁决兜底撤回幻影。）
+  const deliveredNow = send(content, voicePlayback.value, {
     module: props.module,
     moduleData: sendModuleData,
     media,
   })
+  if (!deliveredNow) {
+    const msgs = chatStore.messages
+    const last = msgs[msgs.length - 1]
+    // 只标本次发送的乐观行（会话切换 reset 后尾行可能已不是它）。
+    if (last?.optimistic && last.seq === undefined) last.pendingDelivery = true
+    toast.warn('网络连接未就绪，消息已排队，连接恢复后自动送达')
+  }
 
   // U7: busy 发送 → 立即拉一次队列快照并轮询，chip 才能出现。
   // 2026-11-03 BUG 修复：轮询不再 gated canQueueWhileBusy——busy 中轮询
@@ -4070,6 +4313,21 @@ const unwatchSession = watch(
   effectiveSid,
   (newId, oldId) => {
     if (!isDefaultChat.value || newId === oldId) return
+    // 七轮复查（2027-01-01）：watchdog 定时器跨切换存活是串扰缺口——切换
+    // watch 此前只清 pendingWatchdogReload 旗标（reload 未发时旗标置位无
+    // 意义），定时器本体不清。串扰链：A 发送武装 watchdog → A 轮静默
+    // （半开/纯 LLM 长调用，pendingWork=null 续期臂失明）→ 用户切到 B 且
+    // B 忙 → onWatchdog 开火读的是 B 的 streaming、reloadLatest 拉的是 B
+    // 的历史、landed 判定拿 A 的 watchdogSentContent 在 B 磁盘里扫锚——
+    // B 尾部恰有同文 user 行（「继续」/「run tests」类高频同文）→ 误判
+    // landed → 对 B 做 mid-turn replaceMessages + setBusy(B,false)：B 活轮
+    // 被打成假空闲（停止按钮消失、busy 中发送的 steer 语义被绕过——正是
+    // 2026-11-23 缺陷 C「假空闲比假忙碌危险」同族）；无锚则续查烧穿放弃臂
+    // ——A 的「长时间未见回复」toast 打在 B 的观看上下文。清点须在 P4
+    // 早退分支之前：切回已加载会话同样是切换动作（watchdog 属于刚离开的
+    // 会话）。A 的恢复职责移交 pending-turn 轮询（切回时 detect 兜底，
+    // busy 中 sync 每拍补拉，回复落盘 4s 内可见——快于 watchdog 的 45s）。
+    clearWatchdog()
     // P4（2026-09-21）：同会话免重拉——已完整载入（newId === loadedHistorySid
     // 且 historyLoaded）或在飞的正是本会话历史（loadingHistorySid === newId，
     // 响应围栏与渲染目标都是 newId）：跳过 reset+重拉。会话相关的模式
@@ -4551,6 +4809,11 @@ onUnmounted(() => {
                  模型徽章并列（模型徽章说的是转述文本由哪个主节点模型生成）。
                  复用 model-badge 低对比基调 + 降不透明度区分。 -->
             <span v-if="msg.role === 'assistant' && msg.sourceNode" class="model-badge node-badge">节点 {{ msg.sourceNode }}</span>
+            <!-- 2027-01-01 待送达徽标（半开连接吞消息修复）：sendRaw 返回
+                 false（断线/认证窗口入队）时给乐观行打的诚实标记——消息
+                 进了前端队列尚未到达服务器，重连后送达。认领盖章（seq 落
+                 行）或行被撤回后自然消失。 -->
+            <span v-if="msg.pendingDelivery && msg.seq === undefined" class="badge pending-delivery-badge">⏳ 待送达</span>
             <!-- E2: 并发回执徽章（排队/插话），紧跟模型徽章。
                  用 .badge 基类不用 .model-badge——后者源码序靠后会盖掉徽章配色。 -->
             <span v-if="concurrencyBadge(msg)" class="badge concurrency-badge" :class="concurrencyBadge(msg)!.cls">{{ concurrencyBadge(msg)!.label }}</span>
@@ -5827,6 +6090,21 @@ onUnmounted(() => {
   padding: 0 8px;
   font-size: var(--text-xs);
   line-height: 1.5;
+  opacity: 0.9;
+}
+
+/* ===== 待送达徽标（2027-01-01 半开连接吞消息修复）=====
+   消息进了前端队列尚未到达服务器（断线发送）——琥珀小胶囊挂在用户
+   气泡时间行，送达（认领盖章/行撤回）即消失。配色随既有 warning 族
+   （--warning-bg/--warning，主题变量单一来源）。 */
+.pending-delivery-badge {
+  padding: 0 8px;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  background: var(--warning-bg);
+  color: var(--warning);
+  box-shadow: inset 0 0 0 1px var(--warning);
+  border-radius: 999px;
   opacity: 0.9;
 }
 

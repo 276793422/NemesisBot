@@ -71,6 +71,11 @@ export interface ChatMessage {
    *  回放消费面据此把「乐观回显」与「历史行」区分开，杜绝把历史区
    *  同文行误当消费候选。缺省 = 非乐观行。 */
   optimistic?: boolean
+  /** 待送达标记（2027-01-01 半开连接吞消息修复）：sendRaw 返回 false
+   *  （断线/认证窗口入队形态）时给乐观行打的诚实徽标——消息进了前端
+   *  messageQueue，尚未到达服务器，重连 flush 后送达。生命周期跟行本身：
+   *  认领盖章（seq 落行）或行被撤回即消失，无需独立清除。 */
+  pendingDelivery?: boolean
 }
 
 /** N5：单条交付物（与后端 chat_log PresentedFile serde 字段对齐）。 */

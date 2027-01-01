@@ -59,11 +59,18 @@ function buildAuthFrame(): string {
 }
 
 function flushQueue() {
+  // 逐条 peek→send→shift（2027-01-01 二轮复查加固）：旧写法先 shift 后
+  // 检查 OPEN，socket 恰好断开时队头消息被静默丢弃；send 中途抛异常
+  // （同 tick 内 socket 关闭）同样丢消息。异常/非 OPEN 都原地留队，等
+  // 下次 auth_ok 再 flush。
   while (messageQueue.length > 0) {
-    const json = messageQueue.shift()!
-    // Send raw queued JSON as-is (preserves original type/module/cmd)
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    const json = messageQueue[0]
+    if (!ws || ws.readyState !== WebSocket.OPEN) break
+    try {
       ws.send(json)
+      messageQueue.shift()
+    } catch {
+      break
     }
   }
 }
@@ -283,7 +290,7 @@ export function send(
   content: string,
   voicePlayback?: boolean,
   extra?: { module?: string; moduleData?: Record<string, unknown>; media?: MediaRef[] },
-) {
+): boolean {
   const data: any = { content }
   if (voicePlayback) {
     data.voice_playback = true
@@ -294,7 +301,10 @@ export function send(
   if (extra?.moduleData) {
     Object.assign(data, extra.moduleData)
   }
-  sendRaw({
+  // 半开连接吞消息修复（2027-01-01）：透传 sendRaw 结果——true=已即时发出；
+  // false=断线/认证窗口入队（重连 flush 后送达）。调用方（ChatPanel
+  // sendValidated）据此打「待送达」诚实标记，不再把入队当送达。
+  return sendRaw({
     type: 'message',
     module: extra?.module ?? 'chat',
     cmd: 'send',

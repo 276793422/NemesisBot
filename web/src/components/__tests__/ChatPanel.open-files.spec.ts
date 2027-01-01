@@ -8,7 +8,7 @@ import { mount, flushPromises } from '@vue/test-utils'
 
 const { requestMock, sendMock, messageHandlers } = vi.hoisted(() => ({
   requestMock: vi.fn(),
-  sendMock: vi.fn(),
+  sendMock: vi.fn((..._args: any[]): boolean => true),
   messageHandlers: [] as ((msg: any) => void)[],
 }))
 
