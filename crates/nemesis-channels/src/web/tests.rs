@@ -747,6 +747,11 @@ async fn test_send_to_unknown_session_type() {
     let mock = Arc::new(MockWebServer::new());
     let ch = WebChannel::with_defaults();
     ch.set_server(mock.clone());
+    // 确定性重钉（BUG-20270102-008）：send 闸经固有 is_running
+    // （web.rs:232，固有方法优先于 trait 方法）读 WebChannel 自身
+    // running 字段——此旗标即正确闸旗标；无 web: 前缀的 chat_id 在
+    // 格式臂（web.rs send）确定性 Err(invalid chat ID format)，
+    // 旧 `is_ok() || is_err()` 恒真断言罩着该确定性 Err 零验证。
     ch.running.store(true, Ordering::SeqCst);
     ch.base.set_enabled(true);
 
@@ -757,10 +762,23 @@ async fn test_send_to_unknown_session_type() {
         message_type: String::new(),
         meta: Default::default(),
     };
-    // Should handle gracefully
+    // 无 web: 前缀 → 确定性 Err(invalid chat ID format)（web.rs send
+    // 格式臂，server 分发之前），消息绝不可达 mock。
     let result = ch.send(msg).await;
-    // It may or may not succeed depending on chat_id parsing
-    assert!(result.is_ok() || result.is_err());
+    assert!(
+        result.is_err(),
+        "无 web: 前缀 chat_id 必须确定性拒绝: {result:?}"
+    );
+    assert!(
+        result
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("invalid chat ID format"),
+        "{}",
+        result.as_ref().unwrap_err()
+    );
+    assert_eq!(mock.broadcast_count(), 0, "拒绝必须发生在 server 分发之前");
 }
 
 // ---- New tests for coverage improvement ----

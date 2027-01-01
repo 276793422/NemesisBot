@@ -1668,16 +1668,23 @@ fn test_auditor_empty_rules_falls_to_default() {
 
 #[test]
 fn test_validate_path_windows_hosts() {
-    // The dangerous path check uses the raw path string
-    // On Windows, paths typically get canonicalized to backslash format
+    // 确定性重钉（BUG-20270102-008）：危险路径表对**原始输入**先查
+    // （auditor.rs 候选循环 [原始, 规范化]），测试路径与表内 hosts 条目
+    // 逐字节相等 → 全平台确定性 Err(protected system path)。旧 Windows
+    // 臂 `let _ = result;` / 非 Windows 臂恒真断言 = 双零验证。
     let result = validate_path_internal("C:\\Windows\\System32\\drivers\\etc\\hosts", "");
-    if cfg!(target_os = "windows") {
-        // On Windows, canonicalize may resolve the path
-        let _ = result;
-    } else {
-        // On non-Windows, backslash paths don't match the check (which uses forward-slash comparison)
-        assert!(result.is_ok() || result.is_err());
-    }
+    assert!(
+        result.is_err(),
+        "hosts 危险路径必须全平台确定性拒绝: {result:?}"
+    );
+    assert!(
+        result
+            .as_ref()
+            .unwrap_err()
+            .contains("protected system path"),
+        "{}",
+        result.as_ref().unwrap_err()
+    );
 }
 
 #[test]

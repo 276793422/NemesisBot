@@ -669,9 +669,13 @@ async fn test_continuation_cleanup_with_no_files() {
 #[tokio::test]
 async fn test_continuation_cleanup_nonexistent_dir() {
     let store = ContinuationStore::new("/tmp/nonexistent_cleanup_test_dir_12345");
-    let result = store.cleanup_old(std::time::Duration::from_secs(0)).await;
-    // Nonexistent dir should return error or 0
-    assert!(result.is_ok() || result.is_err());
+    // 确定性重钉（BUG-20270102-008）：cache_dir 不存在 = 显式 Ok(0) 早退
+    // 臂（continuation_store.rs exists() 检查），与空目录臂语义一致。
+    let removed = store
+        .cleanup_old(std::time::Duration::from_secs(0))
+        .await
+        .expect("不存在目录必须 Ok(0)（exists() 早退臂）");
+    assert_eq!(removed, 0);
 }
 
 #[tokio::test]
