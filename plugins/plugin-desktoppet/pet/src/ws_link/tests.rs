@@ -380,16 +380,29 @@ fn contract_literals_match_truth_sources() {
 // 活体回环组（假 gateway）
 // ---------------------------------------------------------------------------
 
-/// 全往返：认证 → 请求回填 → 超时错误 → engine_closed → 事件 → Close 重连
-/// → EngineGone 收工。附带租约接线回归锁（B2）：托管租约 auth 成功授予、
-/// serve 终态归还、重连重授予。
-#[test]
-fn live_roundtrip_against_fake_gateway() {
-    let dir = temp_dir("t1");
+/// 首连前提的持有物：一次完整搭建（全新端口/目录/租约/线程）+ 连接 1
+/// 认证成功 + 租约授予 + 在线置位。
+struct RoundtripPremise {
+    dir: PathBuf,
+    listener: TcpListener,
+    token: String,
+    lease: Arc<Lease>,
+    lines_rx: LinesRx,
+    handle: JoinHandle<()>,
+    gw: GwSocket<TcpStream>,
+}
+
+/// 一次前提搭建。Err 或 panic 都算本次尝试失败（由重试外壳兜住推倒）。
+/// (BUG-20270102-003) 满载 CI VM 上 TCP backlog 复位可打断首连——pet 侧
+/// 「认证中断 Connection reset」连发、退避重连窗跨过授予预算（两日五面
+/// 复红；BUG-20270101-014 只放宽了等待预算没治住复位族）。前提独立成
+/// 可重试单元，整体推倒重来。
+fn establish_roundtrip_premise(tag: &str) -> Result<RoundtripPremise, String> {
+    let dir = temp_dir(tag);
     let cfg_path = dir.join("desktop-pet.ws.json");
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
     let port = listener.local_addr().unwrap().port();
-    let token = fake_token("t1");
+    let token = fake_token(tag);
     write_link_config(&cfg_path, port, &token);
 
     let lease = Lease::managed(
@@ -401,19 +414,45 @@ fn live_roundtrip_against_fake_gateway() {
     let mut lines_rx: LinesRx = Some(lines_rx);
     let handle = spawn_with(cfg_path.clone(), Arc::clone(&lease), lines_tx);
 
-    // 连接 1：认证
+    // 连接 1：认证（前提重试面——backlog 复位/调度饥饿都落在这里）
     let mut gw = accept_ws(&listener, Duration::from_secs(10));
-    assert_eq!(read_auth_token(&mut gw), token);
-    gw.send(Message::text(FAKE_AUTH_OK)).expect("发 auth_ok");
-    // (BUG-20270101-014) 失败时带现场值，区分「预算被吹」与「真未授予」。
+    if read_auth_token(&mut gw) != token {
+        return Err("认证帧 token 不符".into());
+    }
+    gw.send(Message::text(FAKE_AUTH_OK))
+        .map_err(|e| format!("发 auth_ok: {e}"))?;
     let granted = wait_until(|| lease.supervisors() == 1 && link_online());
-    assert!(
-        granted,
-        "auth 成功后租约应被授予且在线态置位（B2 接线）：supervisors={} online={}",
-        lease.supervisors(),
-        link_online()
-    );
+    if !granted {
+        return Err(format!(
+            "auth 成功后 10s 租约未授予/在线未置位（B2 接线）：supervisors={} online={}",
+            lease.supervisors(),
+            link_online()
+        ));
+    }
     assert!(lease.ever_had_supervisor(), "首连看门狗应被取消");
+    Ok(RoundtripPremise {
+        dir,
+        listener,
+        token,
+        lease,
+        lines_rx,
+        handle,
+        gw,
+    })
+}
+
+/// 正文（前提成立后零重试）：请求往返 → 超时 → engine_closed → 事件
+/// → Close 重连 → EngineGone 收工。历史红全部落在首连前提，正文零红。
+fn roundtrip_body(p: RoundtripPremise) {
+    let RoundtripPremise {
+        dir,
+        listener,
+        token,
+        lease,
+        mut lines_rx,
+        handle,
+        mut gw,
+    } = p;
 
     // 请求往返（带首尾空白 + 尾换行——pet 应 trim）
     gw.send(Message::text(
@@ -489,6 +528,36 @@ fn live_roundtrip_against_fake_gateway() {
     );
     assert!(!err9.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_roundtrip_against_fake_gateway() {
+    // (BUG-20270102-003) 前提重试 ×3：panic 与 Err 双路都算尝试失败。
+    // 目录名带 attempt 后缀——temp_dir 按进程号命名，同 tag 会互删，
+    // 跨尝试不得共用；失败尝试的旧线程只打旧端口（已关），互不串扰。
+    let mut last_err = String::from("premise 未执行");
+    for attempt in 1..=3 {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            establish_roundtrip_premise(&format!("t1_a{attempt}"))
+        }));
+        match r {
+            Ok(Ok(p)) => {
+                roundtrip_body(p);
+                return;
+            }
+            Ok(Err(e)) => last_err = format!("attempt {attempt}: {e}"),
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "非字符串 panic".to_string());
+                last_err = format!("attempt {attempt} panic: {msg}");
+            }
+        }
+        eprintln!("[premise-retry] {last_err}——推倒重来（全新端口/租约/线程）");
+    }
+    panic!("首连前提三次未立（负载复位族，BUG-20270102-003）：{last_err}");
 }
 
 /// 网关硬断（认证等待中直断 TCP）→ pet 报 Unreachable → 退避重连成功。
