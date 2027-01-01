@@ -197,6 +197,9 @@ stage_verify() {
             || die "未找到最近成功的 daily-release run，可显式传入: verify <run-id>"
     fi
     DL="$(mktemp -d)"
+    # BUG-20270102-001: die/set -e 早退兜底清理（负例2 的 WRONG_ANCHOR_DIR 同罩；
+    # 成功路径末尾的显式 rm 已删后 trap 再触发为无副作用 no-op）
+    trap 'rm -rf "$DL" "${WRONG_ANCHOR_DIR:-}"' EXIT
     msg "下载 run $RID 的产物 → $DL"
     gh run download "$RID" -D "$DL"
 

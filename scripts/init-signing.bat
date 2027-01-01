@@ -175,7 +175,11 @@ echo ==^> triggering Daily Nightly Release (workflow_dispatch)
 cd /d "%REPO_ROOT%"
 set "TMPF=%TEMP%\nmb-rid.tmp"
 call gh workflow run daily-release.yml > "%TMPF%" 2>&1
-if errorlevel 1 goto :fail
+if errorlevel 1 (
+    REM BUG-20270102-001: delete dump temp before the shared :fail exit
+    del "%TMPF%" >nul 2>&1
+    goto :fail
+)
 type "%TMPF%"
 REM run id comes straight from the trigger output URL -- querying the run
 REM list races GitHub indexing (lost both a fixed 8s sleep and a 60s retry
@@ -290,7 +294,11 @@ echo [ERROR] %VFAIL% of 4 verify cases did NOT behave as expected (%VPASS% passe
 goto :fail
 
 :verify_fail
+REM BUG-20270102-001: mirror the success-path cleanup (VOUT/WA/tampered may
+REM already exist when a negative-case setup fails); unset vars expand empty.
 rmdir /s /q "%DL%" >nul 2>&1
+rmdir /s /q "%WA%" >nul 2>&1
+del "%VOUT%" "%BIN%.tampered" >nul 2>&1
 goto :fail
 
 REM ---------------------------------------------------------------------------

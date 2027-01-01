@@ -155,6 +155,7 @@ if errorlevel 1 (
     echo   [MISS] Rust target %RUST_TARGET% not installed
     echo.
     echo   Install with: rustup target add %RUST_TARGET%
+    del /q "%BA_TARGETS%" 2>nul
     exit /b 1
 ) else (
     echo   [OK]   Rust target: %RUST_TARGET%

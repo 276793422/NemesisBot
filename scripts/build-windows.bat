@@ -239,6 +239,8 @@ if exist "plugins\ziwei-agent-dll\Cargo.toml" (
         echo   WARN i686-pc-windows-msvc target missing ^(rustup target add i686-pc-windows-msvc^)
         popd
         set CARGO_TARGET_DIR=target\target_windows
+        REM BUG-20270102-001: dump temp must be deleted before this early exit
+        del /q "%ZW_TARGETS%" 2>nul
         goto step25
     )
     cargo build --release --target i686-pc-windows-msvc
@@ -246,6 +248,7 @@ if exist "plugins\ziwei-agent-dll\Cargo.toml" (
         echo   WARN ziwei x86 payload build failed ^(non-fatal, embed stays zero-byte^)
         popd
         set CARGO_TARGET_DIR=target\target_windows
+        del /q "%ZW_TARGETS%" 2>nul
         goto step25
     )
     if not exist bin mkdir bin
