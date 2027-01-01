@@ -9,7 +9,8 @@
 //! 组件）与 SDK 内部测试；底层绑定由 SDK crate 内的 bindgen 生成（WIT 来源
 //! = 宿主 crate 的权威合同目录 `nemesis-plugins-wasm/wit/`，无本地副本；
 //! 组件级同名导入合并，与插件 crate 自身生成的导入互不冲突）；本模块提供
-//! 稳定签名 + 文档。原始形态在 `crate::__host_wire`（`nemesis::plugin::host`）。
+//! 稳定签名 + 文档。原始形态在 [`raw`]（`nemesis::plugin::host` 生成绑定的
+//! 整体再导出；BUG-20270101-016：包装面未覆盖的合同函数可经此直调）。
 
 #![allow(clippy::module_name_repetitions)]
 
@@ -26,6 +27,11 @@ mod wire {
 }
 
 pub use wire::raw::{HostError, HttpRequest, HttpResponse, LogLevel};
+
+/// 原始生成绑定整体再导出（`nemesis::plugin::host` 的完整面）：本模块
+/// 包装函数未覆盖的合同函数（含未来 minor 演进新增）可直接经
+/// `raw::xxx` 直调，无文档、签名随合同。
+pub use wire::raw;
 
 /// 结构化日志（宿主背压：队列满丢弃并计数，永不反压 guest）。
 pub fn log(level: LogLevel, message: &str) {
@@ -70,4 +76,29 @@ pub fn http_send(req: HttpRequest) -> Result<HttpResponse, HostError> {
 /// 调用其它宿主工具（深度 1：`plugin.` 前缀目标拒绝——插件不可互相调用）。
 pub fn tool_invoke(tool: &str, args_json: &str) -> Result<String, HostError> {
     wire::raw::tool_invoke(tool, args_json)
+}
+
+/// 杂务 LLM 补全（组件内调 LLM 的唯一通道）。帧纪律：policy 帧与 panel 帧
+/// （manifest `[permissions] x-llm` 声明 × 宿主总闸双闸）可用；tool /
+/// observer 帧调用恒 `Unavailable`。`max_tokens` 宿主钳 8192 上限；模型 =
+/// `agents.small_model` 杂务槽（未配置诚实回落主模型）；fail-closed：
+/// estop → `Unavailable`。预算计入每帧宿主调用预算。
+pub fn llm_complete(prompt: &str, max_tokens: u32) -> Result<String, HostError> {
+    wire::raw::llm_complete(prompt, max_tokens)
+}
+
+/// 实例凭据写回（[`secret_get`] 的对偶）。仅 Panel 帧授予（tool / observer /
+/// policy / flow-step 帧调用恒 `Unavailable`）；权限 = manifest
+/// `permissions.x-secret` 声明 namespace（未声明名 → `PolicyDenied`，与
+/// get 同语义）；写入 vault `plugin/<slug>/<name>` 别名（upsert；空值合法）。
+pub fn secret_set(name: &str, value: &str) -> Result<(), HostError> {
+    wire::raw::secret_set(name, value)
+}
+
+/// 实例配置写回（[`config_get`] 的对偶）。帧纪律同 [`secret_set`]：仅
+/// Panel 帧授予。权限 = manifest `config-schema` 声明键集（未声明键 →
+/// `NotFound`，与 get 未声明键同语义；x-secret 声明键 → `PolicyDenied`
+/// ——配置面与凭据面分离不破）。
+pub fn config_set(key: &str, value: &str) -> Result<(), HostError> {
+    wire::raw::config_set(key, value)
 }

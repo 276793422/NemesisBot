@@ -338,7 +338,8 @@ interface flow-step {
     ///
     /// 入参投影（宿主构造，token 渲染复用六原语同源；不含图片字节与凭据）：
     /// `{"op":"<op>","args":<token 渲染后的步骤 args>,"instance":{...},
-    /// "steps":{...},"board_issue":...,"attempts":<本次投递为第几次>}`。
+    /// "steps":{...},"board_issue":...,"attempts":<本次投递为第几次>,
+    /// "session_key":<flow:<template>/<instance>>}`。
     ///
     /// 出参投影（约定对象；业务失败不 trap 用 status 表达）：
     /// `{"status":"done"|"running"|"failed"|"skipped", ...}` + 自由负载
