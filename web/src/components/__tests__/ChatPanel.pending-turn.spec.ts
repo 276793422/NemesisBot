@@ -490,6 +490,139 @@ describe('切页恢复：悬空 user 行的「处理中」占位与轮询', () =
     w.unmount()
   })
 
+  // BUG-20270101-020 复合残局：吞没孤儿行在认领行上方——018 修复的尾部闸
+  // 清算对它恒 return 0（认领行 seq 封住首闸 + 连段扩展在认领行截断），
+  // 幻影「已发送」滞留整会话。认领序反转（后发行已认领、前发行未认领）
+  // = 前发行帧必未到达服务器（回声/补拉按入站序盖 seq），可证孤儿，撤回不诬。
+
+  it('孤儿在认领行上方（残局清算路径）→ 孤儿清扫撤回（BUG-20270101-020）', async () => {
+    prepareSession()
+    requestMock.mockImplementation((_mod: string, cmd: string) => {
+      if (cmd === 'inbox_status') return Promise.resolve({ available: true, busy: false })
+      return Promise.resolve({})
+    })
+    const { useToast } = await import('../../composables/useToast')
+    useToast().toasts.splice(0)
+    vi.useFakeTimers()
+    const w = mount(ChatPanel)
+    await flushPromises()
+
+    // A 半开吞没（optimistic 无 seq）；B 断线入队→重连 flush 认领（seq 在场）。
+    // 尾部 = 已认领 B：旧尾部闸清算 return 0，A 永滞假「已发送」。
+    const chat = useChatStore()
+    chat.messages.push(
+      { role: 'user', content: '吞没孤儿甲', timestamp: new Date().toISOString(), optimistic: true } as any,
+      { role: 'user', content: '已认领行乙', timestamp: new Date().toISOString(), optimistic: true, seq: 7 } as any,
+    )
+    chat.inflightTurns['s1'] = { sentAt: Date.now() - 31_000, content: '已认领行乙' }
+
+    feedHistory(lastRequestId(), [])
+    await flushPromises()
+
+    // 孤儿清扫：A 撤回 + toast；已认领 B 保留。
+    expect(w.text()).not.toContain('吞没孤儿甲')
+    expect(w.text()).toContain('已认领行乙')
+    expect(useToast().toasts.some(t => t.message.includes('未能送达'))).toBe(true)
+    w.unmount()
+  })
+
+  it('孤儿在认领行上方且回复已到场（assistant 尾）→ 就地孤儿清扫（BUG-20270101-020）', async () => {
+    prepareSession()
+    requestMock.mockImplementation((_mod: string, cmd: string) => {
+      if (cmd === 'inbox_status') return Promise.resolve({ available: true, busy: false })
+      return Promise.resolve({})
+    })
+    const { useToast } = await import('../../composables/useToast')
+    useToast().toasts.splice(0)
+    vi.useFakeTimers()
+    const w = mount(ChatPanel)
+    await flushPromises()
+
+    // 最常见结局：B 认领后 turn 完成、回复到场——尾部 assistant 使守卫
+    // 就地返回，清算/探测根本不触发，A 原样滞留。孤儿清扫必须挂在守卫
+    // assistant 尾分支（补拉在重连秒级完成，回复到场时仍未认领 = 可证孤儿）。
+    const chat = useChatStore()
+    chat.messages.push(
+      { role: 'user', content: '吞没孤儿甲', timestamp: new Date().toISOString(), optimistic: true } as any,
+      { role: 'user', content: '已认领行乙', timestamp: new Date().toISOString(), optimistic: true, seq: 7 } as any,
+      { role: 'assistant', content: '回复丙', timestamp: new Date().toISOString(), seq: 8 } as any,
+    )
+    chat.inflightTurns['s1'] = { sentAt: Date.now() - 31_000, content: '已认领行乙' }
+
+    feedHistory(lastRequestId(), [])
+    await flushPromises()
+
+    expect(w.text()).not.toContain('吞没孤儿甲')
+    expect(w.text()).toContain('已认领行乙')
+    expect(w.text()).toContain('回复丙')
+    expect(useToast().toasts.some(t => t.message.includes('未能送达'))).toBe(true)
+    w.unmount()
+  })
+
+  it('孤儿清扫不误撤：最后认领行下方的健康在飞行保留（BUG-20270101-020）', async () => {
+    prepareSession()
+    requestMock.mockImplementation((_mod: string, cmd: string) => {
+      if (cmd === 'inbox_status') return Promise.resolve({ available: true, busy: false })
+      return Promise.resolve({})
+    })
+    const { useToast } = await import('../../composables/useToast')
+    useToast().toasts.splice(0)
+    vi.useFakeTimers()
+    const w = mount(ChatPanel)
+    await flushPromises()
+
+    // 丁 = 后于乙发送的健康行（回声可能在途），位于最后认领行下方——
+    // 认领序未反转，清扫不得波及（否则诬撤将被 agent 处理的消息）。
+    const chat = useChatStore()
+    chat.messages.push(
+      { role: 'user', content: '吞没孤儿甲', timestamp: new Date().toISOString(), optimistic: true } as any,
+      { role: 'user', content: '已认领行乙', timestamp: new Date().toISOString(), optimistic: true, seq: 7 } as any,
+      { role: 'user', content: '在飞行丁', timestamp: new Date().toISOString(), optimistic: true } as any,
+      { role: 'assistant', content: '回复丙', timestamp: new Date().toISOString(), seq: 8 } as any,
+    )
+    chat.inflightTurns['s1'] = { sentAt: Date.now() - 31_000, content: '在飞行丁' }
+
+    feedHistory(lastRequestId(), [])
+    await flushPromises()
+
+    expect(w.text()).not.toContain('吞没孤儿甲')
+    expect(w.text()).toContain('已认领行乙')
+    expect(w.text()).toContain('在飞行丁')
+    expect(w.text()).toContain('回复丙')
+    w.unmount()
+  })
+
+  it('孤儿清扫不误撤：认领行上方的待投递行保留（BUG-20270101-020）', async () => {
+    prepareSession()
+    requestMock.mockImplementation((_mod: string, cmd: string) => {
+      if (cmd === 'inbox_status') return Promise.resolve({ available: true, busy: false })
+      return Promise.resolve({})
+    })
+    const { useToast } = await import('../../composables/useToast')
+    useToast().toasts.splice(0)
+    vi.useFakeTimers()
+    const w = mount(ChatPanel)
+    await flushPromises()
+
+    // 在队行（pendingDelivery）在认领锚上方：消息还在队列等 flush，
+    // 撤回 = 说谎——pendingDelivery 排除对孤儿清扫同样生效。
+    const chat = useChatStore()
+    chat.messages.push(
+      { role: 'user', content: '排队行戊', timestamp: new Date().toISOString(), optimistic: true, pendingDelivery: true } as any,
+      { role: 'user', content: '已认领行乙', timestamp: new Date().toISOString(), optimistic: true, seq: 7 } as any,
+      { role: 'assistant', content: '回复丙', timestamp: new Date().toISOString(), seq: 8 } as any,
+    )
+    chat.inflightTurns['s1'] = { sentAt: Date.now() - 31_000, content: '已认领行乙' }
+
+    feedHistory(lastRequestId(), [])
+    await flushPromises()
+
+    expect(w.text()).toContain('排队行戊')
+    expect(w.find('.pending-delivery-badge').exists()).toBe(true)
+    expect(w.text()).toContain('已认领行乙')
+    w.unmount()
+  })
+
   it('迟到旧轮询拍不误杀新会话骨架（会话围栏）', async () => {
     const sessionStore = useSessionStore()
     sessionStore.sessions = [

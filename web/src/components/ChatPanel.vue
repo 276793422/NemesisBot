@@ -3297,16 +3297,50 @@ function revokePhantomOptimisticTail(sid: string | null): number {
   return count
 }
 
+/** 孤儿清扫（BUG-20270101-020）：认领序反转 = 可证孤儿——回声/补拉按
+ *  服务器入站序盖 seq，后发行已认领而更早的乐观行仍未认领 ⇒ 该行帧必未
+ *  到达服务器（半开吞没），撤回不诬。锚 = 最后一条已认领 user 行（assistant
+ *  帧恒带 seq 但不作锚——busy 排队注入行合法滞留未认领）；只清锚上方
+ *  optimistic+无 seq+非 pendingDelivery 行，锚下方回声可能仍在途，不碰。
+ *  返回撤回条数（0 = 无）。 */
+function revokeOrphanOptimisticAboveClaimed(): number {
+  const msgs = chatStore.messages
+  let anchor = -1
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i]
+    if (m.role === 'user' && m.seq !== undefined) {
+      anchor = i
+      break
+    }
+  }
+  if (anchor < 0) return 0
+  const orphans: number[] = []
+  for (let i = 0; i < anchor; i++) {
+    const m = msgs[i]
+    if (m.role === 'user' && m.optimistic && m.seq === undefined && !m.pendingDelivery) orphans.push(i)
+  }
+  if (orphans.length === 0) return 0
+  for (let k = orphans.length - 1; k >= 0; k--) msgs.splice(orphans[k], 1)
+  return orphans.length
+}
+
 /** 残局清算（2027-01-01）：探测/死轮裁决「后端 idle + 尾部悬空」后的收口
  *  ——幻影乐观行撤回 + toast 告知；盘上悬空 user 行保留展示（诚实停轮，
  *  既有语义）；在飞登记/过程缓冲照死轮清算同款清账。 */
-function settleDanglingResidue(sid: string | null) {
-  const revoked = revokePhantomOptimisticTail(sid)
-  if (revoked === 1) {
+/** 幻影撤回 toast（条数感知文案，settle 与孤儿清扫共用，BUG-20270101-020）。 */
+function toastPhantomRevoke(count: number) {
+  if (count === 1) {
     toast.warn('上一条消息未能送达服务器（连接曾中断），已撤回，请重发')
-  } else if (revoked > 1) {
-    toast.warn(`有 ${revoked} 条消息未能送达服务器（连接曾中断），已撤回，请重发`)
+  } else if (count > 1) {
+    toast.warn(`有 ${count} 条消息未能送达服务器（连接曾中断），已撤回，请重发`)
   }
+}
+
+function settleDanglingResidue(sid: string | null) {
+  // BUG-20270101-020：孤儿清扫与尾部连段撤回并跑（认领序反转证据独立于
+  // 尾部闸，覆盖「认领行封尾后尾部闸恒 return 0」的复合残局）。
+  const revoked = revokePhantomOptimisticTail(sid) + revokeOrphanOptimisticAboveClaimed()
+  toastPhantomRevoke(revoked)
   chatStore.clearInflightTurn(sid)
   // R263 同款：死轮的时间线/交付物缓冲一并撤下（后端 idle，不会有帧来
   // flush；空缓冲时均为 no-op）。
@@ -3365,6 +3399,10 @@ function resolvePendingTurnGuards(sid: string | null): boolean {
   if (last && last.role === 'assistant') {
     chatStore.setBusy(sid, false)
     chatStore.clearInflightTurn(sid)
+    // BUG-20270101-020：回复到场 = 补拉早已完成（重连秒级 vs turn 分钟级）
+    // ——认领行上方仍无 seq 的乐观行必未被服务器收录，就地孤儿清扫，
+    // 否则认领行封尾后尾部闸清算永不可及，幻影滞留整会话。
+    toastPhantomRevoke(revokeOrphanOptimisticAboveClaimed())
     stopPendingTurnPolling()
     return true
   }
