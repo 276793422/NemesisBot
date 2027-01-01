@@ -800,7 +800,15 @@ impl ChannelManager {
 
     /// 派发前分段（主派发环专用）。Some(段表) = 内容超限需多段投递；
     /// None = 单段走原路径零改动（无多余内容拷贝）。
+    ///
+    /// 消息级豁免：携带 `meta.task_id` 的交付义务消息不分段（BUG-20270102-006：
+    /// 义务记账按 task_id 单行 UPSERT，分段会让同义务各段互相覆盖重投义务、
+    /// 且首段成功即部分验收——结构性单段语义，同 rpc 豁免族；细节见
+    /// docs/BUG_FIX）。
     fn split_for_dispatch(&self, msg: &OutboundMessage) -> Option<Vec<String>> {
+        if msg.meta.task_id.is_some() {
+            return None;
+        }
         let limit = self.effective_split_limit(&msg.channel)?;
         let segments = splitter::split_message(&msg.content, &limit);
         if segments.len() <= 1 {

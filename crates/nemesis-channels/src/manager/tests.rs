@@ -4123,3 +4123,58 @@ async fn b73_within_limit_content_dispatches_untouched() {
     );
     drop(tx);
 }
+
+/// BUG-20270102-006 回归：携带 `meta.task_id` 的交付义务消息豁免 manager
+/// 层分段（义务按 task_id 单行 UPSERT 记账——分段会让同义务 N 段在持久
+/// 化箱互相覆盖重投义务、首段成功即部分验收）。对照臂：无 task_id 的同
+/// 内容消息照常分段——钉死豁免是消息级而非通道级。
+#[tokio::test(start_paused = true)]
+async fn b73_task_id_message_exempt_from_split() {
+    let mgr = Arc::new(ChannelManager::new());
+    let ch = Arc::new(StubChannel::new("b73task"));
+    mgr.register(ch.clone()).await.unwrap();
+    mgr.set_split_limits(HashMap::from([(
+        "b73task".to_string(),
+        SplitLimit {
+            max: 11,
+            unit: SplitUnit::Chars,
+        },
+    )]));
+    mgr.start_dispatch_loop().unwrap();
+    let tx = mgr.outbound_sender();
+    let content = "0123456789\nabcdefghij\nklmnopqrst";
+
+    // 义务臂：同款超限内容携带 task_id → 整条一次投递不分段。
+    let mut obligated = OutboundMessage::new("b73task", "c1", content);
+    obligated.meta.task_id = Some("task-x".to_string());
+    tx.send(obligated).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(
+        ch.sent_messages(),
+        vec![content.to_string()],
+        "task_id 义务消息整条投递，不切段"
+    );
+
+    // 对照臂：无 task_id 的同内容消息 → 照常 3 段（累计 4 条）。
+    tx.send(OutboundMessage::new("b73task", "c1", content))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let sent = ch.sent_messages();
+    assert_eq!(
+        sent.len(),
+        4,
+        "对照臂：无 task_id 同内容照常分段（1 整条 + 3 段）"
+    );
+    assert_eq!(
+        &sent[1..],
+        &[
+            "0123456789".to_string(),
+            "abcdefghij".to_string(),
+            "klmnopqrst".to_string()
+        ],
+        "对照臂分段切点与既有分段行为一致"
+    );
+    assert_eq!(mgr.outbox_len(), 0, "全段成功两臂均不入箱");
+    drop(tx);
+}
