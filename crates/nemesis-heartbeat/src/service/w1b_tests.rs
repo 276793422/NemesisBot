@@ -205,21 +205,36 @@ fn test_w1b_config_interval_boundaries() {
 }
 
 #[test]
-fn test_w1b_build_prompt_non_utf8_lossy() {
-    // Invalid UTF-8 bytes in HEARTBEAT.md must not panic; lossy replacement
-    // keeps the (non-comment) line so the prompt is still built.
+fn test_w1b_build_prompt_non_utf8_skips_loud_without_overwrite() {
+    // BUG-20270102-003：非 UTF-8 HEARTBEAT.md = 读失败（read_text_capped
+    // strict），不再 lossy 出乱码 prompt（旧行为坏编码文件每拍静默跑乱码
+    // 零痕迹）。新契约：空 prompt（tick 诚实跳过）+ 不 panic + 用户文件
+    // 原字节保留（兜底模板 exists 守卫不覆写）+ loud 留痕（文件日志
+    // ERROR 行在位）。
     let dir = tempfile::tempdir().unwrap();
     let mut raw: Vec<u8> = b"- task \xFF\xFE ends\n".to_vec();
     raw.extend_from_slice(b"- plain task\n");
-    std::fs::write(dir.path().join("HEARTBEAT.md"), raw).unwrap();
+    std::fs::write(dir.path().join("HEARTBEAT.md"), &raw).unwrap();
 
     let svc = HeartbeatService::new(ws_config(&dir));
     let prompt = svc.build_prompt();
-    assert!(prompt.contains("Heartbeat Check"));
-    assert!(prompt.contains("plain task"));
     assert!(
-        prompt.contains("\u{FFFD}"),
-        "lossy replacement char present"
+        prompt.is_empty(),
+        "非 UTF-8 文件必须空 prompt（tick 跳过），实得：{:?}",
+        &prompt[..prompt.len().min(80)]
+    );
+
+    let back = std::fs::read(dir.path().join("HEARTBEAT.md")).unwrap();
+    assert_eq!(
+        back, raw,
+        "非 UTF-8 用户文件必须原字节保留，不得被兜底模板覆盖"
+    );
+
+    let log =
+        std::fs::read_to_string(dir.path().join("logs").join("heartbeat.log")).unwrap_or_default();
+    assert!(
+        log.contains("Failed to read HEARTBEAT.md"),
+        "读失败必须 loud 留痕到心跳日志"
     );
 }
 

@@ -300,6 +300,56 @@ fn test_create_default_template_never_overwrites_existing_content() {
     );
 }
 
+/// BUG-20270102-003 回归锁：HEARTBEAT.md 超帽（>1 MiB）时生产 tick 读路径
+/// （build_prompt_from_workspace）封顶——prompt 有界、带诚实截断标记、
+/// 头部任务行保留、仍判非空照常驱动心跳（截尾语义 = 保头 + 文末标记，
+/// 与整读族 read_text_capped 契约一致）。修复前裸 fs::read 全文进内存
+/// 且全文进 prompt（内存 + 上下文双耗尽面，BUG-20261229-007 家族判据：
+/// 工作区文件 + LLM 可写 + 每拍注入）。
+#[test]
+fn oversized_heartbeat_md_prompt_is_capped_with_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_string_lossy().to_string();
+    // 头部真任务 + 超帽正文。
+    let mut body = String::from("# Tasks\n\n- Review inbox\n\n");
+    body.push_str(&"x".repeat(1024 * 1024 + 4096));
+    std::fs::write(dir.path().join("HEARTBEAT.md"), &body).unwrap();
+
+    let prompt = build_prompt_from_workspace(&Some(ws));
+    assert!(prompt.contains("# Heartbeat Check"), "prompt 头必须在场");
+    assert!(
+        prompt.contains("- Review inbox"),
+        "头部任务行必须保留（截尾保头）"
+    );
+    assert!(
+        prompt.contains("[content truncated: exceeded"),
+        "诚实截断标记必须在位"
+    );
+    assert!(
+        prompt.len() < body.len(),
+        "prompt 必须有界（{} < {}）",
+        prompt.len(),
+        body.len()
+    );
+}
+
+/// BUG-20270102-003 帽内透传：正常大小 HEARTBEAT.md 内容逐字节进 prompt，
+/// 不误伤（截断逻辑不触碰帽内文件）。
+#[test]
+fn normal_size_heartbeat_md_prompt_is_uncapped_passthrough() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_string_lossy().to_string();
+    std::fs::write(
+        dir.path().join("HEARTBEAT.md"),
+        "# Tasks\n\n- 每天早上查看邮件\n",
+    )
+    .unwrap();
+
+    let prompt = build_prompt_from_workspace(&Some(ws));
+    assert!(prompt.contains("- 每天早上查看邮件"));
+    assert!(!prompt.contains("truncated"), "帽内文件不得出现截断标记");
+}
+
 #[test]
 fn test_build_prompt_no_workspace() {
     let svc = HeartbeatService::new(HeartbeatConfig {
