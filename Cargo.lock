@@ -4311,6 +4311,7 @@ dependencies = [
  "chrono",
  "nemesis-path",
  "nemesis-types",
+ "nemesis-utils",
  "parking_lot",
  "serde_json",
  "tempfile",

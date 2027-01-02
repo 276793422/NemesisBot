@@ -188,18 +188,24 @@ async fn test_exec_tool_command_failure() {
     let tool = ExecTool::new(tmp.path().to_str().unwrap(), false);
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
 
-    // Test command that fails (dir should succeed but we'll test a failing one)
-    let args = serde_json::json!({
-        "command": if cfg!(windows) { "cmd" } else { "ls" },
-        "args": if cfg!(windows) { vec!["/c", "dir"] } else { vec!["-la", "/nonexistent"] }
-    })
-    .to_string();
+    // 确定性重钉（BUG-20270102-008）：旧 `is_ok() || is_err()` 恒真断言
+    // 零验证，且 `args` 字段不被 ExecTool 消费（schema 单 command 字符串）
+    // ——旧用例两个平台臂实际跑的都是裸成功命令，从未到达失败路径。
+    // 失败命令直接写入 command 字符串；非零退出契约（exec.rs Ok 分支）
+    // = Ok 带 "Exit code:" 结构化前缀文本，绝不 Err（spawn 失败才 Err）。
+    let command = if cfg!(windows) {
+        "cmd /c dir C:\\definitely_nonexistent_dir_r7107"
+    } else {
+        "ls -la /definitely_nonexistent_dir_r7107"
+    };
+    let args = serde_json::json!({ "command": command }).to_string();
 
     let result = tool.execute(&args, &ctx).await;
-    // Command should either succeed or fail - we just want to test execution
-    // The result could be Ok with output or Err with failure
-    // We just want to make sure it doesn't panic
-    assert!(result.is_ok() || result.is_err());
+    let out = result.expect("非零退出必须 Ok（结构化 Exit code 文本）");
+    assert!(
+        out.starts_with("Exit code:"),
+        "命令失败必须回 Exit code 前缀文本（非 Err 形态）: {out}"
+    );
 }
 
 #[tokio::test]
@@ -226,17 +232,25 @@ async fn test_async_exec_tool_timeout() {
     let tool = AsyncExecTool::new(tmp.path().to_str().unwrap(), false);
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
 
-    // Test with very short timeout on a long-running command
-    let args = serde_json::json!({
-        "command": if cfg!(windows) { "cmd" } else { "sleep" },
-        "args": if cfg!(windows) { vec!["/c", "timeout", "10"] } else { vec!["10"] },
-        "timeout_secs": 1
-    })
-    .to_string();
+    // 确定性重钉（BUG-20270102-008）：旧恒真断言 + 双重失效夹具——
+    // ① `args` 字段不被消费，旧用例实际跑的是裸 cmd / 裸 sleep（秒退）；
+    // ② 真实等待键是 `wait_seconds`（旧用例传的 timeout_secs 不在读取
+    // 面）。修正为短驻留命令 + wait_seconds=1：wait 窗口内未退出 =
+    // 异步「仍在跑」臂，契约 = Ok("started successfully (still
+    // running)")，与秒退确认臂（"confirmed running"）措辞可区分。
+    let command = if cfg!(windows) {
+        "ping -n 3 127.0.0.1"
+    } else {
+        "sleep 2"
+    };
+    let args = serde_json::json!({ "command": command, "wait_seconds": 1 }).to_string();
 
     let result = tool.execute(&args, &ctx).await;
-    // Should either timeout or complete
-    assert!(result.is_ok() || result.is_err());
+    let out = result.expect("wait 窗口内仍在跑必须 Ok");
+    assert!(
+        out.contains("still running"),
+        "wait 窗口内未退出必须回 still running 臂: {out}"
+    );
 }
 
 mod message_tool_edge_cases {

@@ -730,7 +730,13 @@ fn test_uninstall_nonexistent_skill() {
     let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let result = installer.uninstall("nonexistent");
-    assert!(result.is_ok() || result.is_err());
+    // 确定性重钉（BUG-20270102-008）：不存在技能必 NotFound Err
+    // （installer.rs uninstall 的 !skill_dir.exists() 臂单一语义——
+    // 幂等 Ok 不是卸载面设计，诚实报错让调用方感知目标缺席）。
+    // 旧 `is_ok() || is_err()` 恒真断言零验证。
+    assert!(result.is_err(), "不存在技能卸载必须报 NotFound: {result:?}");
+    let err = format!("{}", result.unwrap_err());
+    assert!(err.contains("not found"), "{err}");
 }
 
 #[test]

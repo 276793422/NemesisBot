@@ -179,6 +179,7 @@ async fn test_install_preserves_existing_server_fields() {
         extra: [("custom_key".to_string(), serde_json::json!(42))]
             .into_iter()
             .collect(),
+        tasks: false,
     });
     installer.save_config(&seed).unwrap();
 

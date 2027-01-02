@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use tracing::{debug, info, warn};
 
-use super::BoardReviewDeps;
+use super::{BoardReviewDeps, DispatchErrTriage, triage_dispatch_err};
 
 // ---------------------------------------------------------------------------
 // 评审闸（PRD 流程挂点）
@@ -319,6 +319,20 @@ pub(crate) fn run_criteria_resume(
                 .filter(|w| !w.trim().is_empty())
                 .unwrap_or_else(|| "self".to_string());
             let reviewer = nemesis_board::Actor::agent(deps.identity.node_id());
+            // 否决差距先落盘再派发（BUG-20270102-009，对齐 agent FAIL 臂
+            // 「评论先于重派」的持久化纪律）：重派任何失败形态（R-9 触路径
+            // 互斥 / estop / 竞态让位 / 送达失败）后 sweep 延后重试经
+            // recover_review_feedback 回灌差距——纯内存传递在失败路径丢失
+            // = 延后重派变掷骰子。
+            store
+                .add_comment(nemesis_board::NewComment {
+                    issue_id,
+                    author: reviewer.clone(),
+                    content: format!("❌ 标准确认否决：{gap}"),
+                    parent_id: None,
+                    ctype: nemesis_board::CommentType::Comment,
+                })
+                .map_err(|e| format!("标准确认否决差距落盘失败：{e}"))?;
             let backend = nemesis_web::handlers::board::resolve_remote_backend(
                 &target,
                 Some(&deps.cluster),
@@ -337,18 +351,30 @@ pub(crate) fn run_criteria_resume(
                     Ok(())
                 }
                 Err(e) => {
-                    let err_short: String = e.chars().take(200).collect();
-                    let _ = store.add_comment(nemesis_board::NewComment {
-                        issue_id,
-                        author: nemesis_board::Actor::system("board"),
-                        content: format!(
-                            "⛔ 标准确认否决重派失败（{target}）：{err_short}；请人工处理派发"
-                        ),
-                        parent_id: None,
-                        ctype: nemesis_board::CommentType::System,
-                    });
-                    warn!("[BoardReview] issue {issue_id} 标准确认否决重派失败：{e}");
-                    Err(format!("标准确认否决重派失败：{e}"))
+                    // Err 三分诊（BUG-20270102-009，对齐同批 R-9 消费纪律：
+                    // R-9 触路径互斥是瞬时态——拒绝臂已在 dispatch_issue_core
+                    // 内武装延后池，此处静默让位即可，写「请人工处理」是对
+                    // 现场撒谎；estop 如实上报；真失败才落 ⛔ 转人工）。
+                    match triage_dispatch_err(deps, issue_id, "标准确认否决重派", &e) {
+                        DispatchErrTriage::RaceYield => Ok(()),
+                        DispatchErrTriage::EstopFrozen => {
+                            Err(format!("标准确认否决重派受阻（estop 生效）：{e}"))
+                        }
+                        DispatchErrTriage::RealFailure => {
+                            let err_short: String = e.chars().take(200).collect();
+                            let _ = store.add_comment(nemesis_board::NewComment {
+                                issue_id,
+                                author: nemesis_board::Actor::system("board"),
+                                content: format!(
+                                    "⛔ 标准确认否决重派失败（{target}）：{err_short}；请人工处理派发"
+                                ),
+                                parent_id: None,
+                                ctype: nemesis_board::CommentType::System,
+                            });
+                            warn!("[BoardReview] issue {issue_id} 标准确认否决重派失败：{e}");
+                            Err(format!("标准确认否决重派失败：{e}"))
+                        }
+                    }
                 }
             }
         }
@@ -392,6 +418,17 @@ pub(crate) fn run_criteria_resume(
                 .filter(|w| !w.trim().is_empty())
                 .unwrap_or_else(|| "self".to_string());
             let reviewer = nemesis_board::Actor::agent(deps.identity.node_id());
+            // 砍扩展差距先落盘再派发（BUG-20270102-009，与 veto_local 同构
+            // ——失败路径 sweep 延后重试经 recover_review_feedback 回灌）。
+            store
+                .add_comment(nemesis_board::NewComment {
+                    issue_id,
+                    author: reviewer.clone(),
+                    content: format!("❌ 标准确认砍扩展：{gap}"),
+                    parent_id: None,
+                    ctype: nemesis_board::CommentType::Comment,
+                })
+                .map_err(|e| format!("标准确认砍扩展差距落盘失败：{e}"))?;
             let backend = nemesis_web::handlers::board::resolve_remote_backend(
                 &target,
                 Some(&deps.cluster),
@@ -412,18 +449,27 @@ pub(crate) fn run_criteria_resume(
                     Ok(())
                 }
                 Err(e) => {
-                    let err_short: String = e.chars().take(200).collect();
-                    let _ = store.add_comment(nemesis_board::NewComment {
-                        issue_id,
-                        author: nemesis_board::Actor::system("board"),
-                        content: format!(
-                            "⛔ 标准确认砍扩展重派失败（{target}）：{err_short}；请人工处理派发"
-                        ),
-                        parent_id: None,
-                        ctype: nemesis_board::CommentType::System,
-                    });
-                    warn!("[BoardReview] issue {issue_id} 标准确认砍扩展重派失败：{e}");
-                    Err(format!("标准确认砍扩展重派失败：{e}"))
+                    // Err 三分诊（BUG-20270102-009，与 veto_local 同构）。
+                    match triage_dispatch_err(deps, issue_id, "标准确认砍扩展重派", &e) {
+                        DispatchErrTriage::RaceYield => Ok(()),
+                        DispatchErrTriage::EstopFrozen => {
+                            Err(format!("标准确认砍扩展重派受阻（estop 生效）：{e}"))
+                        }
+                        DispatchErrTriage::RealFailure => {
+                            let err_short: String = e.chars().take(200).collect();
+                            let _ = store.add_comment(nemesis_board::NewComment {
+                                issue_id,
+                                author: nemesis_board::Actor::system("board"),
+                                content: format!(
+                                    "⛔ 标准确认砍扩展重派失败（{target}）：{err_short}；请人工处理派发"
+                                ),
+                                parent_id: None,
+                                ctype: nemesis_board::CommentType::System,
+                            });
+                            warn!("[BoardReview] issue {issue_id} 标准确认砍扩展重派失败：{e}");
+                            Err(format!("标准确认砍扩展重派失败：{e}"))
+                        }
+                    }
                 }
             }
         }

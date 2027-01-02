@@ -1,4 +1,5 @@
 use super::*;
+use crate::call_context::CallContext;
 use crate::client::Client as _;
 use crate::types::JSONRPC_VERSION;
 use zeroize::Zeroizing;
@@ -1713,20 +1714,30 @@ fn bug072_plain_command_unchanged() {
 // B68：server→client 请求立即回 -32601（能力未宣告，不干等到对端超时）
 // ---------------------------------------------------------------------------
 
-/// `server_request_id` 纯函数四形态：数字 id / 字符串 id / 无 id（通知
+/// `server_request_parts` 纯函数四形态：数字 id / 字符串 id / 无 id（通知
 /// 形态不该走到这里，防御 None）/ 非 JSON。
 #[test]
 fn b68_server_request_id_shapes() {
     assert_eq!(
-        server_request_id(r#"{"jsonrpc":"2.0","id":7,"method":"roots/list"}"#),
-        Some(serde_json::json!(7))
+        server_request_parts(r#"{"jsonrpc":"2.0","id":7,"method":"roots/list"}"#),
+        Some((serde_json::json!(7), None))
     );
     assert_eq!(
-        server_request_id(r#"{"jsonrpc":"2.0","id":"srv-1","method":"x"}"#),
-        Some(serde_json::json!("srv-1"))
+        server_request_parts(r#"{"jsonrpc":"2.0","id":"srv-1","method":"x","params":null}"#),
+        Some((serde_json::json!("srv-1"), None))
     );
-    assert_eq!(server_request_id(r#"{"jsonrpc":"2.0","method":"x"}"#), None);
-    assert_eq!(server_request_id("not json"), None);
+    // params 在场原样透出（入站处理器消费 message/requestedSchema）
+    assert_eq!(
+        server_request_parts(
+            r#"{"jsonrpc":"2.0","id":3,"method":"elicitation/create","params":{"a":1}}"#
+        ),
+        Some((serde_json::json!(3), Some(serde_json::json!({"a": 1}))))
+    );
+    assert_eq!(
+        server_request_parts(r#"{"jsonrpc":"2.0","method":"x"}"#),
+        None
+    );
+    assert_eq!(server_request_parts("not json"), None);
 }
 
 /// 真子进程 e2e：server 先发 sampling 请求 → 我方立即回 -32601 →
@@ -2023,4 +2034,193 @@ for line in sys.stdin:
     assert!(!t.write_interrupted);
     assert!(!t.read_interrupted);
     t.close().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// B63/B68：入站处理器在场（elicitation/create 交 client 处置器）+ 等待期
+// deadline 回补。真子进程闭环：脚本把回执原样回填进真响应。
+// ---------------------------------------------------------------------------
+
+/// 可编排的入站处理器：延迟 `delay` 后以 `reply` 应答；记录每次收到的
+/// (method, params) 与当时的调用上下文（task-local 传递验证面）。
+struct RecordingHandler {
+    delay: std::time::Duration,
+    reply: InboundReply,
+    seen: Arc<std::sync::Mutex<Vec<(String, Option<serde_json::Value>, CallContext)>>>,
+}
+
+#[async_trait]
+impl InboundRequestHandler for RecordingHandler {
+    async fn handle_inbound(
+        &self,
+        method: &str,
+        params: Option<serde_json::Value>,
+    ) -> InboundReply {
+        tokio::time::sleep(self.delay).await;
+        self.seen.lock().unwrap().push((
+            method.to_string(),
+            params,
+            crate::call_context::current_call_context(),
+        ));
+        self.reply.clone()
+    }
+}
+
+/// 处理器等待 1500ms > 本次 send 的 timeout（800ms）：没有等待期回补的话
+/// 处理器返回时读循环 deadline 已过（remaining 归零 → timeout 红证）。
+/// 回补后真响应照常拿到——「用户没答完不能先超时」。
+#[tokio::test]
+async fn b68_stdio_inbound_handler_wait_extends_deadline() {
+    let script = r#"
+import sys, json
+line = sys.stdin.readline()
+req = {"jsonrpc": "2.0", "id": "el-1", "method": "elicitation/create",
+       "params": {"message": "city?", "requestedSchema": {"type": "object", "properties": {"city": {"type": "string"}}}}}
+sys.stdout.write(json.dumps(req) + "\n")
+sys.stdout.flush()
+reply = json.loads(sys.stdin.readline())
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"reply": reply, "first": line.strip()}}) + "\n")
+sys.stdout.flush()
+"#;
+    let mut t = StdioTransport::new("python", vec!["-c".to_string(), script.to_string()], vec![]);
+    if t.connect().await.is_err() {
+        eprintln!("Skipping test: python not available");
+        return;
+    }
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    assert!(t.set_inbound_handler(Some(Arc::new(RecordingHandler {
+        delay: std::time::Duration::from_millis(1500),
+        reply: InboundReply::Result(serde_json::json!({
+            "action": "accept",
+            "content": {"city": "Berlin"}
+        })),
+        seen: Arc::clone(&seen),
+    }))));
+
+    let req = TransportRequest {
+        jsonrpc: JSONRPC_VERSION.to_string(),
+        id: Some(serde_json::Value::Number(1.into())),
+        method: "tools/call".into(),
+        params: Some(serde_json::json!({"name": "echo"})),
+    };
+    let started = std::time::Instant::now();
+    let resp = t.send(&req, 800).await.unwrap();
+    assert!(started.elapsed() >= std::time::Duration::from_millis(1500));
+
+    let result = resp.result.expect("真响应必须是 result");
+    // 回执真的写进了 stdin：id 回填 server 请求 id、result 是处理器结局
+    assert_eq!(result["reply"]["id"], "el-1");
+    assert_eq!(result["reply"]["result"]["action"], "accept");
+    assert_eq!(result["reply"]["result"]["content"]["city"], "Berlin");
+    assert!(result["reply"].get("error").is_none());
+    // 处理器拿到的 method/params 原样
+    // guard 在 await（t.close）前 drop，避免 await_holding_lock。
+    let (count, method, params) = {
+        let seen = seen.lock().unwrap();
+        (
+            seen.len(),
+            seen[0].0.clone(),
+            seen[0].1.as_ref().map(|p| p["message"].clone()),
+        )
+    };
+    assert_eq!(count, 1);
+    assert_eq!(method, "elicitation/create");
+    assert_eq!(params.as_ref().unwrap(), &serde_json::json!("city?"));
+
+    // 等待之后管道帧仍然干净：回执行写不影响后续请求
+    assert!(!t.write_interrupted);
+    t.close().await.unwrap();
+}
+
+/// 处理器以 JSON-RPC 错误回执（规范要求客户端回 -32602 的场景，如不
+/// 支持的 elicitation mode）——错误信封经 stdin 送达 server。
+#[tokio::test]
+async fn b68_stdio_inbound_handler_error_reply_roundtrip() {
+    let script = r#"
+import sys, json
+line = sys.stdin.readline()
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 7, "method": "elicitation/create", "params": {"mode": "url"}}) + "\n")
+sys.stdout.flush()
+reply = json.loads(sys.stdin.readline())
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"reply": reply}}) + "\n")
+sys.stdout.flush()
+"#;
+    let mut t = StdioTransport::new("python", vec!["-c".to_string(), script.to_string()], vec![]);
+    if t.connect().await.is_err() {
+        eprintln!("Skipping test: python not available");
+        return;
+    }
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    assert!(t.set_inbound_handler(Some(Arc::new(RecordingHandler {
+        delay: std::time::Duration::ZERO,
+        reply: InboundReply::Error(TransportError::new(-32602, "unsupported elicitation mode")),
+        seen: Arc::clone(&seen),
+    }))));
+
+    let req = TransportRequest {
+        jsonrpc: JSONRPC_VERSION.to_string(),
+        id: Some(serde_json::Value::Number(1.into())),
+        method: "tools/call".into(),
+        params: Some(serde_json::json!({"name": "echo"})),
+    };
+    let resp = t.send(&req, 10_000).await.unwrap();
+    let result = resp.result.unwrap();
+    assert_eq!(result["reply"]["id"], 7);
+    assert_eq!(result["reply"]["error"]["code"], -32602);
+    assert_eq!(
+        result["reply"]["error"]["message"],
+        "unsupported elicitation mode"
+    );
+    assert!(result["reply"].get("result").is_none());
+    assert_eq!(seen.lock().unwrap()[0].1.as_ref().unwrap()["mode"], "url");
+    t.close().await.unwrap();
+}
+
+/// 调用上下文（task-local）在处理器里可取：send 被
+/// `with_call_context` 包裹时处理器读到同一个值；未包裹 = 全 None。
+/// 脚本服务两轮往返（每轮：先发一条 server 请求、读回执、再回真响应）。
+#[tokio::test]
+async fn b68_stdio_inbound_handler_reads_call_context() {
+    let script = r#"
+import sys, json
+for _ in range(2):
+    line = sys.stdin.readline()
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "elicitation/create", "params": {}}) + "\n")
+    sys.stdout.flush()
+    json.loads(sys.stdin.readline())
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}) + "\n")
+    sys.stdout.flush()
+"#;
+    let mut t = StdioTransport::new("python", vec!["-c".to_string(), script.to_string()], vec![]);
+    if t.connect().await.is_err() {
+        eprintln!("Skipping test: python not available");
+        return;
+    }
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    assert!(t.set_inbound_handler(Some(Arc::new(RecordingHandler {
+        delay: std::time::Duration::ZERO,
+        reply: InboundReply::Default,
+        seen: Arc::clone(&seen),
+    }))));
+
+    let req = TransportRequest {
+        jsonrpc: JSONRPC_VERSION.to_string(),
+        id: Some(serde_json::Value::Number(1.into())),
+        method: "tools/call".into(),
+        params: Some(serde_json::json!({"name": "echo"})),
+    };
+    let ctx = CallContext {
+        session_key: Some("agent:main:session:s-1".into()),
+        chat_id: Some("chat-9".into()),
+    };
+    let scoped = crate::call_context::with_call_context(ctx.clone(), t.send(&req, 10_000));
+    scoped.await.unwrap();
+    // 未包裹作用域的第二次 send
+    t.send(&req, 10_000).await.unwrap();
+    t.close().await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].2, ctx, "作用域内处理器必须读到调用上下文");
+    assert_eq!(seen[1].2, CallContext::default(), "作用域外 = 全 None");
 }

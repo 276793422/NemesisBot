@@ -689,8 +689,16 @@ fn test_handle_chat_send_with_numbers_in_content() {
 fn test_handle_history_request_with_string_before_index() {
     let raw = br#"{"type":"message","module":"chat","cmd":"history_request","data":{"request_id":"r1","before_index":"not_a_number"}}"#;
     let result = handle_text_message("s1", "w:s1", "w:s1", raw);
-    // Should still work - the field is an Option<i64>, string won't parse
-    assert!(result.is_ok() || result.is_err());
+    // 确定性重钉（BUG-20270102-008）：HistoryReqData.before_index 是
+    // Option<i64>，字符串值反序列化必失败 → decode_data Err → `?` 传播
+    // = 恒 Err（旧注释「Should still work」与实现相反 + `is_ok ||
+    // is_err` 恒真零验证）。诚实报错把畸形载荷显式回给前端，不静默吞。
+    assert!(
+        result.is_err(),
+        "字符串 before_index 必须反序列化失败报 Err: {result:?}"
+    );
+    let err = result.unwrap_err();
+    assert!(err.contains("invalid type"), "{err}");
 }
 
 #[test]

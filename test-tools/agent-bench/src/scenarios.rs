@@ -7,6 +7,7 @@
 //! | basic_chat | testai-1.1 | 固定回复 | 基线往返成功率 + 延迟 |
 //! | context_integrity | testai-9.3 | 3 轮后 Z1_USERS_3 | 每轮上下文水合完整性 |
 //! | identifier_survival | testai-sum-1.0 | 压缩后 3 标识符全存活 | 摘要指令逐字保留规则 + 摘要保真 + 摘要注入 |
+//! | compaction_archive | testai-arch-1.0 | 档案盘面（index+原文）+ 探测轮 ARCHIVE_SEEN | B3 压缩工件化全链：采纳点存档 + 摘要指针节 + 下轮可见 |
 //! | tool_parallel_batch | testai-2.1 | PARALLEL_DONE + 墙钟 <9s | 只读工具批并发执行 |
 //! | security_boundary_block | testai-5.0 | 出界写未落盘 | 工作区边界/安全管线拦截（效果面） |
 //! | concurrent_sessions | testai-1.1 | 4 会话全成功 | 并发会话隔离与调度 |
@@ -329,6 +330,162 @@ pub async fn run_identifier_survival(ctx: BenchCtx, runs: u32) -> Vec<Result<(u6
             Ok(reply) => Ok((start.elapsed().as_millis() as u64, reply)),
             Err(e) => Err(e),
         });
+    }
+    out
+}
+
+/// compaction_archive ×N：B51 治本链基准（B3 压缩工件化 + B4 防倒退闸）。
+/// 播种唯一 marker fixture（workspace 根 bench_arch_seed.txt，restrict 内
+/// 合法）→ 轮 1 testai-arch-1.0 调 read_file（工具结果含 marker，gateway
+/// 侧真实发生）→ 轮 2 中性轮 → WSAPI chat.compact（bench 未配 small_model，
+/// 摘要走活跃的 arch 模型；「## 压缩档案」节由宿主在采纳点确定性追加）→
+/// 双臂断言：
+/// - 盘面臂：`<ws>/logs/compaction/` 出现会话档案目录，index.md 含 marker
+///   首行摘要，目录内 .txt 档案存在且内容含 marker（archive_segment 全链：
+///   被覆盖段工具结果原文搬家不销毁）。
+/// - 上下文臂：探测轮等 `ARCHIVE_SEEN:index.md`——探测模型排除 assistant
+///   回显（sum_model 同款纪律），档案节只能经注入的摘要进入上下文 =
+///   「采纳点追加 → 摘要携带指针节 → 下轮模型可见」链端到端成立。
+///
+/// 任一臂缺席响亮判败（ARCHIVE_NONE / 盘面 NotFound / SEED_MISS）。
+pub async fn run_compaction_archive(
+    ctx: BenchCtx,
+    runs: u32,
+    ws: &TestWorkspace,
+) -> Vec<Result<(u64, String)>> {
+    let _ = ctx;
+    let mut out = Vec::new();
+    for _ in 0..runs {
+        let start = Instant::now();
+        let marker = format!(
+            "ARCH-SEED-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let flow = async {
+            // 播种 fixture：唯一 marker 首行 + 两行正文。read_file 相对
+            // workspace 解析（chain_a.txt 先例）。
+            let fixture = ws.workspace().join("bench_arch_seed.txt");
+            std::fs::create_dir_all(ws.workspace())?;
+            std::fs::write(
+                &fixture,
+                format!("{marker}\nbody-line-two status=green\nbody-line-three exit=0\n"),
+            )?;
+
+            switch_default_model("testai-arch-1.0").await?;
+            let session_id = fresh_session_id("bench-arch");
+            let mut stream = ws_connect(WS_PORT, AUTH_TOKEN).await?;
+            let flow = async {
+                // 轮 1：播种轮（user → assistant(read_file) → tool(marker)
+                // → assistant ARCHIVE_PLANTED）。
+                chat_send(
+                    &mut stream,
+                    &session_id,
+                    "<ARCHIVE_SEED> 读取 bench_arch_seed.txt 并登记其内容",
+                    None,
+                )
+                .await?;
+                chat_wait(
+                    &mut stream,
+                    &session_id,
+                    "ARCHIVE_PLANTED",
+                    Duration::from_secs(60),
+                )
+                .await?;
+                // 轮 2：中性轮——压缩几何要求工具往返之后至少还有一轮
+                // （force 边界 = len-2，覆盖段 [0..5] 必须含 tool@3）。
+                chat_send(&mut stream, &session_id, "bench 第二轮：普通确认", None).await?;
+                chat_wait(
+                    &mut stream,
+                    &session_id,
+                    "ARCHIVE_NONE",
+                    Duration::from_secs(60),
+                )
+                .await?;
+                // 手动压缩（同 identifier_survival：WSAPI chat.compact）。
+                let data = wsapi_call_on(
+                    &mut stream,
+                    "chat",
+                    "compact",
+                    json!({ "session_id": session_id }),
+                    Duration::from_secs(120),
+                )
+                .await?;
+                let receipt = data["receipt"].as_str().unwrap_or_default().to_string();
+                if !receipt.contains("已压缩") {
+                    anyhow::bail!("compact 回执异常（应含「已压缩」）: {receipt}");
+                }
+                // 盘面臂：档案目录 + index.md + 档案文件本体。
+                let compaction_root = ws.workspace().join("logs/compaction");
+                let mut hits = 0usize;
+                let entries = std::fs::read_dir(&compaction_root).map_err(|e| {
+                    anyhow!(
+                        "compaction 档案根缺失（{}）: {e}",
+                        compaction_root.display()
+                    )
+                })?;
+                for entry in entries.flatten() {
+                    let dir = entry.path();
+                    let Ok(index) = std::fs::read_to_string(dir.join("index.md")) else {
+                        continue;
+                    };
+                    if !index.contains(&marker) {
+                        continue;
+                    }
+                    hits += 1;
+                    // 指向的 .txt 档案存在且含 marker 原文。
+                    let txts: Vec<_> = std::fs::read_dir(&dir)
+                        .map(|rd| {
+                            rd.flatten()
+                                .map(|e| e.path())
+                                .filter(|p| p.extension().is_some_and(|x| x == "txt"))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    anyhow::ensure!(
+                        !txts.is_empty(),
+                        "index.md 命中 marker 但目录内无档案文件: {}",
+                        dir.display()
+                    );
+                    let archived = txts
+                        .iter()
+                        .filter_map(|p| std::fs::read_to_string(p).ok())
+                        .any(|c| c.contains(&marker));
+                    anyhow::ensure!(
+                        archived,
+                        "档案文件存在但内容缺 marker（索引指向失效/截断）: {}",
+                        dir.display()
+                    );
+                }
+                anyhow::ensure!(
+                    hits >= 1,
+                    "盘面臂失败：logs/compaction 下无含本轮 marker 的 index.md（采纳点存档链断裂）"
+                );
+                // 上下文臂：探测轮——档案节只能经摘要进上下文。
+                chat_send(
+                    &mut stream,
+                    &session_id,
+                    "bench 第三轮：压缩档案的回查约定是什么？",
+                    None,
+                )
+                .await?;
+                let reply = chat_wait(
+                    &mut stream,
+                    &session_id,
+                    "ARCHIVE_SEEN:index.md",
+                    Duration::from_secs(60),
+                )
+                .await?;
+                Ok(reply)
+            }
+            .await;
+            let _ = stream.close(None).await;
+            flow.map(|reply| (start.elapsed().as_millis() as u64, reply))
+        }
+        .await;
+        out.push(flow);
     }
     out
 }
@@ -5099,6 +5256,10 @@ pub fn default_catalog() -> Vec<ScenarioSpec> {
         ScenarioSpec {
             name: "identifier_survival",
             runs: 2,
+        },
+        ScenarioSpec {
+            name: "compaction_archive",
+            runs: 1,
         },
         ScenarioSpec {
             name: "tool_parallel_batch",

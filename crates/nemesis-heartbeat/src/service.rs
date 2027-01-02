@@ -82,6 +82,10 @@ pub struct HeartbeatConfig {
 /// `Instant + interval` 对 u64::MAX 秒 panic，BUG-20261114-057）。
 const MAX_INTERVAL_MINUTES: u64 = 30 * 24 * 60;
 
+/// HEARTBEAT.md 注入面读帽（BUG-20270102-003，整读族 1 MiB 族值——与
+/// pipe_cap::PIPE_CAPTURE_CAP_BYTES / skills lint::MAX_SURFACE_FILE_BYTES 同值）。
+const HEARTBEAT_MD_READ_CAP: usize = 1024 * 1024;
+
 impl Default for HeartbeatConfig {
     fn default() -> Self {
         Self {
@@ -417,17 +421,17 @@ impl HeartbeatService {
 
         let heartbeat_path = std::path::Path::new(workspace).join("HEARTBEAT.md");
 
-        match std::fs::read(&heartbeat_path) {
-            Ok(data) => {
+        // BUG-20270102-003：整读族封顶（20261229-007 横向漏点，工作区文件每拍注入）。
+        match nemesis_utils::fsutil::read_text_capped(&heartbeat_path, HEARTBEAT_MD_READ_CAP) {
+            Ok(content) => {
                 // Check if file is empty (only comments or blank lines)
-                if self.is_heartbeat_file_empty(&data) {
+                if self.is_heartbeat_file_empty(content.as_bytes()) {
                     tracing::info!(
                         "[Heartbeat] HEARTBEAT.md is empty (only comments/blank lines) - skipping LLM"
                     );
                     return String::new();
                 }
 
-                let content = String::from_utf8_lossy(&data);
                 if content.is_empty() {
                     return String::new();
                 }
@@ -443,8 +447,16 @@ impl HeartbeatService {
                     now, content
                 )
             }
-            Err(_) => {
-                // File does not exist - create default template
+            Err(e) => {
+                // BUG-20270102-003：读失败/非 UTF-8 loud 留痕不静默（旧 lossy
+                // 行为坏编码文件每拍静默跑乱码零痕迹）；兜底模板尝试受 exists
+                // 守卫，不覆写既有文件。
+                tracing::warn!(
+                    "[Heartbeat] Failed to read HEARTBEAT.md ({}): {}",
+                    heartbeat_path.display(),
+                    e
+                );
+                self.log_error(&format!("Failed to read HEARTBEAT.md: {}", e));
                 self.create_default_heartbeat_template();
                 String::new()
             }
@@ -893,16 +905,16 @@ fn build_prompt_from_workspace(workspace: &Option<String>) -> String {
 
     let heartbeat_path = std::path::Path::new(workspace).join("HEARTBEAT.md");
 
-    match std::fs::read(&heartbeat_path) {
-        Ok(data) => {
-            if is_heartbeat_file_empty_static(&data) {
+    // BUG-20270102-003：整读族封顶（20261229-007 横向漏点，工作区文件每拍注入）。
+    match nemesis_utils::fsutil::read_text_capped(&heartbeat_path, HEARTBEAT_MD_READ_CAP) {
+        Ok(content) => {
+            if is_heartbeat_file_empty_static(content.as_bytes()) {
                 tracing::info!(
                     "[Heartbeat] HEARTBEAT.md is empty (only comments/blank lines) - skipping LLM"
                 );
                 return String::new();
             }
 
-            let content = String::from_utf8_lossy(&data);
             if content.is_empty() {
                 return String::new();
             }
@@ -918,8 +930,20 @@ fn build_prompt_from_workspace(workspace: &Option<String>) -> String {
                 now, content
             )
         }
-        Err(_) => {
-            // File does not exist — create default template (matching Go).
+        Err(e) => {
+            // BUG-20270102-003：读失败/非 UTF-8 loud 留痕不静默（旧 lossy 行为
+            // 坏编码文件每拍静默跑乱码零痕迹）；兜底模板尝试受 exists 守卫，
+            // 不覆写既有文件。
+            tracing::warn!(
+                "[Heartbeat] Failed to read HEARTBEAT.md ({}): {}",
+                heartbeat_path.display(),
+                e
+            );
+            log_to_file(
+                Some(workspace),
+                "ERROR",
+                &format!("Failed to read HEARTBEAT.md: {}", e),
+            );
             create_default_heartbeat_template_static(workspace);
             String::new()
         }

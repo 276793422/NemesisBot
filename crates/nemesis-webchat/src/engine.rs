@@ -461,23 +461,9 @@ impl Engine {
         // ② 新会话形态：按钮优先，点击失败回落导航；只有 navigate_url 直接
         // 导航（SPA 回根路由 = 新会话通用兜底）。
         if let Some(btn) = &spec.new_chat.button {
-            let clicked = rt
-                .session
-                .act(
-                    &WebAction::Click {
-                        selector: Some(btn.first().to_string()),
-                        x: None,
-                        y: None,
-                    },
-                    None,
-                )
-                .await;
-            if clicked.is_err() {
-                tracing::warn!(
-                    "[webchat] 新对话按钮点击失败（{}），回落导航: {e}",
-                    btn.first(),
-                    e = clicked.err().unwrap_or_default()
-                );
+            let clicked = click_first_hit(rt.session.clone(), &btn.0).await;
+            if let Err(reason) = clicked {
+                tracing::warn!("[webchat] 新对话按钮点击失败（{reason}），回落导航");
                 navigate_new_chat(rt, spec).await?;
             }
         } else {
@@ -565,20 +551,11 @@ impl Engine {
         if let Some(v) = spec.model_variants.get(variant)
             && let Some(tgl) = &v.toggle
         {
-            rt.session
-                .act(
-                    &WebAction::Click {
-                        selector: Some(tgl.first().to_string()),
-                        x: None,
-                        y: None,
-                    },
-                    None,
-                )
+            click_first_hit(rt.session.clone(), &tgl.0)
                 .await
-                .map_err(|e| {
+                .map_err(|reason| {
                     WebChatError::upstream(format!(
-                        "变体 {variant} 切换钮未找到（{}）：{e}——站点可能改版，需校准适配器",
-                        tgl.first()
+                        "变体 {variant} 切换钮未命中: {reason}——站点可能改版，需校准适配器"
                     ))
                 })?;
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -628,42 +605,20 @@ impl Engine {
         // （driver Key 带 selector 先 el.focus() 承接焦点）。
         let mut used_button = false;
         if let Some(btn) = &spec.send.button {
-            if rt
-                .session
-                .act(
-                    &WebAction::Click {
-                        selector: Some(btn.first().to_string()),
-                        x: None,
-                        y: None,
-                    },
-                    None,
-                )
-                .await
-                .is_ok()
-            {
-                used_button = true;
-            } else if !spec.send.enter_to_send {
-                return Err(WebChatError::action_required(format!(
-                    "发送钮点击失败（{}）：站点可能改版，需校准适配器",
-                    btn.first()
-                )));
-            } else {
-                tracing::warn!("[webchat] 发送钮点击失败，回落 Enter 发送");
+            match click_first_hit(rt.session.clone(), &btn.0).await {
+                Ok(()) => used_button = true,
+                Err(reason) if !spec.send.enter_to_send => {
+                    return Err(WebChatError::action_required(format!(
+                        "发送钮点击失败: {reason}：站点可能改版，需校准适配器"
+                    )));
+                }
+                Err(_) => tracing::warn!("[webchat] 发送钮点击失败，回落 Enter 发送"),
             }
         }
         if !used_button {
-            rt.session
-                .act(
-                    &WebAction::Key {
-                        key: "Enter".to_string(),
-                        phase: KeyPhase::Press,
-                        hold_ms: None,
-                        selector: Some(spec.input.selector.first().to_string()),
-                    },
-                    None,
-                )
+            key_enter_first_hit(rt, &spec.input.selector.0)
                 .await
-                .map_err(|e| WebChatError::upstream(format!("Enter 发送失败: {e}")))?;
+                .map_err(|reason| WebChatError::upstream(format!("Enter 发送失败: {reason}")))?;
         }
         let send_at = Instant::now();
 
@@ -673,18 +628,11 @@ impl Engine {
         if !send_effect_confirmed(rt, &target, &probe_js).await {
             if used_button && spec.send.enter_to_send {
                 tracing::warn!("[webchat] 发送钮后未见生成信号，补一发 Enter");
-                rt.session
-                    .act(
-                        &WebAction::Key {
-                            key: "Enter".to_string(),
-                            phase: KeyPhase::Press,
-                            hold_ms: None,
-                            selector: Some(spec.input.selector.first().to_string()),
-                        },
-                        None,
-                    )
+                key_enter_first_hit(rt, &spec.input.selector.0)
                     .await
-                    .map_err(|e| WebChatError::upstream(format!("Enter 补发失败: {e}")))?;
+                    .map_err(|reason| {
+                        WebChatError::upstream(format!("Enter 补发失败: {reason}"))
+                    })?;
             }
             if !send_effect_confirmed(rt, &target, &probe_js).await {
                 return Err(WebChatError::action_required(format!(
@@ -848,23 +796,79 @@ async fn send_effect_confirmed(rt: &mut Runtime, target: &str, probe_js: &str) -
     false
 }
 
+/// SelectorList 候选契约的 act 消费单点（BUG-20270101-017：按序候选逐个
+/// 试，首个 act 成功的用——与 JS 求值路径候选遍历语义同源；driver 对未
+/// 命中选择器返回 Err 且零副作用（click/key 焦点承接均在键派发或点击派
+/// 发之前），逐候选迭代无重放风险）。全败 Err 携带完整候选清单 + 末次
+/// 失败原因（错误现场自带「试过哪些」，不只首候选）。
+async fn act_first_hit<F, Fut>(selectors: &[String], mut act: F) -> Result<(), String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let mut last_err = String::new();
+    for sel in selectors {
+        match act(sel.clone()).await {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(format!("候选 {selectors:?} 全部未命中: {last_err}"))
+}
+
+/// Click 面候选迭代（[`act_first_hit`] 的 Click 特化，收敛各调用点样板）。
+async fn click_first_hit(session: Arc<BrowserSession>, selectors: &[String]) -> Result<(), String> {
+    act_first_hit(selectors, |sel| {
+        let session = session.clone();
+        async move {
+            session
+                .act(
+                    &WebAction::Click {
+                        selector: Some(sel),
+                        x: None,
+                        y: None,
+                    },
+                    None,
+                )
+                .await
+                .map(|_| ())
+        }
+    })
+    .await
+}
+
+/// Enter 发送候选迭代：输入框逐候选 focus+派发（首个成功即用）——输入
+/// 注入(JS)命中的候选与 Enter 焦点承接候选可能不同位，首候选缺席时不再
+/// 硬死（BUG-20270101-017 同族位点）。
+async fn key_enter_first_hit(rt: &Runtime, input_selectors: &[String]) -> Result<(), String> {
+    let session = rt.session.clone();
+    act_first_hit(input_selectors, |sel| {
+        let session = session.clone();
+        async move {
+            session
+                .act(
+                    &WebAction::Key {
+                        key: "Enter".to_string(),
+                        phase: KeyPhase::Press,
+                        hold_ms: None,
+                        selector: Some(sel),
+                    },
+                    None,
+                )
+                .await
+                .map(|_| ())
+        }
+    })
+    .await
+}
+
 /// 取消时尽力点一次停止钮（防站点继续烧配额）；失败静默（取消路径不追
 /// 加错误面）。
 async fn stop_best_effort(rt: &Runtime, spec: &AdapterSpec) {
     let Some(stop) = &spec.completion.stop_button else {
         return;
     };
-    let _ = rt
-        .session
-        .act(
-            &WebAction::Click {
-                selector: Some(stop.first().to_string()),
-                x: None,
-                y: None,
-            },
-            None,
-        )
-        .await;
+    let _ = click_first_hit(rt.session.clone(), &stop.0).await;
 }
 
 /// 浏览器会话 + CDP 连接就绪（死了重 spawn；孤儿收养由 session.spawn

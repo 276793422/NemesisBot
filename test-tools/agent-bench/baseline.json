@@ -423,6 +423,20 @@
       "pass_rate": 1.0,
       "passed": 1,
       "runs": 1
+    },
+    {
+      "failed": 0,
+      "failure_notes": [],
+      "latency_ms": {
+        "max": 387,
+        "p50": 387,
+        "p95": 387
+      },
+      "model": "testai-arch-1.0",
+      "name": "compaction_archive",
+      "pass_rate": 1.0,
+      "passed": 1,
+      "runs": 1
     }
   ],
   "schema": "agent-bench/v1",

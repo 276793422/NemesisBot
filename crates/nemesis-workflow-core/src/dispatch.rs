@@ -546,15 +546,17 @@ pub fn issue_to_view(
     Ok(v)
 }
 
-/// 送达失败重试（in_review）的验收差距找回：评审 FAIL 臂把差距以
-/// 「❌ agent 验收未通过（第 N/M 次重派）## 差距…」用户评论落库
-/// （board_review.rs 唯一写入方），取最后一条以「❌ agent 验收未通过」
-/// **开头**的用户评论**整段原文**作 review_feedback——不解析差距/reasons
-/// 边界，整段随「上轮验收意见」段重发（信息只多不少）。前缀锚定而非
-/// contains（多角度审计-13）：人工评审意见若引用「## 差距」
-/// 字样（引用 worker 自述/粘贴旧意），contains 会把人工评论误当自动
-/// 重派差距重发。无此类评论（人工 in_review 直派送达失败等形态）返回
-/// None——不造空意见。
+/// 送达失败重试（in_review）的验收差距找回：两条锚定写入方——
+/// ① 评审 FAIL 臂把差距以「❌ agent 验收未通过（第 N/M 次重派）
+/// ## 差距…」用户评论落库（board_review.rs）；② 标准确认否决/砍扩展
+/// 臂（criteria_gate.rs，BUG-20270102-009）把人工裁决差距以
+/// 「❌ 标准确认否决：…」/「❌ 标准确认砍扩展：…」评论落库。取最后一条
+/// 以任一锚定前缀**开头**的用户评论**整段原文**作 review_feedback——不解析
+/// 差距/reasons 边界，整段随「上轮验收意见」段重发（信息只多不少）。
+/// 前缀锚定而非 contains（多角度审计-13）：人工评审意见若引用
+/// 「## 差距」字样（引用 worker 自述/粘贴旧意），contains 会把人工评论
+/// 误当自动重派差距重发。无此类评论（人工 in_review 直派送达失败等
+/// 形态）返回 None——不造空意见。
 pub fn recover_review_feedback(
     store: &std::sync::Arc<nemesis_board::store::BoardStore>,
     issue_id: i64,
@@ -566,7 +568,9 @@ pub fn recover_review_feedback(
         .rev()
         .find(|c| {
             c.ctype == nemesis_board::CommentType::Comment
-                && c.content.starts_with("❌ agent 验收未通过")
+                && (c.content.starts_with("❌ agent 验收未通过")
+                    || c.content.starts_with("❌ 标准确认否决")
+                    || c.content.starts_with("❌ 标准确认砍扩展"))
         })
         .map(|c| c.content)
 }

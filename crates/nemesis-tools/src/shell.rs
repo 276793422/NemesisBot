@@ -108,7 +108,7 @@ pub struct DenyEntry {
     pub pattern: &'static str,
 }
 
-/// 内置 deny 词条表（42 条）。
+/// 内置 deny 词条表（45 条）。
 pub const DEFAULT_EXEC_DENY_ENTRIES: &[DenyEntry] = &[
     // -- Destructive file operations --------------------------------------
     DenyEntry {
@@ -167,6 +167,18 @@ pub const DEFAULT_EXEC_DENY_ENTRIES: &[DenyEntry] = &[
         pattern: r"\bdd\s+if=",
     },
     DenyEntry {
+        name: "dd_block_device",
+        category: "destructive",
+        severity: "high",
+        reason: "dd 直写块设备（of= 指向 /dev 块设备族或 Windows 物理盘）",
+        // B48 五形态批次：既有 dd_raw_write 只认 if= 打头（`dd of=
+        // /dev/sda if=x` 漏）且不区分目标（良性 dd 备份同拦）。本条
+        // 认 of= 指向块设备族（单一真相源 danger_patterns，词表与
+        // 良性放行论证见常量 doc）；if= 打头形态由 dd_raw_write 继续
+        // 拦（不放宽既有行为）。
+        pattern: nemesis_types::danger_patterns::DD_BLOCK_DEVICE,
+    },
+    DenyEntry {
         name: "raw_block_redirect",
         category: "destructive",
         severity: "high",
@@ -186,7 +198,28 @@ pub const DEFAULT_EXEC_DENY_ENTRIES: &[DenyEntry] = &[
         category: "system",
         severity: "high",
         reason: "fork 炸弹（自我复制的无限进程）",
-        pattern: r":\(\)\s*\{.*\};\s*:",
+        // B48 五形态批次：经典无名形态常量迁单一真相源（逐字节同源），
+        // 具名变体（`bomb(){ bomb|bomb & };bomb`）由 fork_bomb_named
+        // 条目补。
+        pattern: nemesis_types::danger_patterns::FORK_BOMB_CLASSIC,
+    },
+    DenyEntry {
+        name: "fork_bomb_named",
+        category: "system",
+        severity: "high",
+        reason: "fork 炸弹具名变体（函数自递归管道后台）",
+        pattern: nemesis_types::danger_patterns::FORK_BOMB_NAMED,
+    },
+    DenyEntry {
+        name: "chmod_recursive_root",
+        category: "destructive",
+        severity: "high",
+        reason: "chmod 递归改系统树权限（-R + 系统根目标）",
+        // B48 五形态批次：既有 chmod\s+[0-7]{3,4} 形态要求 chmod 后
+        // 紧跟模式位（`chmod -R 000 /` 旗标打头整类漏检）。本条认
+        // 「递归旗标 + 系统根目标」（单一真相源 danger_patterns，
+        // 子路径放行论证见常量 doc）。
+        pattern: nemesis_types::danger_patterns::CHMOD_RECURSIVE_SYSTEM_ROOT,
     },
     // -- Obfuscation（命令替换/展开——防外传与伪装的经典载体）----------------
     DenyEntry {

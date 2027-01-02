@@ -2230,9 +2230,9 @@ impl AgentLoop {
                                 );
                             } else {
                                 // 冷却窗（拒绝/超时后同键 600s）：静默拒绝
-                                // 不出卡——卡轰炸限速 + doom-loop 收敛加速
-                                // （复用 USER REJECTED 文案保持 turn_guard
-                                // (tool,error) 签名稳定，设计意图非巧合）。
+                                // 不出卡——卡轰炸限速 + doom-loop 收敛加速。
+                                // BUG-20270101-019：冷却窗不知前次裁决来源
+                                // （拒/超时皆可进入），中性头稳定签名不伪称用户。
                                 if !cred_guard.try_acquire(&ctx.session_key, &gate_key) {
                                     #[cfg(feature = "security")]
                                     if let Some(ref st) = cred_auto {
@@ -2258,7 +2258,7 @@ impl AgentLoop {
                                         gate_refs.len()
                                     );
                                     return format!(
-                                        "⛔ CREDENTIAL USE — USER REJECTED [layer:credential_gate|tool:{}] 本次调用声明槽位（{fields_csv}）携带 vault: 凭据引用，用户未放行。工具未执行。Do NOT retry the same call unchanged. Inform the user.",
+                                        "⛔ CREDENTIAL USE — COOLDOWN DENIED [layer:credential_gate|tool:{}] 本次调用声明槽位（{fields_csv}）携带 vault: 凭据引用，前次同类请求被拒或超时，600s 冷却窗内不再重复出卡。工具未执行。Do NOT retry the same call unchanged. Inform the user.",
                                         call.name
                                     );
                                 }
@@ -2306,14 +2306,26 @@ impl AgentLoop {
                                         );
                                     }
                                     Ok(av) => {
+                                        // BUG-20270101-019：凭据闸叙述臂同
+                                        // BUG-20270101-013 系统语义分支——超时/清
+                                        // 理是系统裁决，不得叙述成「用户未放行」。
+                                        let (head, who, note_label) = if av.system {
+                                            (
+                                                "AUTO-DENIED BY SYSTEM",
+                                                "审批卡由系统裁决（超时/清理），非用户显式拒绝",
+                                                "系统归因",
+                                            )
+                                        } else {
+                                            ("USER REJECTED", "用户未放行", "用户备注")
+                                        };
                                         let note = av
                                             .note
                                             .as_deref()
                                             .map(str::trim)
                                             .filter(|n| !n.is_empty())
-                                            .map(|n| format!(" 用户备注: {n}"))
+                                            .map(|n| format!(" {note_label}: {n}"))
                                             .unwrap_or_default();
-                                        // 统计打点（批 B；人工拒绝臂）。
+                                        // 统计打点（批 B；拒绝臂，source 分流系统/用户）。
                                         if let Some(ref st) = cred_auto {
                                             st.bump_denied();
                                             st.record(
@@ -2328,16 +2340,21 @@ impl AgentLoop {
                                                         .join(","),
                                                     target_summary: nemesis_security::credential_auto::truncate_target_summary(&call.arguments),
                                                     outcome: "denied",
-                                                    source: "user",
+                                                    source: if av.system { "system" } else { "user" },
                                                 },
                                             );
                                         }
                                         warn!(
-                                            "[AgentLoop] credential gate rejected for {}（值不落日志）",
-                                            call.name
+                                            "[AgentLoop] credential gate rejected for {}: {}（值不落日志）",
+                                            call.name,
+                                            if av.system {
+                                                "system denied"
+                                            } else {
+                                                "user rejected"
+                                            }
                                         );
                                         return format!(
-                                            "⛔ CREDENTIAL USE — USER REJECTED [layer:credential_gate|tool:{}] 本次调用声明槽位（{fields_csv}）携带 vault: 凭据引用，用户未放行。工具未执行。Do NOT retry the same call unchanged. Inform the user.{note}",
+                                            "⛔ CREDENTIAL USE — {head} [layer:credential_gate|tool:{}] 本次调用声明槽位（{fields_csv}）携带 vault: 凭据引用，{who}。工具未执行。Do NOT retry the same call unchanged. Inform the user.{note}",
                                             call.name
                                         );
                                     }

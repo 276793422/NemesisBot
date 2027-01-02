@@ -10,7 +10,9 @@ use std::path::Path;
 use serde::Deserialize;
 
 /// 选择器列表：TOML 里接受单串或数组（数组 = 按序候选，第一个命中的用
-/// ——站点改版时旧选择器还在的兜底能力）。
+/// ——站点改版时旧选择器还在的兜底能力）。全部消费路径同契约：JS 求值
+/// 面（querySelectorFirst 遍历）与 click/键焦点面（engine act_first_hit
+/// 按序迭代，BUG-20270101-017 起兑现）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectorList(pub Vec<String>);
 

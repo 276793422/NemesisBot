@@ -485,6 +485,7 @@ fn initialize_result_roundtrip() {
             }),
             resources: None,
             prompts: None,
+            tasks: None,
         },
         server_info: ServerInfo {
             name: "s".into(),
@@ -495,6 +496,75 @@ fn initialize_result_roundtrip() {
     let rt: InitializeResult = serde_json::from_str(&json).unwrap();
     assert!(rt.capabilities.tools.is_some());
     assert!(rt.capabilities.resources.is_none());
+    assert!(rt.capabilities.tasks.is_none());
+    // 未声明 tasks 的握手结果序列化不带 tasks 键（存量 wire 字节不变）
+    assert!(!json.contains("\"tasks\""));
+}
+
+#[test]
+fn server_capabilities_tasks_kept_as_raw_json() {
+    let caps: ServerCapabilities = serde_json::from_value(serde_json::json!({
+        "tools": {},
+        "tasks": {
+            "cancel": {},
+            "requests": {"tools": {"call": {}}}
+        }
+    }))
+    .unwrap();
+    let tasks = caps.tasks.clone().expect("tasks capability kept");
+    assert!(tasks.get("cancel").is_some_and(|v| v.is_object()));
+    assert_eq!(
+        tasks.pointer("/requests/tools/call").cloned(),
+        Some(serde_json::json!({}))
+    );
+    // 往返保真
+    let again: ServerCapabilities =
+        serde_json::from_value(serde_json::to_value(&caps).unwrap()).unwrap();
+    assert_eq!(
+        again.tasks,
+        Some(serde_json::json!({
+            "cancel": {},
+            "requests": {"tools": {"call": {}}}
+        }))
+    );
+}
+
+#[test]
+fn mcp_tool_execution_task_support_roundtrip() {
+    let tool: McpTool = serde_json::from_value(serde_json::json!({
+        "name": "long_job",
+        "inputSchema": {"type": "object"},
+        "execution": {"taskSupport": "optional"}
+    }))
+    .unwrap();
+    assert_eq!(
+        tool.execution
+            .as_ref()
+            .and_then(|e| e.task_support.as_deref()),
+        Some("optional")
+    );
+    // 序列化键名是 camelCase（wire 契约）
+    assert!(
+        serde_json::to_string(&tool)
+            .unwrap()
+            .contains("\"taskSupport\":\"optional\"")
+    );
+
+    // 老 server 不带 execution / execution 为空对象
+    let legacy: McpTool =
+        serde_json::from_value(serde_json::json!({"name": "x", "inputSchema": {}})).unwrap();
+    assert!(legacy.execution.is_none());
+    let bare: McpTool = serde_json::from_value(serde_json::json!({
+        "name": "x", "inputSchema": {}, "execution": {}
+    }))
+    .unwrap();
+    assert_eq!(bare.execution, Some(McpToolExecution::default()));
+    // 未声明的键不出现在序列化输出里
+    assert!(
+        !serde_json::to_string(&McpTool::default())
+            .unwrap()
+            .contains("execution")
+    );
 }
 
 #[test]
@@ -659,4 +729,38 @@ fn mcp_tool_annotations_field_wiring() {
     .unwrap();
     let ann = full.annotations.expect("annotations present");
     assert_eq!(ann.read_only_hint, Some(true));
+}
+
+#[test]
+fn parse_tool_call_outcome_task_shape_is_task_created() {
+    // B63 回归锁：CreateTaskResult（`task` 键 + 无 content）必须解析成
+    // TaskCreated——`is_create_task_result` 吃整个 result 信封；传错实参
+    // 会让任务形态静默落 Completed(空)。
+    let out = parse_tool_call_outcome(serde_json::json!({
+        "task": {"taskId": "t-9", "status": "working"}
+    }))
+    .unwrap();
+    match out {
+        ToolCallOutcome::TaskCreated(task) => {
+            assert_eq!(task.task_id, "t-9");
+            assert_eq!(
+                task.status,
+                crate::tasks::TaskStatus::parse("working").unwrap()
+            );
+        }
+        ToolCallOutcome::Completed(_) => panic!("task shape must not fall to Completed"),
+        ToolCallOutcome::InputRequired(_) => panic!("task shape must not fall to InputRequired"),
+    }
+
+    // 带 content 的混合形态不进任务臂（content 优先，按常规结果解析）。
+    let mixed = parse_tool_call_outcome(serde_json::json!({
+        "content": [{"type": "text", "text": "hi"}],
+        "task": {"taskId": "t-9", "status": "working"}
+    }))
+    .unwrap();
+    assert!(matches!(mixed, ToolCallOutcome::Completed(_)));
+
+    // task 缺 taskId / 非 string = 不算任务形态 → 常规结果（空）。
+    let broken = parse_tool_call_outcome(serde_json::json!({"task": {}})).unwrap();
+    assert!(matches!(broken, ToolCallOutcome::Completed(_)));
 }

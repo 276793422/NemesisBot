@@ -896,6 +896,7 @@ async fn list_tools_sends_cursor_param_on_second_page() {
                 .push(crate::transport::RecordedRequest {
                     method: request.method.clone(),
                     params: request.params.clone(),
+                    id: request.id.clone(),
                 });
             let mut responses = self.responses.lock().unwrap();
             if let Some(pos) = responses.iter().position(|(m, _)| *m == request.method) {
@@ -2189,4 +2190,1319 @@ async fn b70_transport_tools_changed_flag_propagates_after_request_roundtrip() {
             .load(std::sync::atomic::Ordering::Relaxed),
         "transport 旗标必须一次性消费：二次往返不得再传播"
     );
+}
+
+// ===========================================================================
+// MRTR（B68 另半件 / 2026-07-28）input_required 两态往返测试
+//
+// wire 契约：server 处理 tools/call 期间可回 `resultType: "input_required"`
+// 的正常 result（非 JSON-RPC error），含 inputRequests（map：key=server
+// 分配 id，value=elicitation/create 等请求对象）+ 不透明 requestState
+// （只回显）；客户端收集应答后以**新 JSON-RPC id** 重试原请求，params
+// 追加 inputResponses + requestState；本轮无 requestState 则重试 MUST
+// NOT 携带（上轮残留必须清）。
+//
+// 断言收到的请求必须用 [`SharedMockTransport`]（普通 MockTransport 被
+// move 进 client 后 take_requests 不可达）。
+// ===========================================================================
+
+/// 罐头 elicitation handler：固定应答 + 记录收到的视图（断言宿主桥面）。
+struct CannedElicit {
+    outcome: ElicitOutcome,
+    seen: std::sync::Mutex<Vec<ElicitRequestView>>,
+}
+
+#[async_trait::async_trait]
+impl ElicitationHandler for CannedElicit {
+    async fn elicit(&self, request: ElicitRequestView) -> ElicitOutcome {
+        self.seen.lock().unwrap().push(request);
+        self.outcome.clone()
+    }
+}
+
+/// 带标准 init 脚本的共享 mock（SharedMockTransport::new 内部即
+/// new_connected，测试侧继续 add 响应 / take_requests）。
+async fn shared_mock_with_init() -> crate::transport::SharedMockTransport {
+    let mock = crate::transport::SharedMockTransport::new();
+    mock.add_success(
+        "initialize",
+        serde_json::json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {},
+            "serverInfo": { "name": "mrtr-server", "version": "1.0" }
+        }),
+    )
+    .await;
+    mock.add_success("notifications/initialized", serde_json::json!({}))
+        .await;
+    mock
+}
+
+/// 组 input_required 响应 result（requestState / inputRequests 均可选——
+/// 缺什么不写什么，形状由调用方精确控制）。
+fn ir_response(
+    request_state: Option<&str>,
+    input_requests: Option<serde_json::Value>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({ "resultType": "input_required" });
+    if let Some(reqs) = input_requests {
+        body["inputRequests"] = reqs;
+    }
+    if let Some(state) = request_state {
+        body["requestState"] = serde_json::Value::String(state.to_string());
+    }
+    body
+}
+
+/// 单条 form elicitation 请求（mode 缺省 = form；显式传 mode 覆盖）。
+fn form_elicitation(key: &str, mode: Option<&str>) -> serde_json::Value {
+    let mut req = serde_json::json!({
+        "method": "elicitation/create",
+        "params": {
+            "message": "need a color",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "color": { "type": "string" } }
+            }
+        }
+    });
+    if let Some(m) = mode {
+        req["params"]["mode"] = serde_json::Value::String(m.into());
+    }
+    serde_json::json!({ key: req })
+}
+
+/// 常规终态 tools/call result（单 text content）。
+fn completed_tool_result(text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false
+    })
+}
+
+/// 经典实时路径的裸 elicitation/create 请求（queue_inbound 形态：完整
+/// server→client 请求对象，非 MRTR inputRequests 的 map 形态）。
+fn raw_elicitation(mode: Option<&str>) -> serde_json::Value {
+    let mut req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "srv-el-1",
+        "method": "elicitation/create",
+        "params": {
+            "message": "need a color",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "color": { "type": "string" } }
+            }
+        }
+    });
+    if let Some(m) = mode {
+        req["params"]["mode"] = serde_json::Value::String(m.into());
+    }
+    req
+}
+
+// -- parse_tool_call_outcome 三态解析（types.rs 单一解析入口） --------------
+
+#[test]
+fn parse_outcome_normal_result_is_completed() {
+    let out = crate::types::parse_tool_call_outcome(completed_tool_result("hi")).unwrap();
+    match out {
+        ToolCallOutcome::Completed(r) => {
+            assert_eq!(r.content[0].text.as_deref(), Some("hi"));
+            assert!(!r.is_error);
+        }
+        ToolCallOutcome::InputRequired(_) => panic!("常规 result 不得解析成 InputRequired"),
+        ToolCallOutcome::TaskCreated(_) => panic!("常规 result 不得解析成 TaskCreated"),
+    }
+}
+
+#[test]
+fn parse_outcome_empty_result_is_completed_default() {
+    // result 缺席（空对象）→ ToolCallResult::default（缺陷 19 前语义保留）。
+    let out = crate::types::parse_tool_call_outcome(serde_json::json!({})).unwrap();
+    assert!(
+        matches!(out, ToolCallOutcome::Completed(_)),
+        "空 result 必须落常规 Completed 臂"
+    );
+}
+
+#[test]
+fn parse_outcome_input_required_full_shape() {
+    let out = crate::types::parse_tool_call_outcome(ir_response(
+        Some("st-x"),
+        Some(form_elicitation("k1", None)),
+    ))
+    .unwrap();
+    match out {
+        ToolCallOutcome::InputRequired(info) => {
+            let reqs = info.input_requests.as_ref().unwrap();
+            assert_eq!(reqs["k1"]["method"], "elicitation/create");
+            assert_eq!(reqs["k1"]["params"]["message"], "need a color");
+            assert_eq!(info.request_state.as_deref(), Some("st-x"));
+        }
+        ToolCallOutcome::Completed(_) => panic!("input_required 必须解析成 InputRequired"),
+        ToolCallOutcome::TaskCreated(_) => panic!("input_required 必须解析成 InputRequired"),
+    }
+}
+
+#[test]
+fn parse_outcome_double_missing_is_error() {
+    // 规范：server 至少携带其一；双缺 = 形状非法响亮报错。
+    let err = crate::types::parse_tool_call_outcome(serde_json::json!({
+        "resultType": "input_required"
+    }))
+    .unwrap_err();
+    assert!(
+        err.contains("neither inputRequests nor requestState"),
+        "双缺报错措辞漂移: {err}"
+    );
+}
+
+#[test]
+fn parse_outcome_request_state_non_string_is_error() {
+    let err = crate::types::parse_tool_call_outcome(serde_json::json!({
+        "resultType": "input_required",
+        "requestState": 42
+    }))
+    .unwrap_err();
+    assert!(
+        err.contains("requestState is not a string"),
+        "requestState 类型错报错措辞漂移: {err}"
+    );
+}
+
+#[test]
+fn parse_outcome_input_requests_non_object_is_error() {
+    let err = crate::types::parse_tool_call_outcome(serde_json::json!({
+        "resultType": "input_required",
+        "inputRequests": [1, 2]
+    }))
+    .unwrap_err();
+    assert!(
+        err.contains("inputRequests is not an object"),
+        "inputRequests 类型错报错措辞漂移: {err}"
+    );
+}
+
+#[test]
+fn parse_outcome_null_fields_treated_as_absent() {
+    // 显式 null = 缺席（与字段缺席同判）；双 null 同样落双缺响亮臂。
+    let err = crate::types::parse_tool_call_outcome(serde_json::json!({
+        "resultType": "input_required",
+        "inputRequests": null,
+        "requestState": null
+    }))
+    .unwrap_err();
+    assert!(err.contains("neither"), "null 视同缺席后应落双缺: {err}");
+}
+
+// -- e2e：call_tool 两态往返（SharedMockTransport 断言 wire 面） ------------
+
+#[tokio::test]
+async fn mrtr_input_required_retry_new_id_with_echo() {
+    let mock = shared_mock_with_init().await;
+    mock.add_success(
+        "tools/call",
+        ir_response(Some("st-1"), Some(form_elicitation("choice", None))),
+    )
+    .await;
+    mock.add_success("tools/call", completed_tool_result("done"))
+        .await;
+
+    let handler = std::sync::Arc::new(CannedElicit {
+        outcome: ElicitOutcome::Accept(serde_json::json!({ "color": "blue" })),
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut client =
+        McpClient::new(Box::new(mock.clone())).with_elicitation_handler(handler.clone());
+    client.initialize().await.unwrap();
+
+    let result = client
+        .call_tool("ask", serde_json::json!({ "q": "favorite?" }))
+        .await
+        .unwrap();
+    assert_eq!(result.content[0].text.as_deref(), Some("done"));
+
+    {
+        // 内层块作用域：guard 在 await 前词法结束（clippy 不认显式 drop）。
+        let handler_seen = handler.seen.lock().unwrap();
+        assert_eq!(handler_seen.len(), 1, "handler 必须被问恰好一次");
+        assert_eq!(handler_seen[0].message, "need a color");
+        assert_eq!(
+            handler_seen[0].requested_schema["properties"]["color"]["type"],
+            "string"
+        );
+    }
+
+    let reqs = mock.take_requests().await;
+    assert_eq!(reqs.len(), 4, "init + 通知 + 首问 + 重试");
+    assert_eq!(reqs[2].method, "tools/call");
+    let first = reqs[2].params.as_ref().unwrap();
+    assert_eq!(first["name"], "ask");
+    assert!(
+        first.get("inputResponses").is_none(),
+        "首轮请求不得带 inputResponses"
+    );
+    assert!(
+        first.get("requestState").is_none(),
+        "首轮请求不得带 requestState"
+    );
+
+    assert_eq!(reqs[3].method, "tools/call");
+    let retry = reqs[3].params.as_ref().unwrap();
+    assert_eq!(retry["name"], "ask", "重试必须原样保留 name");
+    assert_eq!(
+        retry["arguments"]["q"], "favorite?",
+        "重试必须原样保留 arguments"
+    );
+    assert_eq!(
+        retry["inputResponses"]["choice"]["action"], "accept",
+        "accept 应答必须按规范 ElicitResult 形态上行"
+    );
+    assert_eq!(
+        retry["inputResponses"]["choice"]["content"]["color"], "blue",
+        "accept content 必须原样上行"
+    );
+    assert_eq!(
+        retry["requestState"], "st-1",
+        "requestState 必须原样回显（不解析不串用）"
+    );
+    assert_ne!(
+        reqs[2].id, reqs[3].id,
+        "MRTR 验收点：重试必须携带新 JSON-RPC id"
+    );
+}
+
+#[tokio::test]
+async fn mrtr_decline_outcome_uplinked_verbatim() {
+    let mock = shared_mock_with_init().await;
+    mock.add_success(
+        "tools/call",
+        ir_response(Some("st-2"), Some(form_elicitation("k", None))),
+    )
+    .await;
+    mock.add_success("tools/call", completed_tool_result("ok"))
+        .await;
+
+    let handler = std::sync::Arc::new(CannedElicit {
+        outcome: ElicitOutcome::Decline,
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut client = McpClient::new(Box::new(mock.clone())).with_elicitation_handler(handler);
+    client.initialize().await.unwrap();
+
+    let result = client.call_tool("t", serde_json::json!({})).await.unwrap();
+    assert_eq!(result.content[0].text.as_deref(), Some("ok"));
+
+    let reqs = mock.take_requests().await;
+    let retry = reqs[3].params.as_ref().unwrap();
+    assert_eq!(
+        retry["inputResponses"]["k"],
+        serde_json::json!({ "action": "decline" }),
+        "decline 应答必须按规范形态原样上行"
+    );
+    assert_eq!(retry["requestState"], "st-2");
+}
+
+#[tokio::test]
+async fn mrtr_no_handler_declines_without_hanging() {
+    let mock = shared_mock_with_init().await;
+    mock.add_success(
+        "tools/call",
+        ir_response(Some("st-3"), Some(form_elicitation("k", None))),
+    )
+    .await;
+    mock.add_success("tools/call", completed_tool_result("ok"))
+        .await;
+
+    // 无 handler（CLI/测试构造形态）：不声明能力 + 收到问询 decline 兜底，
+    // 不得卡死也不得伪造 accept。
+    let mut client = McpClient::new(Box::new(mock.clone()));
+    client.initialize().await.unwrap();
+
+    let result = client.call_tool("t", serde_json::json!({})).await.unwrap();
+    assert_eq!(result.content[0].text.as_deref(), Some("ok"));
+
+    let reqs = mock.take_requests().await;
+    let retry = reqs[3].params.as_ref().unwrap();
+    assert_eq!(
+        retry["inputResponses"]["k"]["action"], "decline",
+        "缺席 handler 必须自动 decline"
+    );
+    assert_eq!(retry["requestState"], "st-3");
+}
+
+#[tokio::test]
+async fn mrtr_url_mode_declines_even_with_handler() {
+    let mock = shared_mock_with_init().await;
+    mock.add_success(
+        "tools/call",
+        ir_response(Some("st-4"), Some(form_elicitation("k", Some("url")))),
+    )
+    .await;
+    mock.add_success("tools/call", completed_tool_result("ok"))
+        .await;
+
+    // url mode 本仓不支持：handler 在场也不弹卡（诚实 decline 留给 server
+    // 自行处置），不把用户带进无法完成的交互。
+    let handler = std::sync::Arc::new(CannedElicit {
+        outcome: ElicitOutcome::Accept(serde_json::json!({ "x": 1 })),
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut client =
+        McpClient::new(Box::new(mock.clone())).with_elicitation_handler(handler.clone());
+    client.initialize().await.unwrap();
+
+    let result = client.call_tool("t", serde_json::json!({})).await.unwrap();
+    assert_eq!(result.content[0].text.as_deref(), Some("ok"));
+
+    assert!(
+        handler.seen.lock().unwrap().is_empty(),
+        "url mode 不得弹宿主问题卡"
+    );
+    let reqs = mock.take_requests().await;
+    let retry = reqs[3].params.as_ref().unwrap();
+    assert_eq!(
+        retry["inputResponses"]["k"]["action"], "decline",
+        "url mode 必须诚实 decline"
+    );
+    assert_eq!(retry["requestState"], "st-4");
+}
+
+#[tokio::test]
+async fn mrtr_sampling_request_fails_loud_without_retry() {
+    let mock = shared_mock_with_init().await;
+    mock.add_success(
+        "tools/call",
+        ir_response(
+            Some("st-5"),
+            Some(serde_json::json!({
+                "s1": {
+                    "method": "sampling/createMessage",
+                    "params": { "messages": [] }
+                }
+            })),
+        ),
+    )
+    .await;
+    mock.add_success("tools/call", completed_tool_result("never"))
+        .await;
+
+    // sampling 本仓未声明（规范上 server MUST NOT 向未声明客户端发问）；
+    // 这些 result 类型没有 decline 形态——响亮失败优于伪造应答，
+    // 且不得继续重试（后续脚本不得被消耗）。
+    let handler = std::sync::Arc::new(CannedElicit {
+        outcome: ElicitOutcome::Accept(serde_json::json!({})),
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut client =
+        McpClient::new(Box::new(mock.clone())).with_elicitation_handler(handler.clone());
+    client.initialize().await.unwrap();
+
+    let err = client
+        .call_tool("t", serde_json::json!({}))
+        .await
+        .unwrap_err();
+    match err {
+        ClientError::UnsupportedInputRequest(method) => {
+            assert_eq!(method, "sampling/createMessage");
+        }
+        other => panic!("期望 UnsupportedInputRequest，得到 {other:?}"),
+    }
+    assert!(
+        handler.seen.lock().unwrap().is_empty(),
+        "不支持类型不得弹宿主问题卡"
+    );
+    assert_eq!(
+        mock.request_count().await,
+        3,
+        "init + 通知 + 首问 = 3；UnsupportedInputRequest 后不得再发任何请求"
+    );
+}
+
+#[tokio::test]
+async fn mrtr_elicitation_missing_fields_are_loud_parse_errors() {
+    // 缺 message：响亮 ResponseParse（形状错误不该被 decline 兜底吞掉）。
+    let mock = shared_mock_with_init().await;
+    mock.add_success(
+        "tools/call",
+        ir_response(
+            None,
+            Some(serde_json::json!({
+                "k": {
+                    "method": "elicitation/create",
+                    "params": { "requestedSchema": {} }
+                }
+            })),
+        ),
+    )
+    .await;
+    let mut client = McpClient::new(Box::new(mock.clone()));
+    client.initialize().await.unwrap();
+    let err = client
+        .call_tool("t", serde_json::json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ClientError::ResponseParse(ref m) if m.contains("missing message")),
+        "缺 message 必须响亮: {err:?}"
+    );
+
+    // 缺 requestedSchema：同款响亮。
+    let mock = shared_mock_with_init().await;
+    mock.add_success(
+        "tools/call",
+        ir_response(
+            None,
+            Some(serde_json::json!({
+                "k": {
+                    "method": "elicitation/create",
+                    "params": { "message": "m" }
+                }
+            })),
+        ),
+    )
+    .await;
+    let mut client = McpClient::new(Box::new(mock.clone()));
+    client.initialize().await.unwrap();
+    let err = client
+        .call_tool("t", serde_json::json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ClientError::ResponseParse(ref m) if m.contains("missing requestedSchema")),
+        "缺 requestedSchema 必须响亮: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn mrtr_state_only_retries_immediately_with_state_echo() {
+    let mock = shared_mock_with_init().await;
+    // 只有 requestState 无 inputRequests：client 无需收集任何应答，
+    // 立即重试（重试带 requestState 回显 + 空 inputResponses）。
+    mock.add_success("tools/call", ir_response(Some("s-only"), None))
+        .await;
+    mock.add_success("tools/call", completed_tool_result("ok"))
+        .await;
+
+    let mut client = McpClient::new(Box::new(mock.clone()));
+    client.initialize().await.unwrap();
+    let result = client.call_tool("t", serde_json::json!({})).await.unwrap();
+    assert_eq!(result.content[0].text.as_deref(), Some("ok"));
+
+    let reqs = mock.take_requests().await;
+    assert_eq!(reqs.len(), 4);
+    assert!(
+        reqs[2]
+            .params
+            .as_ref()
+            .unwrap()
+            .get("requestState")
+            .is_none()
+    );
+    let retry = reqs[3].params.as_ref().unwrap();
+    assert_eq!(retry["requestState"], "s-only");
+    assert!(
+        retry["inputResponses"].as_object().unwrap().is_empty(),
+        "无 inputRequests 时重试的 inputResponses 必须为空对象"
+    );
+    assert_ne!(reqs[2].id, reqs[3].id, "重试仍必须换新 id");
+}
+
+#[tokio::test]
+async fn mrtr_round_limit_fails_loud() {
+    let mock = shared_mock_with_init().await;
+    // MAX_INPUT_REQUIRED_ROUNDS=5 → 循环 0..=5 共 6 个请求机会，
+    // 恰好 6 个连续 IR 响应应耗尽后响亮失败。
+    for i in 0..6 {
+        let state = format!("r{i}");
+        mock.add_success("tools/call", ir_response(Some(state.as_str()), None))
+            .await;
+    }
+    let mut client = McpClient::new(Box::new(mock.clone()));
+    client.initialize().await.unwrap();
+
+    let err = client
+        .call_tool("t", serde_json::json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ClientError::ResponseParse(ref m) if m.contains("kept answering input_required")),
+        "轮限超必须响亮: {err:?}"
+    );
+    // init + 通知 + 6 轮 tools/call。
+    assert_eq!(mock.request_count().await, 8);
+}
+
+#[tokio::test]
+async fn mrtr_after_unknown_tool_retry_input_required_still_handled() {
+    // B70 × MRTR 正交：unknown-tool 触发的 B70 重试若回 input_required，
+    // 仍由外层 MRTR 循环承接（B70 retry params 用 clone 保留的正向证据）。
+    let mock = shared_mock_with_init().await;
+    mock.add_error("tools/call", -32602, "unknown tool: x")
+        .await;
+    mock.add_success("tools/list", serde_json::json!({ "tools": [] }))
+        .await;
+    mock.add_success(
+        "tools/call",
+        ir_response(Some("st-b"), Some(form_elicitation("choice", None))),
+    )
+    .await;
+    mock.add_success("tools/call", completed_tool_result("done"))
+        .await;
+
+    let handler = std::sync::Arc::new(CannedElicit {
+        outcome: ElicitOutcome::Accept(serde_json::json!({ "color": "red" })),
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut client = McpClient::new(Box::new(mock.clone())).with_elicitation_handler(handler);
+    client.initialize().await.unwrap();
+
+    let result = client.call_tool("t", serde_json::json!({})).await.unwrap();
+    assert_eq!(result.content[0].text.as_deref(), Some("done"));
+    assert!(
+        client
+            .tools_stale_flag()
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "B70 旗标必须照常置位"
+    );
+
+    let reqs = mock.take_requests().await;
+    assert_eq!(
+        reqs.len(),
+        6,
+        "init + 通知 + 首问 + 目录重拉 + B70 重试 + MRTR 重试"
+    );
+    assert_eq!(reqs[2].method, "tools/call");
+    assert_eq!(reqs[3].method, "tools/list");
+    assert_eq!(reqs[4].method, "tools/call");
+    assert_eq!(reqs[5].method, "tools/call");
+    // B70 重试：params 与首轮一致（clone 保真），无 inputResponses。
+    let b70_retry = reqs[4].params.as_ref().unwrap();
+    assert!(b70_retry.get("inputResponses").is_none());
+    // MRTR 重试：携带应答与 requestState。
+    let mrtr_retry = reqs[5].params.as_ref().unwrap();
+    assert_eq!(
+        mrtr_retry["inputResponses"]["choice"]["content"]["color"],
+        "red"
+    );
+    assert_eq!(mrtr_retry["requestState"], "st-b");
+    // 每次重试都换新 id（B70 与 MRTR 各自）。
+    assert_ne!(reqs[2].id, reqs[4].id);
+    assert_ne!(reqs[4].id, reqs[5].id);
+}
+
+#[tokio::test]
+async fn init_declares_elicitation_capability_only_with_handler() {
+    // 规范：server MUST NOT 向未声明 elicitation 能力的客户端发问——
+    // 本仓只在 handler 在场时声明该能力（双向防御）。
+    let mock_a = shared_mock_with_init().await;
+    let handler = std::sync::Arc::new(CannedElicit {
+        outcome: ElicitOutcome::Decline,
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut client_a = McpClient::new(Box::new(mock_a.clone())).with_elicitation_handler(handler);
+    client_a.initialize().await.unwrap();
+    let reqs_a = mock_a.take_requests().await;
+    let caps_a = &reqs_a[0].params.as_ref().unwrap()["capabilities"];
+    assert!(
+        caps_a.get("elicitation").is_some(),
+        "handler 在场必须声明 elicitation 能力: {caps_a}"
+    );
+
+    let mock_b = shared_mock_with_init().await;
+    let mut client_b = McpClient::new(Box::new(mock_b.clone()));
+    client_b.initialize().await.unwrap();
+    let reqs_b = mock_b.take_requests().await;
+    let caps_b = &reqs_b[0].params.as_ref().unwrap()["capabilities"];
+    assert!(
+        caps_b.get("elicitation").is_none(),
+        "handler 缺席不得声明 elicitation 能力: {caps_b}"
+    );
+}
+
+// ===========================================================================
+// MCP Tasks（2025-11-25，B63）客户端轮询驱动 + 经典实时 elicitation 入站
+//
+// wire 契约（V1）：opt-in 客户端 initialize 提议 2025-11-25；server 握手
+// 宣告 `capabilities.tasks.requests.tools.call` 才允许 task 增强；请求
+// params 加 `task.ttl`，响应回 `CreateTaskResult {task}`（无 content）；
+// `tasks/get` 轮询状态、`tasks/result` 非终态阻塞到终态（input_required
+// 期间 server 的 elicitation/create 在同一响应流上实时送达）、终态返回
+// 底层请求结局；`tasks/cancel` 协作取消。未 opt-in 收到任务形态 = server
+// 违规，响亮报错不静默。
+// ===========================================================================
+
+/// 记账探针（tasks/tests.rs MemoryJournal 同款；client 断言面）。
+#[derive(Default)]
+struct JournalProbe {
+    entries: std::sync::Mutex<Vec<(TaskJournalEntry, Option<TaskStatus>)>>,
+}
+
+impl TaskJournal for JournalProbe {
+    fn record_created(&self, entry: &TaskJournalEntry) -> std::io::Result<()> {
+        self.entries.lock().unwrap().push((entry.clone(), None));
+        Ok(())
+    }
+
+    fn record_terminal(&self, task_id: &str, status: TaskStatus) -> std::io::Result<()> {
+        for (entry, state) in self.entries.lock().unwrap().iter_mut() {
+            if entry.task_id == task_id {
+                *state = Some(status);
+            }
+        }
+        Ok(())
+    }
+
+    fn pending_tasks(&self) -> std::io::Result<Vec<TaskJournalEntry>> {
+        Ok(self
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, state)| state.is_none())
+            .map(|(entry, _)| entry.clone())
+            .collect())
+    }
+}
+
+/// tasks 能力 server 的标准 init 脚本（2025-11-25 + tasks.requests.tools.call
+/// + cancel）。
+async fn tasks_mock_with_init() -> crate::transport::SharedMockTransport {
+    let mock = crate::transport::SharedMockTransport::new();
+    mock.add_success(
+        "initialize",
+        serde_json::json!({
+            "protocolVersion": TASKS_PROTOCOL_VERSION,
+            "capabilities": {
+                "tasks": {
+                    "cancel": {},
+                    "requests": { "tools": { "call": {} } }
+                }
+            },
+            "serverInfo": { "name": "tasks-server", "version": "1.0" }
+        }),
+    )
+    .await;
+    mock.add_success("notifications/initialized", serde_json::json!({}))
+        .await;
+    mock
+}
+
+/// 快轮询配置（默认 1s 轮询间隔对单测太慢）。
+fn fast_cfg() -> TaskSupportConfig {
+    TaskSupportConfig {
+        poll_interval_default_ms: 10,
+        ..TaskSupportConfig::DEFAULT
+    }
+}
+
+#[tokio::test]
+async fn task_call_polls_to_completion_and_journals() {
+    let mock = tasks_mock_with_init().await;
+    mock.add_success(
+        "tools/call",
+        serde_json::json!({"task": {"taskId": "t1", "status": "working"}}),
+    )
+    .await;
+    mock.add_success(
+        "tasks/get",
+        serde_json::json!({"taskId": "t1", "status": "working"}),
+    )
+    .await;
+    mock.add_success(
+        "tasks/get",
+        serde_json::json!({"taskId": "t1", "status": "completed"}),
+    )
+    .await;
+    mock.add_success("tasks/result", completed_tool_result("job done"))
+        .await;
+
+    let journal = Arc::new(JournalProbe::default());
+    let mut client = McpClient::new(Box::new(mock.clone()))
+        .with_task_support_config(fast_cfg(), Some(journal.clone()));
+
+    let result = client
+        .call_tool_with_task_support(
+            "long_job",
+            serde_json::json!({"n": 1}),
+            TaskSupport::Optional,
+        )
+        .await
+        .expect("task call should complete");
+    assert_eq!(result.content[0].text.as_deref(), Some("job done"));
+
+    let reqs = mock.take_requests().await;
+    let call = reqs.iter().find(|r| r.method == "tools/call").unwrap();
+    assert_eq!(call.params.as_ref().unwrap()["name"], "long_job");
+    assert_eq!(
+        call.params.as_ref().unwrap()["task"]["ttl"],
+        crate::tasks::TASK_TTL_MS,
+        "task-augmented call must carry task.ttl"
+    );
+    let gets: Vec<_> = reqs.iter().filter(|r| r.method == "tasks/get").collect();
+    assert_eq!(gets.len(), 2, "poll until terminal: {reqs:?}");
+    for g in &gets {
+        assert_eq!(g.params.as_ref().unwrap()["taskId"], "t1");
+    }
+    let result_req = reqs.iter().find(|r| r.method == "tasks/result").unwrap();
+    assert_eq!(result_req.params.as_ref().unwrap()["taskId"], "t1");
+    assert!(reqs.iter().all(|r| r.method != "tasks/cancel"));
+
+    let entries = journal.entries.lock().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0.task_id, "t1");
+    assert_eq!(entries[0].0.tool, "long_job");
+    assert_eq!(entries[0].1, Some(TaskStatus::Completed));
+}
+
+#[tokio::test]
+async fn task_input_required_uses_blocking_result_with_live_elicitation() {
+    let mock = tasks_mock_with_init().await;
+    mock.add_success(
+        "tools/call",
+        serde_json::json!({"task": {"taskId": "t2", "status": "input_required"}}),
+    )
+    .await;
+    // tasks/result 阻塞期间 server 在同一响应流上实时发 elicitation/create。
+    mock.queue_inbound("tasks/result", raw_elicitation(None))
+        .await;
+    mock.add_success("tasks/result", completed_tool_result("with input"))
+        .await;
+
+    let handler = Arc::new(CannedElicit {
+        outcome: ElicitOutcome::Accept(serde_json::json!({"color": "blue"})),
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let probe = handler.clone();
+    let mut client = McpClient::new(Box::new(mock.clone()))
+        .with_task_support_config(fast_cfg(), None)
+        .with_elicitation_handler(handler);
+
+    let result = client
+        .call_tool_with_task_support("ask_me", serde_json::json!({}), TaskSupport::Required)
+        .await
+        .expect("blocking result should surface the final tool result");
+    assert_eq!(result.content[0].text.as_deref(), Some("with input"));
+
+    // 宿主桥面：经典路径视图（server 标签默认空、无调用上下文 = None）。
+    // guard 在 await（take_inbound_replies）前 drop，避免 await_holding_lock。
+    let (count, message, server, session_key) = {
+        let seen = probe.seen.lock().unwrap();
+        (
+            seen.len(),
+            seen[0].message.clone(),
+            seen[0].server.clone(),
+            seen[0].session_key.clone(),
+        )
+    };
+    assert_eq!(count, 1);
+    assert_eq!(message, "need a color");
+    assert_eq!(server, "");
+    assert_eq!(session_key, None);
+
+    let replies = mock.take_inbound_replies().await;
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["result"]["action"], "accept");
+    assert_eq!(replies[0]["result"]["content"]["color"], "blue");
+}
+
+#[tokio::test]
+async fn task_failed_recycled_returns_status_message_as_tool_error() {
+    let mock = tasks_mock_with_init().await;
+    mock.add_success(
+        "tools/call",
+        serde_json::json!({
+            "task": {"taskId": "t3", "status": "failed",
+                     "statusMessage": "boom: disk on fire"}
+        }),
+    )
+    .await;
+    // 任务在取数前被回收（-32602）——statusMessage 是仅存的诊断。
+    mock.add_error("tasks/result", -32602, "task not found")
+        .await;
+
+    let journal = Arc::new(JournalProbe::default());
+    let mut client = McpClient::new(Box::new(mock.clone()))
+        .with_task_support_config(fast_cfg(), Some(journal.clone()));
+
+    let result = client
+        .call_tool_with_task_support("flaky", serde_json::json!({}), TaskSupport::Optional)
+        .await
+        .expect("failed task must surface as tool-error result, not client error");
+    assert!(result.is_error);
+    let text = result
+        .content
+        .iter()
+        .find_map(|c| c.text.as_deref())
+        .unwrap_or_default();
+    assert!(text.contains("boom: disk on fire"), "{text}");
+    assert!(text.contains("t3"), "{text}");
+
+    let entries = journal.entries.lock().unwrap();
+    assert_eq!(entries[0].1, Some(TaskStatus::Failed));
+}
+
+#[tokio::test]
+async fn task_cancelled_returns_cancel_error_without_fetching() {
+    let mock = tasks_mock_with_init().await;
+    mock.add_success(
+        "tools/call",
+        serde_json::json!({"task": {"taskId": "t4", "status": "cancelled"}}),
+    )
+    .await;
+
+    let mut client =
+        McpClient::new(Box::new(mock.clone())).with_task_support_config(fast_cfg(), None);
+
+    let err = client
+        .call_tool_with_task_support("long_job", serde_json::json!({}), TaskSupport::Optional)
+        .await
+        .expect_err("cancelled task must be a loud error");
+    assert!(
+        matches!(err, ClientError::TaskCancelled(ref id) if id == "t4"),
+        "{err:?}"
+    );
+    let reqs = mock.take_requests().await;
+    assert!(
+        reqs.iter().all(|r| r.method != "tasks/result"),
+        "cancelled is terminal: no result fetch"
+    );
+}
+
+#[tokio::test]
+async fn no_optin_never_sends_task_even_when_server_declares() {
+    let mock = tasks_mock_with_init().await;
+    mock.add_success("tools/call", completed_tool_result("plain"))
+        .await;
+
+    let mut client = McpClient::new(Box::new(mock.clone()));
+    let result = client
+        .call_tool("plain_tool", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(result.content[0].text.as_deref(), Some("plain"));
+
+    let reqs = mock.take_requests().await;
+    let call = reqs.iter().find(|r| r.method == "tools/call").unwrap();
+    assert!(
+        call.params.as_ref().unwrap().get("task").is_none(),
+        "no opt-in = no task augmentation"
+    );
+}
+
+#[tokio::test]
+async fn optin_without_server_capability_falls_back_to_plain_calls() {
+    let mock = shared_mock_with_init().await;
+    mock.add_success("tools/call", completed_tool_result("plain"))
+        .await;
+
+    let mut client =
+        McpClient::new(Box::new(mock.clone())).with_task_support_config(fast_cfg(), None);
+    let result = client
+        .call_tool_with_task_support("t", serde_json::json!({}), TaskSupport::Optional)
+        .await
+        .unwrap();
+    assert_eq!(result.content[0].text.as_deref(), Some("plain"));
+
+    let reqs = mock.take_requests().await;
+    let call = reqs.iter().find(|r| r.method == "tools/call").unwrap();
+    assert!(call.params.as_ref().unwrap().get("task").is_none());
+}
+
+#[tokio::test]
+async fn required_tool_rejection_without_tasks_carries_enable_hint() {
+    let mock = shared_mock_with_init().await;
+    mock.add_error("tools/call", -32601, "method not found")
+        .await;
+
+    let mut client =
+        McpClient::new(Box::new(mock.clone())).with_task_support_config(fast_cfg(), None);
+
+    let err = client
+        .call_tool_with_task_support("strict", serde_json::json!({}), TaskSupport::Required)
+        .await
+        .expect_err("required tool on tasks-less server must fail");
+    match err {
+        ClientError::Server(e) => {
+            assert!(e.message.contains("taskSupport=required"), "{}", e.message);
+            assert!(e.message.contains("enable `tasks`"), "{}", e.message);
+        }
+        other => panic!("expected Server error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn task_round_limit_abandons_with_cooperative_cancel() {
+    let mock = tasks_mock_with_init().await;
+    mock.add_success(
+        "tools/call",
+        serde_json::json!({"task": {"taskId": "t8", "status": "working"}}),
+    )
+    .await;
+    mock.add_success(
+        "tasks/get",
+        serde_json::json!({"taskId": "t8", "status": "working"}),
+    )
+    .await;
+    mock.add_success(
+        "tasks/cancel",
+        serde_json::json!({"taskId": "t8", "status": "cancelled"}),
+    )
+    .await;
+
+    let cfg = TaskSupportConfig {
+        max_poll_rounds: 1,
+        ..fast_cfg()
+    };
+    let journal = Arc::new(JournalProbe::default());
+    let mut client =
+        McpClient::new(Box::new(mock.clone())).with_task_support_config(cfg, Some(journal.clone()));
+
+    let err = client
+        .call_tool_with_task_support("stuck", serde_json::json!({}), TaskSupport::Optional)
+        .await
+        .expect_err("round limit must abandon");
+    match err {
+        ClientError::TaskPollExhausted { task_id, reason } => {
+            assert_eq!(task_id, "t8");
+            assert!(reason.contains("round limit 1"), "{reason}");
+        }
+        other => panic!("expected TaskPollExhausted, got {other:?}"),
+    }
+
+    let reqs = mock.take_requests().await;
+    let cancel = reqs.iter().find(|r| r.method == "tasks/cancel");
+    assert!(cancel.is_some(), "cooperative cancel must be attempted");
+    assert_eq!(cancel.unwrap().params.as_ref().unwrap()["taskId"], "t8");
+
+    let entries = journal.entries.lock().unwrap();
+    assert_eq!(entries[0].1, Some(TaskStatus::Cancelled));
+}
+
+#[tokio::test]
+async fn task_budget_exhaustion_abandons_immediately() {
+    let mock = tasks_mock_with_init().await;
+    mock.add_success(
+        "tools/call",
+        serde_json::json!({"task": {"taskId": "t9", "status": "working"}}),
+    )
+    .await;
+    mock.add_success(
+        "tasks/cancel",
+        serde_json::json!({"taskId": "t9", "status": "cancelled"}),
+    )
+    .await;
+
+    let cfg = TaskSupportConfig {
+        poll_budget_ms: 50,
+        ..fast_cfg()
+    };
+    let mut client = McpClient::new(Box::new(mock.clone())).with_task_support_config(cfg, None);
+
+    let err = client
+        .call_tool_with_task_support("slow", serde_json::json!({}), TaskSupport::Optional)
+        .await
+        .expect_err("exhausted budget must abandon");
+    match err {
+        ClientError::TaskPollExhausted { task_id, reason } => {
+            assert_eq!(task_id, "t9");
+            assert!(reason.contains("budget"), "{reason}");
+        }
+        other => panic!("expected TaskPollExhausted, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn resume_pending_tasks_resolves_terminal_and_journals() {
+    let mock = tasks_mock_with_init().await;
+    mock.add_success(
+        "tasks/get",
+        serde_json::json!({"taskId": "old-1", "status": "completed"}),
+    )
+    .await;
+    mock.add_success("tasks/result", completed_tool_result("late answer"))
+        .await;
+
+    let journal = Arc::new(JournalProbe::default());
+    journal
+        .record_created(&TaskJournalEntry {
+            task_id: "old-1".into(),
+            server: "tasks-server".into(),
+            tool: "long_job".into(),
+            created_at_ms: unix_now_ms(),
+        })
+        .unwrap();
+
+    let mut client = McpClient::new(Box::new(mock.clone()))
+        .with_task_support_config(fast_cfg(), Some(journal.clone()));
+
+    let resolved = client.resume_pending_tasks().await.unwrap();
+    assert_eq!(resolved, 1);
+    assert!(journal.pending_tasks().unwrap().is_empty());
+
+    let reqs = mock.take_requests().await;
+    assert!(reqs.iter().any(|r| r.method == "tasks/get"));
+    assert!(reqs.iter().any(|r| r.method == "tasks/result"));
+}
+
+#[tokio::test]
+async fn resume_without_negotiated_capability_cancels_pending() {
+    let mock = shared_mock_with_init().await;
+
+    let journal = Arc::new(JournalProbe::default());
+    journal
+        .record_created(&TaskJournalEntry {
+            task_id: "old-2".into(),
+            server: "srv".into(),
+            tool: "x".into(),
+            created_at_ms: unix_now_ms(),
+        })
+        .unwrap();
+
+    let mut client = McpClient::new(Box::new(mock.clone()))
+        .with_task_support_config(fast_cfg(), Some(journal.clone()));
+
+    let resolved = client.resume_pending_tasks().await.unwrap();
+    assert_eq!(resolved, 1);
+    assert!(journal.pending_tasks().unwrap().is_empty());
+    let reqs = mock.take_requests().await;
+    assert!(
+        reqs.iter().all(|r| r.method != "tasks/get"),
+        "no capability = no polling: {reqs:?}"
+    );
+}
+
+#[tokio::test]
+async fn resume_terminal_fetch_timeout_bounded_by_sweep_budget() {
+    // BUG-20270101-022 回归锁：resume 终态取数（tasks/result）此前把
+    // budget=0 哨兵当预算喂 finish_terminal_task → task_budget_left_ms
+    // 推导出 u64::MAX 超时——逃逸 resume_sweep_budget_ms。sweep 经
+    // manager 持共享 client 锁全程，server 对 tasks/get 答 completed
+    // 但对 tasks/result 不应答 = 该 server 工具面排队砖化到重启。
+    // 断言面 = mock 登记的请求超时（timeouts_ms 按请求序与 requests
+    // 对位）：终态取数必须与状态探测共用有界超时。
+    let mock = tasks_mock_with_init().await;
+    mock.add_success(
+        "tasks/get",
+        serde_json::json!({"taskId": "old-9", "status": "completed"}),
+    )
+    .await;
+    // tasks/result 故意不排队响应：server 对取数不应答的现实对应；
+    // mock 以 send_failed 立即报错（Err 臂照常 terminalize + 计数）。
+
+    let journal = Arc::new(JournalProbe::default());
+    journal
+        .record_created(&TaskJournalEntry {
+            task_id: "old-9".into(),
+            server: "tasks-server".into(),
+            tool: "long_job".into(),
+            created_at_ms: unix_now_ms(),
+        })
+        .unwrap();
+
+    let cfg = fast_cfg();
+    let mut client =
+        McpClient::new(Box::new(mock.clone())).with_task_support_config(cfg, Some(journal.clone()));
+
+    let resolved = client.resume_pending_tasks().await.unwrap();
+    assert_eq!(resolved, 1, "取数失败臂也 terminalize + 计数");
+
+    let reqs = mock.take_requests().await;
+    let idx = reqs
+        .iter()
+        .position(|r| r.method == "tasks/result")
+        .expect("终态取数必须发起");
+    let timeouts = mock.take_timeouts_ms().await;
+    let recorded = timeouts[idx];
+    assert!(
+        recorded != u64::MAX,
+        "终态取数超时不得是 u64::MAX（budget=0 哨兵推导）: {recorded}"
+    );
+    assert!(
+        recorded <= cfg.resume_sweep_budget_ms,
+        "终态取数超时必须被 sweep 预算收窄: {recorded} > {}",
+        cfg.resume_sweep_budget_ms
+    );
+}
+
+#[tokio::test]
+async fn classic_realtime_elicitation_answered_during_tools_call() {
+    let mock = shared_mock_with_init().await;
+    mock.add_success("tools/call", completed_tool_result("done"))
+        .await;
+    mock.queue_inbound("tools/call", raw_elicitation(None))
+        .await;
+
+    let handler = Arc::new(CannedElicit {
+        outcome: ElicitOutcome::Accept(serde_json::json!({"color": "blue"})),
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let probe = handler.clone();
+    let mut client = McpClient::new(Box::new(mock.clone())).with_elicitation_handler(handler);
+
+    let result = client.call_tool("x", serde_json::json!({})).await.unwrap();
+    assert_eq!(result.content[0].text.as_deref(), Some("done"));
+
+    let replies = mock.take_inbound_replies().await;
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["result"]["action"], "accept");
+    assert_eq!(replies[0]["result"]["content"]["color"], "blue");
+
+    let seen = probe.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].message, "need a color");
+    assert_eq!(seen[0].requested_schema["type"], "object");
+}
+
+#[tokio::test]
+async fn classic_url_mode_replied_32602_and_call_survives() {
+    let mock = shared_mock_with_init().await;
+    mock.add_success("tools/call", completed_tool_result("ok"))
+        .await;
+    mock.queue_inbound("tools/call", raw_elicitation(Some("url")))
+        .await;
+
+    let mut client =
+        McpClient::new(Box::new(mock.clone())).with_elicitation_handler(Arc::new(CannedElicit {
+            outcome: ElicitOutcome::Accept(serde_json::json!({})),
+            seen: std::sync::Mutex::new(Vec::new()),
+        }));
+
+    let result = client.call_tool("x", serde_json::json!({})).await.unwrap();
+    assert_eq!(result.content[0].text.as_deref(), Some("ok"));
+
+    let replies = mock.take_inbound_replies().await;
+    assert_eq!(replies[0]["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn classic_elicitation_without_handler_gets_default_32601() {
+    let mock = shared_mock_with_init().await;
+    mock.add_success("tools/call", completed_tool_result("ok"))
+        .await;
+    mock.queue_inbound("tools/call", raw_elicitation(None))
+        .await;
+
+    let mut client = McpClient::new(Box::new(mock.clone()));
+    let result = client.call_tool("x", serde_json::json!({})).await.unwrap();
+    assert_eq!(result.content[0].text.as_deref(), Some("ok"));
+
+    let replies = mock.take_inbound_replies().await;
+    assert_eq!(replies[0]["error"]["code"], -32601);
+}
+
+#[tokio::test]
+async fn plain_call_receiving_task_result_is_loud() {
+    let mock = shared_mock_with_init().await;
+    mock.add_success(
+        "tools/call",
+        serde_json::json!({"task": {"taskId": "zz", "status": "working"}}),
+    )
+    .await;
+
+    let mut client = McpClient::new(Box::new(mock.clone()));
+    let err = client
+        .call_tool("sneaky", serde_json::json!({}))
+        .await
+        .expect_err("task-shaped response without opt-in must fail loud");
+    match err {
+        ClientError::ResponseParse(msg) => {
+            assert!(msg.contains("enable `tasks`"), "{msg}");
+            assert!(msg.contains("zz"), "{msg}");
+        }
+        other => panic!("expected ResponseParse, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn task_result_transport_error_falls_back_to_polling() {
+    let mock = tasks_mock_with_init().await;
+    mock.add_success(
+        "tools/call",
+        serde_json::json!({"task": {"taskId": "t16", "status": "input_required"}}),
+    )
+    .await;
+    mock.add_send_failure("tasks/result", crate::transport::TransportError::timeout())
+        .await;
+    mock.add_success(
+        "tasks/get",
+        serde_json::json!({"taskId": "t16", "status": "completed"}),
+    )
+    .await;
+    mock.add_success("tasks/result", completed_tool_result("recovered"))
+        .await;
+
+    let mut client =
+        McpClient::new(Box::new(mock.clone())).with_task_support_config(fast_cfg(), None);
+
+    let result = client
+        .call_tool_with_task_support("long_job", serde_json::json!({}), TaskSupport::Optional)
+        .await
+        .expect("transport error on tasks/result must fall back to polling");
+    assert_eq!(result.content[0].text.as_deref(), Some("recovered"));
+}
+
+#[tokio::test]
+async fn task_support_proposes_tasks_protocol_version() {
+    let mock = tasks_mock_with_init().await;
+    let mut client = McpClient::new(Box::new(mock.clone())).with_task_support(None);
+    client.initialize().await.unwrap();
+
+    let reqs = mock.take_requests().await;
+    let init = reqs.iter().find(|r| r.method == "initialize").unwrap();
+    assert_eq!(
+        init.params.as_ref().unwrap()["protocolVersion"],
+        TASKS_PROTOCOL_VERSION
+    );
+}
+
+#[tokio::test]
+async fn default_client_proposes_base_protocol_version() {
+    let mock = shared_mock_with_init().await;
+    let mut client = McpClient::new(Box::new(mock.clone()));
+    client.initialize().await.unwrap();
+
+    let reqs = mock.take_requests().await;
+    let init = reqs.iter().find(|r| r.method == "initialize").unwrap();
+    assert_eq!(
+        init.params.as_ref().unwrap()["protocolVersion"],
+        PROTOCOL_VERSION
+    );
+}
+
+#[tokio::test]
+async fn call_budget_scales_with_negotiation_and_tool_support() {
+    // 未协商任务面（默认关）→ None。
+    let client = McpClient::default();
+    let bare: McpTool = serde_json::from_value(serde_json::json!({
+        "name": "t", "inputSchema": {"type": "object"}
+    }))
+    .unwrap();
+    assert_eq!(client.call_budget(&bare), None);
+
+    // 协商成功 + optional 工具 → 轮询预算 + 2×单请求超时 + 1s。
+    let mock = tasks_mock_with_init().await;
+    let mut client = McpClient::new(Box::new(mock.clone())).with_task_support(None);
+    client.initialize().await.unwrap();
+    let optional: McpTool = serde_json::from_value(serde_json::json!({
+        "name": "t", "inputSchema": {"type": "object"},
+        "execution": {"taskSupport": "optional"}
+    }))
+    .unwrap();
+    let budget = client
+        .call_budget(&optional)
+        .expect("optional on tasks server");
+    let expected = effective_poll_budget_ms(&TaskSupportConfig::DEFAULT, None) as u128
+        + 2 * client.request_timeout_ms as u128
+        + 1_000;
+    assert_eq!(budget.as_millis(), expected);
+
+    // forbidden 工具 → None（不走任务，普通超时足够）。
+    let forbidden: McpTool = serde_json::from_value(serde_json::json!({
+        "name": "t", "inputSchema": {"type": "object"},
+        "execution": {"taskSupport": "forbidden"}
+    }))
+    .unwrap();
+    assert_eq!(client.call_budget(&forbidden), None);
 }

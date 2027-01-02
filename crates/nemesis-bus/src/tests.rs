@@ -1234,6 +1234,10 @@ async fn test_with_capacity_one_does_not_panic() {
 #[tokio::test]
 async fn test_with_capacity_overflow_drops_oldest() {
     // With capacity 2, publishing 4 messages should drop the oldest 2.
+    // 确定性重钉（BUG-20270102-008）：订阅先于发布、容量 2 灌 4 条——
+    // 首帧 recv 必报 Lagged(2)（最旧 2 条被覆盖），随后按序收到保留的
+    // msg2/msg3。此前 `is_ok() || is_err()` 恒真断言 + 「may」注释把
+    // 确定性语义写成非确定（同族先例 BUG-20261102-322 的零验证形态）。
     let bus = MessageBus::with_capacity(2);
     let mut rx = bus.subscribe_inbound();
 
@@ -1249,14 +1253,17 @@ async fn test_with_capacity_overflow_drops_oldest() {
         );
     }
 
-    // With broadcast capacity 2 and no recv yet, the oldest messages
-    // may have been overwritten. recv() should return messages but
-    // may start from a later one or return a RecvError::Lagged.
-    let result = rx.recv().await;
-    assert!(
-        result.is_ok() || result.is_err(),
-        "recv should complete without panic"
-    );
+    use tokio::sync::broadcast::error::RecvError;
+    match rx.recv().await {
+        Err(RecvError::Lagged(n)) => {
+            assert_eq!(n, 2, "容量 2 灌 4 条：首帧 recv 必报 Lagged(2)");
+        }
+        other => panic!("expected Lagged(2), got {other:?}"),
+    }
+    let m2 = rx.recv().await.expect("msg2 should arrive after lag");
+    assert_eq!(m2.content, "msg2");
+    let m3 = rx.recv().await.expect("msg3 should arrive after lag");
+    assert_eq!(m3.content, "msg3");
 }
 
 // =========================================================================
@@ -1458,14 +1465,20 @@ async fn test_broadcast_send_failure_with_active_but_slow_receiver() {
 
 #[tokio::test]
 async fn test_inbound_send_error_path_via_direct_sender() {
-    // Test the error path when using inbound_sender() directly
+    // 直接 sender 的错误路径确定性重钉（BUG-20270102-008）：broadcast
+    // send 仅在**零接收者**时返 Err（溢出走覆盖最旧，不失败）——旧形态
+    // 持活订阅者灌 10 条，send 恒成功，`is_ok() || is_err()` 恒真，
+    // 「Some sends may have failed」前提不成立。无订阅者直发形态由
+    // test_inbound_sender_no_receivers_returns_error 钉；本测试钉
+    // 「先订阅→drop→转 Err」生命周期态（覆盖溢出语义由
+    // test_with_capacity_overflow_drops_oldest 钉）。
     let bus = MessageBus::with_capacity(1);
     let sender = bus.inbound_sender();
-    let mut rx = bus.subscribe_inbound();
+    let rx = bus.subscribe_inbound();
+    drop(rx); // 接收者退场 → send 错误路径激活
 
-    // Overfill the buffer without receiving
-    for i in 0..10 {
-        let _ = sender.send(
+    for i in 0..3 {
+        let result = sender.send(
             InboundMessage::user_ingress(
                 "test".to_string(),
                 "u".to_string(),
@@ -1474,35 +1487,36 @@ async fn test_inbound_send_error_path_via_direct_sender() {
             )
             .with_session_key("t:c".to_string()),
         );
+        assert!(
+            result.is_err(),
+            "订阅者 drop 后直接 send 必返 Err（零接收者），第 {} 条",
+            i
+        );
     }
-
-    // Some sends may have failed - that's the error path we want to exercise
-    // Now try to receive
-    let result = rx.recv().await;
-    assert!(result.is_ok() || result.is_err());
 }
 
 #[tokio::test]
 async fn test_outbound_send_error_path_via_direct_sender() {
-    // Test the error path when using outbound_sender() directly
+    // 入站同型（BUG-20270102-008 确定性重钉）：先订阅→drop→send 必 Err。
     let bus = MessageBus::with_capacity(1);
     let sender = bus.outbound_sender();
-    let mut rx = bus.subscribe_outbound();
+    let rx = bus.subscribe_outbound();
+    drop(rx);
 
-    // Overfill the buffer without receiving
-    for i in 0..10 {
-        let _ = sender.send(OutboundMessage {
+    for i in 0..3 {
+        let result = sender.send(OutboundMessage {
             channel: "test".to_string(),
             chat_id: "c".to_string(),
             content: format!("direct_out{}", i),
             message_type: String::new(),
             meta: Default::default(),
         });
+        assert!(
+            result.is_err(),
+            "订阅者 drop 后直接 send 必返 Err（零接收者），第 {} 条",
+            i
+        );
     }
-
-    // Some sends may have failed
-    let result = rx.recv().await;
-    assert!(result.is_ok() || result.is_err());
 }
 
 #[tokio::test]

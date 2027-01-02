@@ -963,6 +963,13 @@ pub fn resolve_spill_dir_in_workspace(workspace: &Path) -> PathBuf {
     logs_dir_in_workspace(workspace).join("spill")
 }
 
+/// `<workspace>/logs/compaction` —— 压缩工件化档案目录（B3：压缩采纳时
+/// 被覆盖段工具结果原文按会话存档 + index.md 索引；摘要带目录指针，agent
+/// read_file/grep 回读原文）。同 spill：处于 restrict_to_workspace 范围内。
+pub fn resolve_compaction_archive_dir_in_workspace(workspace: &Path) -> PathBuf {
+    logs_dir_in_workspace(workspace).join("compaction")
+}
+
 // --- 状态/会话区 ---
 
 /// `<workspace>/sessions` —— LLM 上下文恢复用 session JSON。

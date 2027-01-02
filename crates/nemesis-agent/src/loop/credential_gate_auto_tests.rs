@@ -271,3 +271,236 @@ async fn both_switches_off_takes_card_path() {
     assert_eq!(recs[0].outcome, "approved");
     assert_eq!(recs[0].source, "user");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20270101-019 回归锁：凭据闸叙述面系统语义（013 横扫漏网臂）。
+// 系统裁决（denied_system——超时/清理常态结局）不得叙述成「用户未放行」；
+// 冷却窗不知前次来源，固定中性头稳定 turn_guard 签名。
+// ---------------------------------------------------------------------------
+
+/// 恒系统裁决假件（denied_system：超时/清理形态）。
+struct SystemDenyCardManager;
+
+impl nemesis_security::auditor::ApprovalManager for SystemDenyCardManager {
+    fn is_running(&self) -> bool {
+        true
+    }
+    fn request_approval_sync(
+        &self,
+        _request_id: &str,
+        _operation: &str,
+        _target: &str,
+        _risk_level: &str,
+        _reason: &str,
+        _timeout_secs: u64,
+    ) -> Result<nemesis_security::auditor::ApprovalVerdict, String> {
+        Ok(nemesis_security::auditor::ApprovalVerdict::denied_system(
+            "审批超时自动拒绝",
+        ))
+    }
+}
+
+/// 用户显式拒绝假件（带备注）。
+struct UserDenyCardManager;
+
+impl nemesis_security::auditor::ApprovalManager for UserDenyCardManager {
+    fn is_running(&self) -> bool {
+        true
+    }
+    fn request_approval_sync(
+        &self,
+        _request_id: &str,
+        _operation: &str,
+        _target: &str,
+        _risk_level: &str,
+        _reason: &str,
+        _timeout_secs: u64,
+    ) -> Result<nemesis_security::auditor::ApprovalVerdict, String> {
+        Ok(nemesis_security::auditor::ApprovalVerdict {
+            approved: false,
+            note: Some("先关外发".to_string()),
+            system: false,
+        })
+    }
+}
+
+/// 提取事件流中的工具结果文本（逐条，供逐臂断言）。
+fn tool_results(events: &[AgentEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::ToolResult(r) => Some(r.result.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 驱动凭据闸卡路径：无 config.vault.json（NoBindings）+ 开关全关；
+/// 审批裁决由 mgr 决定；返回逐条工具结果文本。
+async fn drive_cred_gate_round(
+    mgr: Arc<dyn nemesis_security::auditor::ApprovalManager>,
+    responses: Vec<LlmResponse>,
+    stats: Option<Arc<nemesis_security::credential_auto::CredentialAutoApproveState>>,
+) -> (Vec<String>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.json"), r#"{"agents": {}}"#).unwrap();
+
+    let plugin = gate_plugin();
+    plugin.auditor().set_approval_manager(mgr);
+
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut agent_loop = AgentLoop::new(
+        Box::new(MockLlmProvider::new(responses)),
+        auto_test_config(&["credtool"]),
+    );
+    agent_loop.register_tool(
+        "credtool".to_string(),
+        Box::new(CapturingCredTool {
+            captured: captured.clone(),
+        }),
+    );
+    agent_loop.set_security_plugin(plugin);
+    agent_loop.set_config_path(dir.path().join("config.json"));
+    if let Some(st) = stats {
+        agent_loop.set_credential_auto_approve(st);
+    }
+    let instance = AgentInstance::new(auto_test_config(&["credtool"]));
+    let context = RequestContext::new("web", "chat1", "user1", "session1");
+    let events = agent_loop.run(&instance, "go", &context).await;
+    (tool_results(&events), dir)
+}
+
+/// 系统裁决 → 叙述面按系统语义（AUTO-DENIED BY SYSTEM + 系统归因），
+/// 不得出现「用户未放行/USER REJECTED/用户备注」；统计 source=system。
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn credential_gate_system_denial_reports_system_semantics() {
+    let _g = VAULT_SLOT_LOCK.lock();
+    resolver_for("corp");
+    let stats = Arc::new(nemesis_security::credential_auto::CredentialAutoApproveState::new(false));
+
+    let (results, _dir) = drive_cred_gate_round(
+        Arc::new(SystemDenyCardManager),
+        vec![
+            tool_call_response("credtool", r#"{"credential":"vault:corp"}"#),
+            done_response(),
+        ],
+        Some(stats.clone()),
+    )
+    .await;
+    nemesis_config::clear_global_vault_resolver();
+
+    assert_eq!(results.len(), 1, "单次调用单条工具结果");
+    let out = &results[0];
+    assert!(
+        out.contains("CREDENTIAL USE — AUTO-DENIED BY SYSTEM"),
+        "系统裁决必须按系统语义回灌: {out}"
+    );
+    assert!(
+        out.contains("系统归因: 审批超时自动拒绝"),
+        "系统注记必须带「系统归因」标签: {out}"
+    );
+    assert!(
+        !out.contains("用户拒绝")
+            && !out.contains("USER REJECTED")
+            && !out.contains("用户备注")
+            && !out.contains("用户未放行"),
+        "系统裁决不得叙述成用户拒绝: {out}"
+    );
+    let recs = stats.records_snapshot();
+    assert_eq!(recs.len(), 1, "拒绝臂打点");
+    assert_eq!(recs[0].outcome, "denied");
+    assert_eq!(recs[0].source, "system", "系统裁决 source 必须是 system");
+}
+
+/// 用户显式拒绝 → 叙述面保持用户语义（USER REJECTED + 用户未放行 +
+/// 用户备注），不得出现系统叙述。
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn credential_gate_user_denial_reports_user_semantics() {
+    let _g = VAULT_SLOT_LOCK.lock();
+    resolver_for("corp");
+    let stats = Arc::new(nemesis_security::credential_auto::CredentialAutoApproveState::new(false));
+
+    let (results, _dir) = drive_cred_gate_round(
+        Arc::new(UserDenyCardManager),
+        vec![
+            tool_call_response("credtool", r#"{"credential":"vault:corp"}"#),
+            done_response(),
+        ],
+        Some(stats.clone()),
+    )
+    .await;
+    nemesis_config::clear_global_vault_resolver();
+
+    assert_eq!(results.len(), 1);
+    let out = &results[0];
+    assert!(
+        out.contains("CREDENTIAL USE — USER REJECTED"),
+        "用户拒绝保持用户语义: {out}"
+    );
+    assert!(out.contains("用户未放行"), "{out}");
+    assert!(
+        out.contains("用户备注: 先关外发"),
+        "用户备注必须带上: {out}"
+    );
+    assert!(
+        !out.contains("AUTO-DENIED BY SYSTEM") && !out.contains("系统归因"),
+        "用户拒绝不得叙述成系统裁决: {out}"
+    );
+    let recs = stats.records_snapshot();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].outcome, "denied");
+    assert_eq!(recs[0].source, "user");
+}
+
+/// 冷却臂（deny 不 release → 同键 600s 内第二次 try_acquire 失败）：
+/// 固定中性头 COOLDOWN DENIED——不得复用 USER REJECTED（冷却窗不知前次
+/// 裁决来源，超时进入的冷却窗不得伪称用户拒绝）；统计 cooldown 臂照常。
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn credential_gate_cooldown_denial_is_source_neutral() {
+    let _g = VAULT_SLOT_LOCK.lock();
+    resolver_for("corp");
+    let stats = Arc::new(nemesis_security::credential_auto::CredentialAutoApproveState::new(false));
+
+    let (results, _dir) = drive_cred_gate_round(
+        Arc::new(SystemDenyCardManager),
+        vec![
+            tool_call_response("credtool", r#"{"credential":"vault:corp"}"#),
+            tool_call_response("credtool", r#"{"credential":"vault:corp"}"#),
+            done_response(),
+        ],
+        Some(stats.clone()),
+    )
+    .await;
+    nemesis_config::clear_global_vault_resolver();
+
+    assert_eq!(results.len(), 2, "两次调用两条工具结果");
+    assert!(
+        results[0].contains("CREDENTIAL USE — AUTO-DENIED BY SYSTEM"),
+        "首卡系统裁决: {}",
+        results[0]
+    );
+    assert!(
+        results[1].contains("CREDENTIAL USE — COOLDOWN DENIED"),
+        "冷却臂必须走中性头: {}",
+        results[1]
+    );
+    assert!(
+        !results[1].contains("USER REJECTED") && !results[1].contains("用户未放行"),
+        "冷却臂不得伪称用户拒绝: {}",
+        results[1]
+    );
+    assert!(
+        !results[1].contains("AUTO-DENIED BY SYSTEM"),
+        "冷却臂也不得伪称系统归因（来源未知）: {}",
+        results[1]
+    );
+    let recs = stats.records_snapshot();
+    assert_eq!(recs.len(), 2, "拒绝 + 冷却两条记录");
+    assert_eq!(recs[0].outcome, "denied");
+    assert_eq!(recs[0].source, "system");
+    assert_eq!(recs[1].outcome, "cooldown");
+    assert_eq!(recs[1].source, "cooldown");
+}

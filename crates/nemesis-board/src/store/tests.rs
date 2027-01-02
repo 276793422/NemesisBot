@@ -7888,6 +7888,71 @@ fn r9_claim硬闸_放行形态四变体() {
     cleanup(&dir);
 }
 
+/// BUG-20270102-010：拼写变体经 parse_touch_paths 归一后判交。
+/// Windows：大小写 + 反斜杠变体必须拒绝（NTFS 大小写不敏感，变体同文件
+/// ——精确等值假阴性 = R-9 旁路）。
+#[cfg(windows)]
+#[test]
+fn r9_claim硬闸_拼写变体windows判交拒绝() {
+    let (store, dir) = temp_store("r9-claim-variant-win");
+    let parent = r9_touch_parent(&store);
+    let c1 = r9_touch_child(&store, parent.id, "V1", "Shared/Conflict.TXT");
+    let c2 = r9_touch_child(&store, parent.id, "V2", "shared\\conflict.txt");
+    store
+        .try_claim_dispatch("r9-v1", c1.id, "node-a", &admin())
+        .expect("claim c1");
+    let err = store
+        .try_claim_dispatch("r9-v2", c2.id, "node-b", &admin())
+        .expect_err("Windows 拼写变体归一后必须判交拒绝");
+    assert!(
+        err.starts_with(TOUCH_MUTEX_REFUSAL_PREFIX),
+        "拒绝必须带前缀：{err}"
+    );
+    cleanup(&dir);
+}
+
+/// BUG-20270102-010：Linux 上大小写变体是真实不同文件——必须放行
+/// （折叠会制造假冲突延后风暴；平台分叉语义钉死）。
+#[cfg(not(windows))]
+#[test]
+fn r9_claim硬闸_大小写变体linux真实不同文件放行() {
+    let (store, dir) = temp_store("r9-claim-variant-linux");
+    let parent = r9_touch_parent(&store);
+    let c1 = r9_touch_child(&store, parent.id, "V1", "Shared/Conflict.TXT");
+    let c2 = r9_touch_child(&store, parent.id, "V2", "shared/conflict.txt");
+    store
+        .try_claim_dispatch("r9-v1", c1.id, "node-a", &admin())
+        .expect("claim c1");
+    assert!(
+        store
+            .try_claim_dispatch("r9-v2", c2.id, "node-b", &admin())
+            .expect("claim c2")
+            .is_some(),
+        "Linux 大小写变体是不同文件必须放行"
+    );
+    cleanup(&dir);
+}
+
+/// BUG-20270102-010：分隔符/`./`前缀变体归一判交（两平台恒拦）。
+#[test]
+fn r9_claim硬闸_分隔符与前缀变体归一拒绝() {
+    let (store, dir) = temp_store("r9-claim-variant-sep");
+    let parent = r9_touch_parent(&store);
+    let c1 = r9_touch_child(&store, parent.id, "S1", "shared/conflict.txt");
+    let c2 = r9_touch_child(&store, parent.id, "S2", "./shared\\conflict.txt/");
+    store
+        .try_claim_dispatch("r9-s1", c1.id, "node-a", &admin())
+        .expect("claim c1");
+    let err = store
+        .try_claim_dispatch("r9-s2", c2.id, "node-b", &admin())
+        .expect_err("分隔符与 ./ 前缀变体归一后必须判交拒绝");
+    assert!(
+        err.starts_with(TOUCH_MUTEX_REFUSAL_PREFIX),
+        "拒绝必须带前缀：{err}"
+    );
+    cleanup(&dir);
+}
+
 /// in_review 子单 + 指定内容（缺省合法 TOUCH_DEFER 标记形态）的系统评论。
 fn r9_in_review_with_comment(store: &BoardStore, content: &str) -> crate::models::Issue {
     let parent = r9_touch_parent(store);

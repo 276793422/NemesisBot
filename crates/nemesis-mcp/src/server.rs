@@ -67,6 +67,7 @@ impl McpServer {
                     list_changed: Some(false),
                 }),
                 prompts: None,
+                tasks: None,
             },
             tools: HashMap::new(),
             handlers: HashMap::new(),

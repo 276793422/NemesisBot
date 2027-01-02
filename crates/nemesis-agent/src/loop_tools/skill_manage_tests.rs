@@ -481,11 +481,19 @@ async fn test_git_tool_non_git_dir() {
     let tmp = TempDir::new().unwrap();
     let tool = GitTool::new(tmp.path().to_string_lossy().to_string());
     let args = json_args(serde_json::json!({"action":"status"}));
-    // Non-git dir → git status fails.
+    // 确定性重钉（BUG-20270102-008）：非 git 目录 `git status` 退出 128，
+    // run_three_state 失败臂（success 旗标真相源，BUG-20261123-004）=
+    // 确定性 Err("git status failed: ...")，绝非 Ok。
     let result = tool.execute(&args, &ctx()).await;
-    // git status in non-repo either errors or returns "(no changes)" with stderr.
-    // Either way, should not panic.
-    assert!(result.is_ok() || result.is_err());
+    assert!(
+        result.is_err(),
+        "非 git 目录 status 必须确定性失败: {result:?}"
+    );
+    assert!(
+        result.as_ref().unwrap_err().contains("git status failed"),
+        "{}",
+        result.as_ref().unwrap_err()
+    );
 }
 
 #[tokio::test]

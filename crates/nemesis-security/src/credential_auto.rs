@@ -47,7 +47,8 @@ pub struct CredentialUseRecord {
     /// `out_of_domain`（出域硬拒）/ `channel_error`（审批通道故障）。
     pub outcome: &'static str,
     /// 来源：`credential_switch`（本开关）/ `approvals_dnd`（全局免打扰
-    /// 兜底）/ `user`（人工裁决）/ `domain`（域绑定）/ `cooldown`（冷却
+    /// 兜底）/ `user`（人工裁决）/ `system`（系统裁决：超时/清理，
+    /// BUG-20270101-019）/ `domain`（域绑定）/ `cooldown`（冷却
     /// 静默拒）/ `channel`（审批通道故障）。
     pub source: &'static str,
 }

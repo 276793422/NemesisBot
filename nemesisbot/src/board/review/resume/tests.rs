@@ -149,6 +149,143 @@ async fn resume_issue_missing_on_unknown_id() {
     assert_eq!(outcome, ResumeOutcome::Missing);
 }
 
+// ---------------------------------------------------------------------------
+// BUG-20270101-021 回归锁：requirement-dev 起草单「交付即完成」——机器
+// 初评中途被 estop 停车时单据已提前转 done，in_review 闸让位 = 停车条目
+// 被 release watcher 排干后无人接手（replay 只扫 in_review、flow.recover
+// 仅启动期），项目停在 pending_confirm 且无确认卡直至重启。补初评重入臂：
+// done + req_draft + 项目仍在 pending_confirm → 重入交付处理器（outcome=
+// Launched，异步落 PlanConfirm 卡）；人工闸已动仍让位。
+// ---------------------------------------------------------------------------
+
+/// 造一张 done 的 req_draft 起草单（backlog → in_progress → in_review →
+/// done，镜像生产交付链的合法转移序列）。
+fn draft_done_with_origin(deps: &BoardReviewDeps, pid: i64) -> nemesis_board::Issue {
+    use nemesis_board::models::TaskOrigin;
+    let system = Actor::system("board");
+    let issue = deps
+        .store
+        .create_issue(NewIssue {
+            title: "方案起草子单".to_string(),
+            description: String::new(),
+            priority: 2,
+            creator: system.clone(),
+            project_id: Some(pid),
+            origin: Some(TaskOrigin {
+                origin_type: nemesis_board::REQ_DRAFT_ORIGIN_TYPE.to_string(),
+                origin_id: format!("project:{pid}:round:1"),
+                origin_meta: Default::default(),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    for st in [
+        IssueStatus::InProgress,
+        IssueStatus::InReview,
+        IssueStatus::Done,
+    ] {
+        deps.store.transition_issue(issue.id, st, &system).unwrap();
+    }
+    deps.store.get_issue(issue.id).unwrap()
+}
+
+/// 结构化交付正文（parse_draft_plan_doc 可解析的 JSON 围栏形态）。
+fn structured_delivery() -> String {
+    "方案设计起草完成。\n\n```json\n{\n  \"summary\": \"单模块方案\",\n  \"goals\": [\"目标A\"],\n  \"architecture\": \"纯脚本\",\n  \"modules\": [\"M1\"],\n  \"acceptance_criteria\": [\"AC1\"],\n  \"package_script\": null,\n  \"risks\": []\n}\n```"
+        .to_string()
+}
+
+#[tokio::test]
+async fn resume_done_draft_reenters_delivery_handler_when_pending_confirm() {
+    let deps = resume_deps("draft-redraft");
+    // requirement-dev 项目创建即 pending_confirm（store 初始状态分派）。
+    let pid = deps
+        .store
+        .create_project(
+            "初评停车恢复",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_REQUIREMENT_DEV,
+        )
+        .unwrap()
+        .id;
+    let draft = draft_done_with_origin(&deps, pid);
+    assert_eq!(draft.status, IssueStatus::Done);
+    deps.store
+        .add_comment(nemesis_board::models::NewComment {
+            issue_id: draft.id,
+            author: Actor::agent("arch-worker"),
+            content: structured_delivery(),
+            parent_id: None,
+            ctype: nemesis_board::models::CommentType::Comment,
+        })
+        .unwrap();
+
+    let outcome = request_resume(&deps, ResumeRequest::Issue { issue_id: draft.id });
+    assert_eq!(
+        outcome,
+        ResumeOutcome::Launched,
+        "done 起草单 + 项目 pending_confirm 必须重入交付处理器，不得让位死锁"
+    );
+
+    // 异步重入落卡：评审通道缺席 → 初评诚实降级 → PlanConfirm 卡挂载体
+    //（无步骤单夹具 = 落起草单自身）。
+    let mut card = false;
+    for _ in 0..100 {
+        if let Ok(tps) = deps.store.list_touchpoints_by_issue(draft.id)
+            && tps.iter().any(|tp| {
+                tp.kind == nemesis_board::models::TouchpointKind::PlanConfirm
+                    && tp.status == nemesis_board::models::TouchpointStatus::Pending
+            })
+        {
+            card = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        card,
+        "重入必须补挂 PlanConfirm 确认卡（初评故障诚实降级臂）"
+    );
+}
+
+#[tokio::test]
+async fn resume_done_draft_still_yields_when_human_gate_moved() {
+    let deps = resume_deps("draft-yield");
+    let pid = deps
+        .store
+        .create_project(
+            "初评停车让位",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_REQUIREMENT_DEV,
+        )
+        .unwrap()
+        .id;
+    let draft = draft_done_with_origin(&deps, pid);
+    // 人工闸已动：pending_confirm → active（合法转移）→ 恢复意图作废。
+    deps.store
+        .update_project(
+            pid,
+            &nemesis_board::ProjectPatch {
+                status: Some("active".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let outcome = request_resume(&deps, ResumeRequest::Issue { issue_id: draft.id });
+    assert_eq!(outcome, ResumeOutcome::StatusYielded, "人工闸已动必须让位");
+}
+
 #[tokio::test]
 async fn resume_parent_parks_with_parent_kind_then_launches_after_release() {
     let deps = resume_deps("parent-estop-release");

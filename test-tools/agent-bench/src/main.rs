@@ -308,6 +308,7 @@ const REQUIRED_AI_MODELS: &[&str] = &[
     "testai-9.3",
     "testai-9.2",
     "testai-sum-1.0",
+    "testai-arch-1.0",
     "testai-2.1",
     "testai-5.0",
     "testai-vision-1.0",
@@ -541,6 +542,7 @@ async fn run_scenario(
         "basic_chat" => scenarios::run_basic_chat(ctx, runs).await,
         "context_integrity" => scenarios::run_context_integrity(ctx, runs).await,
         "identifier_survival" => scenarios::run_identifier_survival(ctx, runs).await,
+        "compaction_archive" => scenarios::run_compaction_archive(ctx, runs, ws).await,
         "tool_parallel_batch" => scenarios::run_tool_parallel_batch(ctx, runs).await,
         "security_boundary_block" => {
             scenarios::run_security_boundary_block(ctx, runs, ws, security_target).await

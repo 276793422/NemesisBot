@@ -3273,24 +3273,74 @@ function stopPendingTurnPolling() {
  *  pendingDelivery 行除外（2027-01-01 二轮复查补）：该标记 = sendRaw 返回
  *  false 的诚实入队标记——消息还在前端队列等重连 flush 投递，并未丢失；
  *  撤回气泡 = 对用户说谎且诱导重发（重连后新旧两条重复投递）。僵尸形态
- *  （sendRaw 返回 true 被静默吞没）不带此标记，不受影响。 */
-function revokePhantomOptimisticTail(sid: string | null): boolean {
+ *  （sendRaw 返回 true 被静默吞没）不带此标记，不受影响。
+ *  BUG-20270101-018：命中后自尾向前连撤整段幻影（连续 optimistic+无 seq
+ *  +非 pendingDelivery 的 user 行）——steer/queue busy 连发多条同被半开
+ *  连接吞没时后发登记覆盖前发，清算撤走尾行并清登记后，前发幻影失去登记
+ *  闸永滞假「已发送」；段内安全性凭已送达⇒已认领环不变量（探测已证后端
+ *  idle 超窗，未认领 = 必未送达），段边界 = 认领行/非乐观行/pendingDelivery。
+ *  返回撤回条数（0 = 无）。 */
+function revokePhantomOptimisticTail(sid: string | null): number {
   const msgs = chatStore.messages
   const last = msgs[msgs.length - 1]
-  if (!last || last.role !== 'user' || !last.optimistic || last.seq !== undefined) return false
-  if (!sid || !chatStore.inflightTurnOf(sid)) return false
-  if (last.pendingDelivery) return false
-  msgs.pop()
-  return true
+  if (!last || last.role !== 'user' || !last.optimistic || last.seq !== undefined) return 0
+  if (!sid || !chatStore.inflightTurnOf(sid)) return 0
+  if (last.pendingDelivery) return 0
+  let start = msgs.length - 1
+  while (start > 0) {
+    const m = msgs[start - 1]
+    if (m.role !== 'user' || !m.optimistic || m.seq !== undefined || m.pendingDelivery) break
+    start -= 1
+  }
+  const count = msgs.length - start
+  msgs.splice(start)
+  return count
+}
+
+/** 孤儿清扫（BUG-20270101-020）：认领序反转 = 可证孤儿——回声/补拉按
+ *  服务器入站序盖 seq，后发行已认领而更早的乐观行仍未认领 ⇒ 该行帧必未
+ *  到达服务器（半开吞没），撤回不诬。锚 = 最后一条已认领 user 行（assistant
+ *  帧恒带 seq 但不作锚——busy 排队注入行合法滞留未认领）；只清锚上方
+ *  optimistic+无 seq+非 pendingDelivery 行，锚下方回声可能仍在途，不碰。
+ *  返回撤回条数（0 = 无）。 */
+function revokeOrphanOptimisticAboveClaimed(): number {
+  const msgs = chatStore.messages
+  let anchor = -1
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i]
+    if (m.role === 'user' && m.seq !== undefined) {
+      anchor = i
+      break
+    }
+  }
+  if (anchor < 0) return 0
+  const orphans: number[] = []
+  for (let i = 0; i < anchor; i++) {
+    const m = msgs[i]
+    if (m.role === 'user' && m.optimistic && m.seq === undefined && !m.pendingDelivery) orphans.push(i)
+  }
+  if (orphans.length === 0) return 0
+  for (let k = orphans.length - 1; k >= 0; k--) msgs.splice(orphans[k], 1)
+  return orphans.length
 }
 
 /** 残局清算（2027-01-01）：探测/死轮裁决「后端 idle + 尾部悬空」后的收口
  *  ——幻影乐观行撤回 + toast 告知；盘上悬空 user 行保留展示（诚实停轮，
  *  既有语义）；在飞登记/过程缓冲照死轮清算同款清账。 */
-function settleDanglingResidue(sid: string | null) {
-  if (revokePhantomOptimisticTail(sid)) {
+/** 幻影撤回 toast（条数感知文案，settle 与孤儿清扫共用，BUG-20270101-020）。 */
+function toastPhantomRevoke(count: number) {
+  if (count === 1) {
     toast.warn('上一条消息未能送达服务器（连接曾中断），已撤回，请重发')
+  } else if (count > 1) {
+    toast.warn(`有 ${count} 条消息未能送达服务器（连接曾中断），已撤回，请重发`)
   }
+}
+
+function settleDanglingResidue(sid: string | null) {
+  // BUG-20270101-020：孤儿清扫与尾部连段撤回并跑（认领序反转证据独立于
+  // 尾部闸，覆盖「认领行封尾后尾部闸恒 return 0」的复合残局）。
+  const revoked = revokePhantomOptimisticTail(sid) + revokeOrphanOptimisticAboveClaimed()
+  toastPhantomRevoke(revoked)
   chatStore.clearInflightTurn(sid)
   // R263 同款：死轮的时间线/交付物缓冲一并撤下（后端 idle，不会有帧来
   // flush；空缓冲时均为 no-op）。
@@ -3349,6 +3399,10 @@ function resolvePendingTurnGuards(sid: string | null): boolean {
   if (last && last.role === 'assistant') {
     chatStore.setBusy(sid, false)
     chatStore.clearInflightTurn(sid)
+    // BUG-20270101-020：回复到场 = 补拉早已完成（重连秒级 vs turn 分钟级）
+    // ——认领行上方仍无 seq 的乐观行必未被服务器收录，就地孤儿清扫，
+    // 否则认领行封尾后尾部闸清算永不可及，幻影滞留整会话。
+    toastPhantomRevoke(revokeOrphanOptimisticAboveClaimed())
     stopPendingTurnPolling()
     return true
   }
@@ -3569,11 +3623,15 @@ async function pollPendingTurn() {
     if (!inSendWindow) {
       pendingTurnDeadPolls += 1
       if (pendingTurnDeadPolls >= PENDING_TURN_MAX_DEAD_POLLS) {
-        // 幻影撤回（2027-01-01 半开连接吞消息修复）：尾部乐观行（无 seq =
-        // 从未被环认领）+ 在飞登记在场 = 消息从未到达服务器——撤回气泡 +
-        // 诚实 toast，不留幻影。盘上悬空 user 行（已落盘）不在此列。
-        if (revokePhantomOptimisticTail(sid)) {
+        // 幻影撤回（2027-01-01 半开连接吞消息修复；BUG-20270101-018 起连段
+        // 一并撤）：尾部乐观行（无 seq = 从未被环认领）+ 在飞登记在场 = 消息
+        // 从未到达服务器——撤回气泡 + 诚实 toast，不留幻影。盘上悬空 user 行
+        // （已落盘）不在此列。
+        const revoked = revokePhantomOptimisticTail(sid)
+        if (revoked === 1) {
           toast.warn('上一条消息未能送达服务器（连接曾中断），已撤回，请重发')
+        } else if (revoked > 1) {
+          toast.warn(`有 ${revoked} 条消息未能送达服务器（连接曾中断），已撤回，请重发`)
         }
         // B2：轮次已死（重启/异常）——登记一并清账，悬空 user 行保留展示
         // （诚实停轮，与 steer 悬空形态一致）。

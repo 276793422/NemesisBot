@@ -1835,6 +1835,32 @@ fn oversized_skill_md_scan_and_load_are_capped_with_marker() {
 }
 
 #[test]
+fn static_scan_oversize_frontmatter_falls_back_to_dir_name_proving_cap() {
+    // BUG-20270102-002 回归钉：静态扫描面（scan_directory →
+    // scan_single_skill_static）封顶。frontmatter 本体超帽时截尾丢闭包
+    // `---` → frontmatter 解析落空 → name 回落目录名。修复前裸
+    // read_to_string 会把完整 frontmatter 读回、name=frontmatter 值
+    // （"Fat Skill"）——本断言帽前红、帽后绿。
+    // 与上一测试互补：那则钉「正文超帽元数据不受影响」，本则钉「超帽
+    // 读回确实被截」——frontmatter 在头部的正常超帽文件两形态观测量
+    // 相同，只有 frontmatter 本体超帽才能区分封顶与否。
+    let dir = test_tempdir();
+    let skills_root = dir.path().join("skills");
+    let skill_dir = skills_root.join("fat-frontmatter");
+    fs::create_dir_all(&skill_dir).unwrap();
+    let mut md = String::from("---\nname: Fat Skill\ndescription: \"");
+    md.push_str(&"y".repeat(1024 * 1024 + 4096));
+    md.push_str("\"\n---\n\n# body\n");
+    fs::write(skill_dir.join("SKILL.md"), &md).unwrap();
+
+    let skills = SkillsLoader::scan_directory(&skills_root).unwrap();
+    assert_eq!(skills.len(), 1);
+    // 封顶生效：闭包 `---` 被截掉，frontmatter 解析落空 → 目录名回落。
+    assert_eq!(skills[0].name, "fat-frontmatter");
+    assert_eq!(skills[0].description, "");
+}
+
+#[test]
 fn normal_size_skill_md_load_is_uncapped_passthrough() {
     // 帽内文件逐字节不变（截断逻辑不误伤正常技能）。
     let dir = test_tempdir();

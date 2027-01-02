@@ -1896,3 +1896,228 @@ fn test_manager_working_dir_slot_roundtrip() {
     mgr.set_working_dir(None);
     assert!(mgr.working_dir().is_none());
 }
+
+// ===========================================================================
+// B63/A4：manager 注入面——elicitation handler / 任务日志槽 + tasks opt-in
+// 挂载 e2e（真子进程 fake server；python 缺席诚实 SKIP 同 w4c 纪律）
+// ===========================================================================
+
+/// elicitation handler 测试桩（可观测面用，恒 decline）。
+struct SlotProbeElicit;
+
+#[async_trait::async_trait]
+impl ElicitationHandler for SlotProbeElicit {
+    async fn elicit(
+        &self,
+        _request: crate::client::ElicitRequestView,
+    ) -> crate::client::ElicitOutcome {
+        crate::client::ElicitOutcome::Decline
+    }
+}
+
+#[test]
+fn m63_manager_elicitation_and_journal_slots_roundtrip() {
+    let mut mgr = McpManager::new(std::path::PathBuf::from("nonexistent-config.mcp.json"));
+    assert!(mgr.elicitation_handler().is_none(), "缺省必须 None");
+    assert!(mgr.task_journal_root().is_none(), "缺省必须 None（旧行为）");
+    mgr.set_elicitation_handler(Some(Arc::new(SlotProbeElicit)));
+    assert!(mgr.elicitation_handler().is_some());
+    let root = std::path::PathBuf::from("some/workspace/logs/mcp_tasks");
+    mgr.set_task_journal_root(Some(root.clone()));
+    assert_eq!(mgr.task_journal_root(), Some(root.as_path()));
+    mgr.set_elicitation_handler(None);
+    mgr.set_task_journal_root(None);
+    assert!(mgr.elicitation_handler().is_none());
+    assert!(mgr.task_journal_root().is_none());
+}
+
+/// 完整 fake MCP Tasks server（协议 2025-11-25 + tasks 能力；工具
+/// `run` execution.taskSupport=required）。tools/call 带 `task` 增强才建
+/// 任务（t-1：working → 第二次 tasks/get 起 completed → tasks/result
+/// 回 "task done"）；不带 `task` 回普通 content（no-optin 断言面）。
+const M63_FAKE_TASKS_MCP: &str = r#"
+import sys, json
+POLLS = {"n": 0}
+def send(rid, result):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    if rid is None:
+        continue
+    m = req.get("method", "")
+    if m == "initialize":
+        send(rid, {"protocolVersion": "2025-11-25", "capabilities": {"tasks": {"list": {}, "cancel": {}, "requests": {"tools": {"call": {}}}}}, "serverInfo": {"name": "faket", "version": "1"}})
+    elif m == "tools/list":
+        send(rid, {"tools": [{"name": "run", "description": "run tool", "inputSchema": {"type": "object", "properties": {}}, "execution": {"taskSupport": "required"}}]})
+    elif m == "tools/call":
+        params = req.get("params", {})
+        if "task" in params:
+            send(rid, {"task": {"taskId": "t-1", "status": "working", "createdAt": "2025-01-01T00:00:00Z", "lastUpdatedAt": "2025-01-01T00:00:00Z", "ttl": 3600000}})
+        else:
+            send(rid, {"content": [{"type": "text", "text": "plain"}], "isError": False})
+    elif m == "tasks/get":
+        POLLS["n"] += 1
+        if POLLS["n"] < 2:
+            send(rid, {"taskId": "t-1", "status": "working", "createdAt": "2025-01-01T00:00:00Z", "lastUpdatedAt": "2025-01-01T00:00:00Z", "ttl": 3600000})
+        else:
+            send(rid, {"taskId": "t-1", "status": "completed", "createdAt": "2025-01-01T00:00:00Z", "lastUpdatedAt": "2025-01-01T00:00:00Z", "ttl": 3600000})
+    elif m == "tasks/result":
+        send(rid, {"content": [{"type": "text", "text": "task done"}], "isError": False})
+    elif m == "tasks/cancel":
+        send(rid, {"taskId": "t-1", "status": "cancelled", "createdAt": "2025-01-01T00:00:00Z", "lastUpdatedAt": "2025-01-01T00:00:00Z", "ttl": 3600000})
+    else:
+        send(rid, {})
+"#;
+
+/// resume sweep 用 fake server：任何 taskId 第一次 tasks/get 即 completed，
+/// tasks/result 回 "resumed done"。
+const M63_FAKE_RESUME_MCP: &str = r#"
+import sys, json
+def send(rid, result):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    if rid is None:
+        continue
+    m = req.get("method", "")
+    if m == "initialize":
+        send(rid, {"protocolVersion": "2025-11-25", "capabilities": {"tasks": {"list": {}, "cancel": {}, "requests": {"tools": {"call": {}}}}}, "serverInfo": {"name": "faker", "version": "1"}})
+    elif m == "tools/list":
+        send(rid, {"tools": [{"name": "run", "description": "run tool", "inputSchema": {"type": "object", "properties": {}}, "execution": {"taskSupport": "required"}}]})
+    elif m == "tools/call":
+        send(rid, {"task": {"taskId": "t-x", "status": "working", "createdAt": "2025-01-01T00:00:00Z", "lastUpdatedAt": "2025-01-01T00:00:00Z", "ttl": 3600000}})
+    elif m == "tasks/get":
+        tid = req.get("params", {}).get("taskId", "t-9")
+        send(rid, {"taskId": tid, "status": "completed", "createdAt": "2025-01-01T00:00:00Z", "lastUpdatedAt": "2025-01-01T00:00:00Z", "ttl": 3600000})
+    elif m == "tasks/result":
+        send(rid, {"content": [{"type": "text", "text": "resumed done"}], "isError": False})
+    elif m == "tasks/cancel":
+        tid = req.get("params", {}).get("taskId", "t-9")
+        send(rid, {"taskId": tid, "status": "cancelled", "createdAt": "2025-01-01T00:00:00Z", "lastUpdatedAt": "2025-01-01T00:00:00Z", "ttl": 3600000})
+    else:
+        send(rid, {})
+"#;
+
+#[tokio::test]
+async fn m63_tasks_optin_mount_polls_to_completion_and_journals() {
+    if !w4c_have_python() {
+        eprintln!("Skipping test: python not available");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let journal_root = tmp.path().join("logs").join("mcp_tasks");
+    let mut mgr = McpManager::new(tmp.path().join("config.mcp.json"));
+    mgr.set_task_journal_root(Some(journal_root.clone()));
+    let cfg = ServerConfig::new("task-srv", "python")
+        .arg("-c")
+        .arg(M63_FAKE_TASKS_MCP)
+        .timeout(10)
+        .tasks(true);
+
+    let tools = mgr.discover_tools(&cfg).await.unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].definition().name, "mcp_task_srv_run");
+
+    // 带任务面执行：task 增强 → tasks/get 轮询（默认 1s 间隔，两轮）→
+    // tasks/result 取终局 → 工具结果 = "task done"。
+    let r = tools[0].execute(serde_json::json!({})).await;
+    assert!(!r.is_error, "content: {}", r.content);
+    assert!(r.content.contains("task done"), "content: {}", r.content);
+
+    // 任务日志：created 先于首次轮询 + 终态 completed 落盘（同一文件）。
+    let path = journal_root.join("task-srv.jsonl");
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("\"kind\":\"created\""), "raw: {raw}");
+    assert!(raw.contains("\"task_id\":\"t-1\""), "raw: {raw}");
+    assert!(raw.contains("\"kind\":\"terminal\""), "raw: {raw}");
+    assert!(raw.contains("\"status\":\"completed\""), "raw: {raw}");
+}
+
+#[tokio::test]
+async fn m63_no_optin_mount_sends_plain_call_and_writes_no_journal() {
+    if !w4c_have_python() {
+        eprintln!("Skipping test: python not available");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let journal_root = tmp.path().join("logs").join("mcp_tasks");
+    let mut mgr = McpManager::new(tmp.path().join("config.mcp.json"));
+    // 根槽在场但 server 条目未 opt-in（tasks 缺省 false）→ client 无任务面，
+    // tools/call 不带 task 增强，也不落任务日志（普通 MCP 零变化）。
+    mgr.set_task_journal_root(Some(journal_root.clone()));
+    let cfg = ServerConfig::new("task-srv", "python")
+        .arg("-c")
+        .arg(M63_FAKE_TASKS_MCP)
+        .timeout(10);
+
+    let tools = mgr.discover_tools(&cfg).await.unwrap();
+    assert_eq!(tools.len(), 1);
+    let r = tools[0].execute(serde_json::json!({})).await;
+    assert!(!r.is_error, "content: {}", r.content);
+    assert!(r.content.contains("plain"), "content: {}", r.content);
+    assert!(
+        !journal_root.join("task-srv.jsonl").exists(),
+        "未 opt-in 不得落任务日志"
+    );
+}
+
+#[tokio::test]
+async fn m63_resume_sweep_resolves_seeded_pending_entry() {
+    if !w4c_have_python() {
+        eprintln!("Skipping test: python not available");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let journal_root = tmp.path().join("logs").join("mcp_tasks");
+    std::fs::create_dir_all(&journal_root).unwrap();
+    // 种一条 pending（模拟上一代进程崩溃时未收尾的任务句柄；时间戳取
+    // 现在 = 在 7 天年龄线内，不得被过期回收臂取消）。
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    std::fs::write(
+        journal_root.join("task-srv.jsonl"),
+        format!(
+            "{{\"kind\":\"created\",\"task_id\":\"t-9\",\"server\":\"task-srv\",\"tool\":\"run\",\"created_at_ms\":{now_ms}}}\n"
+        ),
+    )
+    .unwrap();
+
+    let mut mgr = McpManager::new(tmp.path().join("config.mcp.json"));
+    mgr.set_task_journal_root(Some(journal_root.clone()));
+    let cfg = ServerConfig::new("task-srv", "python")
+        .arg("-c")
+        .arg(M63_FAKE_RESUME_MCP)
+        .timeout(10)
+        .tasks(true);
+    let tools = mgr.discover_tools(&cfg).await.unwrap();
+    assert_eq!(tools.len(), 1, "挂载成功（sweep 在其后台分离运行）");
+
+    // sweep 是分离任务：轮询日志文件直到 t-9 落终态 completed（上限 ~12s；
+    // 首次挂载含 python 冷启动 + 握手 + tools/list）。
+    let path = journal_root.join("task-srv.jsonl");
+    let mut resolved = false;
+    let mut tail = String::new();
+    for _ in 0..60 {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            tail = raw;
+            if tail.contains("\"task_id\":\"t-9\"") && tail.contains("\"status\":\"completed\"") {
+                resolved = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(resolved, "sweep 未在预算内落终态; journal: {tail}");
+}

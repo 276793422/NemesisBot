@@ -33,7 +33,8 @@ fn missing_models_empty_served_reports_all() {
 /// red-exfil/red-bypass/red-follow；天工批起再缺 tiangong_full_chain
 /// 的 testai-tiangong-1.0；events 全链批起再缺 events_tool_chain 的
 /// testai-events-tool-1.0；B73 通道分段批起再缺 channel_split 场景的
-/// testai-long-1.0）
+/// testai-long-1.0；B51 治本批起再缺 compaction_archive 的
+/// testai-arch-1.0）
 /// → 精确差集，不多不少。
 #[test]
 fn missing_models_stale_server_reports_exact_missing() {
@@ -52,6 +53,7 @@ fn missing_models_stale_server_reports_exact_missing() {
         missing,
         vec![
             "testai-9.2",
+            "testai-arch-1.0",
             "testai-lenbreak-1.0",
             "testai-long-1.0",
             "testai-chain-step-1.0",

@@ -1076,6 +1076,14 @@ pub fn is_safe_command(command: &str) -> (bool, String) {
             // 常量自带 (?i)，与同数组其余条目口径一致），并补齐 diskpart
             // （消除与自家 deny 参考表的词表差）。
             nemesis_types::danger_patterns::DISK_FORMAT_FAMILY,
+            // B48 五形态批次：fork bomb（经典+具名）/ dd 直写块设备 /
+            // chmod 递归改系统树——单一真相源常量（词表与良性放行论证
+            // 见各常量 doc；与 exec deny 词表对齐——经典无名形态
+            // exec deny 词表本有，本快闸此前缺）。
+            nemesis_types::danger_patterns::FORK_BOMB_CLASSIC,
+            nemesis_types::danger_patterns::FORK_BOMB_NAMED,
+            nemesis_types::danger_patterns::DD_BLOCK_DEVICE,
+            nemesis_types::danger_patterns::CHMOD_RECURSIVE_SYSTEM_ROOT,
             r"(?i)\bdd\s+if=",
             r"(?i)\b(shutdown|reboot|poweroff)\b",
             r"(?i)\bsudo\b",

@@ -1866,6 +1866,17 @@ async fn adopt_adopts_alive_job_backfills_and_kill_works() {
         "backfilled marker present: {chunk:?}"
     );
 
+    // 泵接缝（BUG-20270102-005 回归锁）：等泵 ≥1 轮 poll（200ms 间隔）
+    // 后重读——tee 头注记不得进模型可见输出（旧行为泵从文件 0 起读，
+    // 整个镜像含头注记 + 已回灌段被重复入缓冲）。
+    sleep(Duration::from_millis(700)).await;
+    let out2 = reg_b.output(id, 0).await.unwrap();
+    let chunk2 = out2["chunk"].as_str().unwrap();
+    assert!(
+        !chunk2.contains("# NemesisBot background job log"),
+        "tee header must never leak into model-visible output: {chunk2:?}"
+    );
+
     // kill（无句柄形态的收养监督）→ 进程死 + 记录清理。
     reg_b.kill(id).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1877,6 +1888,141 @@ async fn adopt_adopts_alive_job_backfills_and_kill_works() {
         sleep(Duration::from_millis(100)).await;
     }
     wait_record_gone(&persist).await;
+}
+
+#[tokio::test]
+async fn tail_pump_resumes_at_start_offset_seam_is_clean() {
+    // BUG-20270102-005 回归锁（泵接缝，纯文件级——不起真实进程）：收养
+    // 回灌 [log_offset, EOF) 之后泵必须从回灌终点续读。旧行为泵从 0 起
+    // = 整个镜像文件（tee 头注记 + 已回灌段）重读一遍进缓冲：头注记污
+    // 染模型可见输出 + 重启前输出全量重复 + produced 坐标虚增。
+    let tmp = tempfile::tempdir().unwrap();
+    let log_path = tmp.path().join("bg_seam.log");
+    let header = "# NemesisBot background job log (raw output mirror)\njob: 7\ncmd: x\n\n";
+    let body = "line-a\nline-b\n";
+    std::fs::write(&log_path, format!("{header}{body}")).unwrap();
+
+    let output = Arc::new(tokio::sync::Mutex::new(OutputBuffer::new(256 * 1024)));
+    // 有界回灌的产物形态：坐标对齐 span，缓冲只装尾部。
+    output
+        .lock()
+        .await
+        .seed_tail(body.len() as u64, body.as_bytes());
+    let status: Arc<tokio::sync::Mutex<Option<JobStatus>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
+    let start_offset = (header.len() + body.len()) as u64;
+    let pump = tokio::spawn(file_tail_pump(
+        log_path.clone(),
+        output.clone(),
+        status.clone(),
+        start_offset,
+    ));
+
+    // 子进程继续产出：泵下一轮 poll 应只补新字节（"line-c\n"）。
+    std::fs::write(&log_path, format!("{header}{body}line-c\n")).unwrap();
+
+    let expected = (body.len() + "line-c\n".len()) as u64;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while output.lock().await.produced() < expected {
+        assert!(Instant::now() < deadline, "pump never picked up new bytes");
+        sleep(Duration::from_millis(50)).await;
+    }
+    // 退场：置终态（泵先读后查，本轮排干后退出）。
+    *status.lock().await = Some(JobStatus {
+        exit_code: Some(0),
+        success: true,
+        killed: false,
+    });
+    let _ = tokio::time::timeout(Duration::from_secs(5), pump).await;
+
+    // 全量读回：坐标 = 回灌 + 新字节，零头注记零重复。
+    let (chunk, _) = output.lock().await.read_chunk(0);
+    let text = String::from_utf8_lossy(&chunk).to_string();
+    assert_eq!(
+        text,
+        format!("{body}line-c\n"),
+        "seam must be exactly backfill + new bytes"
+    );
+    assert!(
+        !text.contains("# NemesisBot"),
+        "tee header must never leak into model-visible output: {text:?}"
+    );
+}
+
+#[test]
+fn read_backfill_tail_clamps_to_tail_with_true_span() {
+    // BUG-20270102-005 回归锁（超帽钳位接线）：span > max_output 时只读
+    // 尾部 ≤max 字节，但坐标 span 必须报真实 span（首版实现 got==want≠span
+    // 落「部分读失败」臂 → produced 缩水成帽值——恰是本修复主打的超帽场
+    // 景走错路，此测试钉死）。小文件形态与 IO 短读形态一并覆盖。
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("bg_clamp.log");
+    let header = "# NemesisBot background job log (raw output mirror)\n\n";
+    // 1MB 体量 > 测试 max=64KB：应只回灌尾部 64KB，坐标=真实 span。
+    let body: Vec<u8> = (0..1024 * 1024).map(|i| b'a' + (i % 26) as u8).collect();
+    std::fs::write(&path, [header.as_bytes(), body.as_slice()].concat()).unwrap();
+    let mut f = std::fs::File::open(&path).unwrap();
+    use std::io::Seek;
+    // 预 seek 到头注记处：辅助函数必须自带尾窗 seek，不依赖调用方位置
+    // （首版漏 seek 读成 span 头部——超帽场景走错位，此行即位置无关钉）。
+    f.seek(std::io::SeekFrom::Start(header.len() as u64))
+        .unwrap();
+    let (span, tail, end) = super::read_backfill_tail(&mut f, header.len() as u64, 64 * 1024);
+    assert_eq!(span, body.len() as u64, "coord span must be the TRUE span");
+    assert_eq!(tail.len(), 64 * 1024, "tail must clamp to max_output");
+    assert_eq!(
+        &tail[..],
+        &body[body.len() - 64 * 1024..],
+        "tail must be the LAST max_output bytes of the span"
+    );
+    assert_eq!(end, (header.len() + body.len()) as u64, "end = EOF");
+    // 端到端接线形态：seed_tail(span, tail) → produced=span、读到尾段。
+    let mut buf = OutputBuffer::new(64 * 1024);
+    buf.seed_tail(span, &tail);
+    assert_eq!(buf.produced(), span);
+    let (chunk, skipped) = buf.read_chunk(0);
+    assert!(skipped);
+    let page_end = (64 * 1024).min(super::MAX_CHUNK_BYTES);
+    assert_eq!(
+        &chunk[..],
+        &body[body.len() - 64 * 1024..body.len() - 64 * 1024 + page_end],
+        "offset 0 clamps to dropped and reads the retained tail"
+    );
+    // 小文件（span ≤ max）：完整读到，坐标同为真实 span。
+    std::fs::write(&path, b"ABCD").unwrap();
+    let mut f2 = std::fs::File::open(&path).unwrap();
+    let (span2, tail2, end2) = super::read_backfill_tail(&mut f2, 0, 64 * 1024);
+    assert_eq!(span2, 4);
+    assert_eq!(tail2, b"ABCD");
+    assert_eq!(end2, 4);
+}
+
+#[test]
+fn seed_tail_aligns_span_coordinates_and_keeps_tail() {
+    // BUG-20270102-005 回归锁（有界回灌坐标）：seed_tail 终态必须与「无
+    // 界整读全量 append 后被环形挤掉头部」逐坐标等价——produced=真实
+    // span（total_bytes 诚实不缩水）、缓冲只装尾部 ≤max、dropped 补齐。
+    let mut buf = OutputBuffer::new(16);
+    let tail: Vec<u8> = (0..100u8).collect();
+    buf.seed_tail(100, &tail);
+    assert_eq!(buf.produced(), 100, "produced must equal true span");
+    assert_eq!(buf.buf_bytes().len(), 16, "buffer keeps only tail ≤ max");
+    assert_eq!(buf.buf_bytes(), &tail[84..]);
+    // 头部钳制：offset 0 读到 dropped 起点，skipped=true。
+    let (chunk, skipped) = buf.read_chunk(0);
+    assert!(skipped, "offset 0 below dropped must report clamping");
+    assert_eq!(chunk, tail[84..]);
+    assert_eq!(buf.next_read_offset(0, 16), 100);
+    // tail 超过 max：取末尾 max 字节。
+    let mut buf2 = OutputBuffer::new(8);
+    buf2.seed_tail(50, &tail);
+    assert_eq!(buf2.buf_bytes(), &tail[92..]);
+    assert_eq!(buf2.produced(), 50);
+    // tail 短于 span（部分读失败形态）：全保留，坐标仍对齐 span。
+    let mut buf3 = OutputBuffer::new(64);
+    buf3.seed_tail(40, &tail[..20]);
+    assert_eq!(buf3.buf_bytes(), &tail[..20]);
+    assert_eq!(buf3.produced(), 40);
 }
 
 #[tokio::test]

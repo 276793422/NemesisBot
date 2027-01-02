@@ -18409,6 +18409,136 @@ fn criteria_resume_cut_expansions_redispatches_with_expansion_gap() {
     let _ = std::fs::remove_dir_all(&deps.home);
 }
 
+#[test]
+fn criteria_resume_veto_r9_refusal_yields_and_recovers_gap() {
+    // BUG-20270102-009 双修复端到端：① veto_local 重派撞 R-9 触路径互斥
+    // （瞬时态）必须经 triage 静默让位 Ok(())——不写「请人工处理」⛔
+    // （拒绝臂已在 dispatch_issue_core 内武装延后池，对瞬时态写 ⛔ 是对
+    // 现场撒谎）；② 否决差距先落盘（❌ 前缀锚定评论），延后池重试经
+    // recover_review_feedback 回灌——内存差距不再随失败路径丢失。
+    let (deps, _ws) = review_deps("criteria-resume-veto-r9");
+    let prd_dir = deps.workspace.join("docs");
+    std::fs::create_dir_all(&prd_dir).unwrap();
+    std::fs::write(prd_dir.join("prd.md"), "计算器 v1：基础四则运算。").unwrap();
+
+    use nemesis_board::{Actor, IssueStatus, NewIssue};
+    let reviewer = Actor::agent("node-a");
+    let store = &deps.store;
+
+    // 父单 + 同父双子单共触路径。
+    let parent = store
+        .create_issue(NewIssue {
+            title: "R9父单".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    // X = 标准确认单（product 职能 + [TOUCH] + in_review，带父单）。
+    let x = store
+        .create_issue(NewIssue {
+            title: "PRD 定稿单·否决".to_string(),
+            parent_issue_id: Some(parent.id),
+            required_profession: Some("product".to_string()),
+            acceptance_criteria: Some("[TOUCH] shared/conflict.txt".to_string()),
+            creator: reviewer.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .transition_issue(x.id, IssueStatus::InProgress, &reviewer)
+        .unwrap();
+    store
+        .transition_issue(x.id, IssueStatus::InReview, &reviewer)
+        .unwrap();
+    // Y = 兄弟单，同触路径 + 在途派发（R-9 互斥现场）。
+    let y = store
+        .create_issue(NewIssue {
+            title: "R9兄弟单".to_string(),
+            parent_issue_id: Some(parent.id),
+            acceptance_criteria: Some("[TOUCH] shared/conflict.txt".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .insert_dispatch("task-sib-r9", y.id, "worker-b", &Actor::system("board"))
+        .unwrap();
+
+    // 挂标准确认卡（有扩展申报即挂卡；veto 走人工续跑）。
+    let expansions = vec![nemesis_board::planner::ScopeExpansion {
+        feature: "主题商店".to_string(),
+        reason: "越权".to_string(),
+    }];
+    let gated =
+        crate::board::review::criteria_gate::run_criteria_gate(&deps, &x, None, true, &expansions)
+            .expect("挂卡必须闭环");
+    assert!(gated);
+    let tp = store
+        .list_touchpoints_by_issue(x.id)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.kind == nemesis_board::TouchpointKind::Criteria)
+        .expect("标准确认卡在场");
+
+    // 人工否决 → 重派 target="self"（无派发行回落）→ 本地臂 →
+    // try_claim 硬闸 R-9 拒绝 → triage RaceYield = Ok(())。
+    let human_input = serde_json::json!({ "reason": "方向性否决：推倒重做" }).to_string();
+    let result = crate::board::review::criteria_gate::run_criteria_resume(
+        &deps,
+        None,
+        None,
+        None,
+        Some(deps.home.clone()),
+        x.id,
+        tp.id,
+        "veto_local",
+        &human_input,
+    );
+    assert!(
+        result.is_ok(),
+        "R-9 瞬时态必须静默让位（RaceYield）：{:?}",
+        result
+    );
+
+    let comments = store.list_comments(x.id).unwrap();
+    // ① 无 ⛔ 转人工留痕（旧缺陷形态）。
+    assert!(
+        !comments
+            .iter()
+            .any(|c| c.content.contains("⛔ 标准确认否决重派失败")),
+        "瞬时态不许写 ⛔ 转人工：{:?}",
+        comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
+    // ② 否决差距已落盘（❌ 前缀锚定，recover 可回灌）。
+    let gap_comment = comments
+        .iter()
+        .find(|c| c.content.starts_with("❌ 标准确认否决"))
+        .expect("否决差距评论必须先落盘");
+    assert!(
+        gap_comment.content.contains("方向性否决"),
+        "差距评论携带人工原话：{}",
+        gap_comment.content
+    );
+    // ③ R-9 延后池账在场（拒绝臂 record_touch_deferral 武装）。
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.starts_with(nemesis_board::TOUCH_DEFER_MARK)),
+        "in_review 拒绝必须落延后池标记：{:?}",
+        comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
+    // ④ recover_review_feedback 回灌 = 差距评论整段原文（延后重派不再
+    // 掷骰子）。
+    let recovered = nemesis_workflow_core::dispatch::recover_review_feedback(store, x.id);
+    assert_eq!(
+        recovered.as_deref(),
+        Some(gap_comment.content.as_str()),
+        "延后重试必须按 ❌ 前缀找回人工差距"
+    );
+    // ⑤ 拒绝不推进状态（仍 in_review 等延后池接力）。
+    assert_eq!(store.get_issue(x.id).unwrap().status, IssueStatus::InReview);
+
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
 // ---------- dossier_index_file_name（BUG-20261226-033）----------
 
 #[test]

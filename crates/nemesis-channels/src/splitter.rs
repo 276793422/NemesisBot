@@ -16,6 +16,9 @@
 //! - 自带分段的 6 通道（bluesky/discord/irc/line/mastodon/telegram）与
 //!   rpc（correlation 前缀单段语义）在 manager 侧结构性豁免（
 //!   [`split_exempt`]），覆盖配置对它们无效——不二次分段、不拆 RPC 响应。
+//! - 消息级豁免（manager 层裁决，`split_for_dispatch`）：携带
+//!   `meta.task_id` 的交付义务消息不参与分段（BUG-20270102-006——义务
+//!   按 task_id 单行记账，分段破坏义务原子性）。
 //! - email 不参与分段（不进默认表；用户强行覆盖表配置 email 时照切，
 //!   显式意志——邮件客户端自行换行渲染，本表不替用户设默认）。
 //!

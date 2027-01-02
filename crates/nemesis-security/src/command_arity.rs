@@ -242,7 +242,18 @@ fn word_start(s: &str, n: usize) -> Option<usize> {
 /// **`sudo` 刻意不入名录**：提权是语义变化不是透传，`sudo *` 记忆规则
 /// 保持包装头粒度。其余未入名录的包装族（`xargs`/`watch`/`timeout`/
 /// `bash -c`/`cmd /c`/`powershell -Command` 等）同样保持原语义。
-const PASS_THROUGH_WRAPPERS: &[&str] = &["env", "nice", "nohup", "time", "command", "exec", "call"];
+///
+/// **`wsl`（B48 五形态批次）**：`wsl [选项] [命令]` 命令执行面是透传
+/// （`wsl rm -rf build` 在 Linux 侧执行 rm——宿主侧规则看不见 = r14
+/// B48 语料 wrap008 漏网形态）。选项文法只建模**命令执行面**（
+/// `-d/-u/--cd/--shell-type` 带参、`-e/--exec` 选项段结束符、`--`）；
+/// 管理子命令面（`--import/--export/--set-version` 等多参选项）不
+/// 建模 → Opaque fail-closed（不透传，落出口闸）。`wsl bash -c "…"`
+/// 解释器载荷形态是既有边界（载荷判定归引号展平 flag 扫描与出口
+/// 闸，rm 族段头 gated 的 r14 拍板范围）。
+const PASS_THROUGH_WRAPPERS: &[&str] = &[
+    "env", "nice", "nohup", "time", "command", "exec", "call", "wsl",
+];
 
 /// 头部透明跳过判定（[`head_skip`] 的产物）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,6 +362,26 @@ fn wrapper_opts<T: AsRef<str>>(kind: &str, tokens: &[T]) -> WrapperOpts {
         // exec（bash 内建）：`-c`/`-l` 无参、`-a name` 带参；call（cmd.exe
         // 内建）无选项
         "exec" => (&["-c", "-l"], &["-a"], &[]),
+        // wsl（Windows Subsystem for Linux，B48 五形态批次）：命令执行
+        // 面透传——`-d DISTRO`/`-u USER`/`--cd DIR`/`--shell-type T` 带
+        // 参；`-e`/`--exec` 是「不经 shell 直接执行」——其后就是内层
+        // 命令本身（不能按带参选项吞掉，见下方特判）；`--` 之后全透
+        // 传。管理子命令面（`--import`/`--export`/`--set-version` 等
+        // 多参选项与 `--list`/`--status` 管理形态）刻意不建模 → 未命
+        // 中任何表项 = Opaque fail-closed（不透传，落出口闸）——猜错
+        // 管理面文法把载荷当命令头比不透传更危险。
+        "wsl" => (
+            &["-?", "--help", "--version"],
+            &[
+                "-d",
+                "--distribution",
+                "-u",
+                "--user",
+                "--cd",
+                "--shell-type",
+            ],
+            &[],
+        ),
         // call 无选项
         _ => (&[], &[], &[]),
     };
@@ -379,6 +410,13 @@ fn wrapper_opts<T: AsRef<str>>(kind: &str, tokens: &[T]) -> WrapperOpts {
         if no_arg.iter().any(|lit| eq(i, lit)) || (kind == "nice" && is_neg_number(tok)) {
             i += 1;
             continue;
+        }
+        // wsl `-e`/`--exec`：「不经 shell 直接执行」——其后就是内层
+        // 命令本身，选项段到此结束（按带参选项处理会把 `wsl -e rm
+        // -rf x` 的 rm 吞成选项参数、内层错位成 `-rf`，规则全部落空）。
+        if kind == "wsl" && (tok == "-e" || tok == "--exec") {
+            i += 1;
+            break;
         }
         if arg_next.iter().any(|lit| eq(i, lit)) {
             // 带参选项占两格后**继续**解析：后面可能还有选项

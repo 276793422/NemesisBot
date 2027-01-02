@@ -6,13 +6,15 @@
 
 use async_trait::async_trait;
 use std::process::Stdio;
+use std::sync::Arc;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio::time::{Duration, timeout};
 
 use crate::transport::{
-    Transport, TransportError, TransportRequest, TransportResponse, server_request_reply,
+    InboundReply, InboundRequestHandler, MAX_INBOUND_WAIT_EXTENSION, Transport, TransportError,
+    TransportRequest, TransportResponse, inbound_reply_envelope, rebate_wait,
 };
 
 // ---------------------------------------------------------------------------
@@ -81,6 +83,10 @@ pub struct StdioTransport {
     /// 往返后经 `take_tools_changed` 取走清零。无锁：单写者（读循环）+
     /// 单读者（client 轮询，恒在 send 返回后），Relaxed 够用。
     tools_changed: std::sync::atomic::AtomicBool,
+    /// server→client 请求的入站处理器（client 经
+    /// [`Transport::set_inbound_handler`] 装入；None = 读循环扫到 server 请求
+    /// 一律走默认处置 `server_request_reply`，既有行为零变化）。
+    inbound: Option<Arc<dyn InboundRequestHandler>>,
 }
 
 impl StdioTransport {
@@ -106,6 +112,7 @@ impl StdioTransport {
             read_interrupted: false,
             cwd: None,
             tools_changed: std::sync::atomic::AtomicBool::new(false),
+            inbound: None,
         }
     }
 
@@ -181,8 +188,9 @@ enum LineKind {
     Notification(String),
     /// server→client 请求（`id` + `method` 并存——
     /// JSON-RPC 响应永不携带 `method`，sampling/roots/elicitation 等形态）。
-    /// 客户端未宣告这些能力，无法应答；只能跳过（吞成响应会让 id 撞车的
-    /// server 请求变成我方工具调用的「空成功」）。
+    /// 不是本次请求的响应：读循环回执（装了入站处理器则交其处置，否则走
+    /// 默认处置）后跳过——吞成响应会让 id 撞车的 server 请求变成我方工具
+    /// 调用的「空成功」。
     ServerRequest(String),
     /// 非 JSON 行（服务器往 stdout 打的 banner / 日志）。
     Garbage,
@@ -219,15 +227,57 @@ fn classify_line(line: &str) -> LineKind {
     }
 }
 
-/// server→client 请求行的 id 抽取（B68）。
+/// server→client 请求行的 (id, params) 抽取（B68；params 供入站处理器
+/// 消费——`elicitation/create` 的 message/requestedSchema 都在 params 里）。
 ///
 /// 解析失败或 id 缺失 = 无法关联响应 → `None`（保持跳过旧行为——
 /// 没有id 的「请求」在 JSON-RPC 里不成请求）。id 恒等返回原值（数字/
-/// 字符串两态都透传——回填什么就关联什么）。
-fn server_request_id(line: &str) -> Option<serde_json::Value> {
+/// 字符串两态都透传——回填什么就关联什么）。params 缺失或 null = None。
+fn server_request_parts(line: &str) -> Option<(serde_json::Value, Option<serde_json::Value>)> {
     let v = serde_json::from_str::<serde_json::Value>(line.trim()).ok()?;
-    v.get("id")?;
-    Some(v["id"].clone())
+    let id = v.get("id")?.clone();
+    let params = v.get("params").filter(|p| !p.is_null()).cloned();
+    Some((id, params))
+}
+
+/// 把 server→client 请求的回执行写回子进程 stdin（读循环回执点专用，
+/// 默认处置与入站处理器结局共用）。
+///
+/// best-effort：写失败/5s 超时只 warn 不断链（server 可能马上吐本次请求的
+/// 真响应；管道状态交既有断链纪律管）。但回执行也是一次帧写——写到一半被
+/// 调用方取消（外层超时 drop 了整个 send）或超时弃写时管道帧可能已脏，
+/// 置 `write_interrupted` 让下一次 send 开头诚实断链，绝不往半行残留后
+/// 追写下一条请求（BUG-20261107-012 同款纪律，此前回执写游离在该纪律外）。
+/// 三个正常返回臂里写成功 / 写 IO 错两臂复位（写错后管道已破，下次写立刻
+/// 失败，不存在「往半行后拼接」的通路）；超时臂的 write future 已被丢弃、
+/// 帧状态未知，标记保留。
+async fn write_reply_line(
+    write_interrupted: &mut bool,
+    stdin: Option<&Mutex<tokio::process::ChildStdin>>,
+    reply_line: &str,
+) {
+    let Some(stdin) = stdin else {
+        return;
+    };
+    let write = async {
+        let mut w = stdin.lock().await;
+        w.write_all(reply_line.as_bytes()).await?;
+        w.flush().await
+    };
+    *write_interrupted = true;
+    match timeout(Duration::from_secs(5), write).await {
+        Ok(Ok(())) => *write_interrupted = false,
+        Ok(Err(e)) => {
+            *write_interrupted = false;
+            tracing::warn!(
+                error = %e,
+                "[StdioTransport] failed to write reply to server-to-client request (best-effort, continuing)"
+            );
+        }
+        Err(_) => tracing::warn!(
+            "[StdioTransport] reply to server-to-client request write timed out (frame state unknown; next request will re-establish the connection)"
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -541,7 +591,11 @@ impl Transport for StdioTransport {
         // 的 panic 窗（Windows Duration 支撑 u128 ns / Linux Timespec i64 secs
         // 溢出阈值均 ~千亿年）远高于本参数 u64 ms 上限（~5.8 亿年）可达面，
         // 不可达；checked_add 改写属无依据加固，按纪律不引入。
-        let deadline = tokio::time::Instant::now() + effective_timeout;
+        // B63/B68：deadline 可回补——读循环里等待入站处理器（如等用户在
+        // 问题卡上作答）的时长不计入本次请求超时（用户没答完不能先超时），
+        // 额度上限 MAX_INBOUND_WAIT_EXTENSION。
+        let mut deadline = tokio::time::Instant::now() + effective_timeout;
+        let mut wait_budget = MAX_INBOUND_WAIT_EXTENSION;
         let response_line = {
             let mut reader = stdout.lock().await;
             // BUG-20261231-023：读循环取消哨。外层 adapter timeout drop 整
@@ -677,85 +731,50 @@ impl Transport for StdioTransport {
                         }
                     }
                     LineKind::ServerRequest(method) => {
-                        // server→client 请求（id+method 并存）
-                        // 不是本次请求的响应——旧形态归 Response，id 撞车时被
-                        // 当响应吞掉（result=None 空成功）。客户端未宣告
-                        // sampling/roots 能力，无法应答。
+                        // server→client 请求（id+method 并存）不是本次请求的
+                        // 响应——旧形态归 Response，id 撞车时被当响应吞掉
+                        // （result=None 空成功）。
                         // B68：立即回执让 server 马上降级，不再干等到自己
-                        // 超时。回执内容单一真相源 = [`server_request_reply`]：
-                        // `ping` 回空 result（规范 MUST），其余能力类请求回
-                        // -32601。能力宣告仍保持 false（不假装支持）；
-                        // server 收到错误后的降级行为由 server 自决（规范
-                        // 要求处理 declined/error）。回写 best-effort：
-                        // 写失败/超时不立即断链（server 可能马上吐本次请求
-                        // 的真响应；回执写接 write_interrupted 脏帧标记——
-                        // BUG-20261231-023——被取消/超时的半行残留由下一次
-                        // send 入口诚实断链）——此处持
-                        // stdout 读锁，stdin 是不相交字段，只做不可变借用。
-                        match server_request_id(&buf) {
-                            Some(id) => {
-                                let reply_line =
-                                    format!("{}\n", server_request_reply(&id, &method));
-                                if let Some(stdin) = self.stdin.as_ref() {
-                                    let write = async {
-                                        let mut w = stdin.lock().await;
-                                        w.write_all(reply_line.as_bytes()).await?;
-                                        w.flush().await
-                                    };
-                                    // BUG-20261231-023：回执写接主写路径的
-                                    // write_interrupted 纪律（BUG-20261107-012
-                                    // 的漏网站点——修复只覆盖了主请求写）。
-                                    // 写开始即置脏标记：回执写被取消（外层
-                                    // adapter timeout drop 整个 send future）
-                                    // 时下方复位不执行 → 标记残留 → 下一次
-                                    // send 入口诚实断链，绝不往半行回执残留
-                                    // 后拼接下一条请求（合并脏行 → server
-                                    // JSON 解析必败 → 后续调用全部吞没）。
-                                    self.write_interrupted = true;
-                                    match timeout(Duration::from_secs(5), write).await {
-                                        Ok(Ok(())) => {
-                                            self.write_interrupted = false;
-                                            tracing::debug!(
-                                                method = %method,
-                                                "[StdioTransport] replied to server-to-client request"
-                                            )
-                                        }
-                                        Ok(Err(e)) => {
-                                            // 写 IO 错误 = 管道已破：复位安全
-                                            // （写句柄已坏，下次写立刻失败，
-                                            // 不存在往半行后拼接的通路）——与
-                                            // 主写路径 IO 错误臂同一论证
-                                            // （BUG-20261107-012 注释）。
-                                            self.write_interrupted = false;
-                                            tracing::warn!(
-                                                method = %method,
-                                                error = %e,
-                                                "[StdioTransport] failed to write reply to server-to-client request (best-effort, continuing)"
-                                            )
-                                        }
-                                        Err(_) => {
-                                            // 5s 内层超时 = 回执行可能只落了
-                                            // 一半 → 标记残留（此处不复位），
-                                            // 下一次 send 入口检测到即诚实断
-                                            // 链。本注释即 BUG-20261107-012
-                                            // 同款纪律（原注释「管道状态交既
-                                            // 有断链纪律管」对回执写臂失实——
-                                            // 既有纪律根本不覆盖这条写）。
-                                            tracing::warn!(
-                                                method = %method,
-                                                "[StdioTransport] reply to server-to-client request write timed out (best-effort, continuing; dirty-frame flag set)"
-                                            )
-                                        }
-                                    }
-                                }
+                        // 超时。回执内容单一真相源 = [`inbound_reply_envelope`]
+                        // （入站处理器在场交其处置结局；不在场走默认处置
+                        // [`server_request_reply`]：`ping` 回空 result（规范
+                        // MUST），其余能力类请求回 -32601）。server 收到错误后
+                        // 的降级行为由 server 自决（规范要求处理
+                        // declined/error）。回写 best-effort：写失败/超时不
+                        // 立即断链（server 可能马上吐本次请求的真响应）；
+                        // 回执写接 write_interrupted 脏帧纪律
+                        // （[`write_reply_line`]）——此处持 stdout 读锁，
+                        // stdin 是不相交字段，只做不可变借用。
+                        let Some((id, params)) = server_request_parts(&buf) else {
+                            tracing::trace!(
+                                method = %method,
+                                "[StdioTransport] server-to-client request without usable id, skipped"
+                            );
+                            continue;
+                        };
+                        let reply = match self.inbound.as_ref() {
+                            Some(handler) => {
+                                // 等待期回补：deadline 外推实际等待时长（受
+                                // MAX_INBOUND_WAIT_EXTENSION 封顶）。
+                                let started = tokio::time::Instant::now();
+                                let reply = handler.handle_inbound(&method, params).await;
+                                deadline += rebate_wait(started.elapsed(), &mut wait_budget);
+                                reply
                             }
-                            None => {
-                                tracing::trace!(
-                                    method = %method,
-                                    "[StdioTransport] server-to-client request without usable id, skipped"
-                                );
-                            }
-                        }
+                            None => InboundReply::Default,
+                        };
+                        let envelope = inbound_reply_envelope(&id, &method, reply).to_string();
+                        let reply_line = format!("{envelope}\n");
+                        write_reply_line(
+                            &mut self.write_interrupted,
+                            self.stdin.as_ref(),
+                            &reply_line,
+                        )
+                        .await;
+                        tracing::debug!(
+                            method = %method,
+                            "[StdioTransport] replied to server-to-client request"
+                        );
                     }
                     LineKind::Garbage => {
                         tracing::trace!("[StdioTransport] MCP non-JSON stdout line skipped");
@@ -778,6 +797,11 @@ impl Transport for StdioTransport {
     fn take_tools_changed(&self) -> bool {
         self.tools_changed
             .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn set_inbound_handler(&mut self, handler: Option<Arc<dyn InboundRequestHandler>>) -> bool {
+        self.inbound = handler;
+        true
     }
 
     fn name(&self) -> &str {

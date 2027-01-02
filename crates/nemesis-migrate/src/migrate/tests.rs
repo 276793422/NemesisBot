@@ -404,8 +404,16 @@ fn test_run_full_migration_refresh_flag() {
         ..Default::default()
     };
     // refresh sets workspace_only=true internally, should work
+    // 确定性重钉（BUG-20270102-008）：合法最小源 + refresh（隐式
+    // workspace_only）路径恒 Ok——plan 成功后 execute 返回值非 Result
+    // （逐动作失败记入结果结构不致命），Err 仅来自旗标互斥/home 解析/
+    // 源不存在（sibling test_run_full_migration_nonexistent_source 钉）。
+    // 旧 `is_ok() || is_err()` 恒真断言零验证。
     let result = run_full_migration(&opts);
-    assert!(result.is_ok() || result.is_err());
+    assert!(
+        result.is_ok(),
+        "refresh（workspace_only）最小合法源必须迁移成功: {result:?}"
+    );
 }
 
 #[test]

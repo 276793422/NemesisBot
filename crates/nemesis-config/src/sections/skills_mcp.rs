@@ -308,6 +308,13 @@ pub struct McpServerConfig {
     /// 优先，不重复注入。false 序列化跳过（存量 config.mcp.json 字节稳定）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub browser_profile: bool,
+    /// MCP Tasks opt-in 闸（2025-11-25 wire）。true = 本 server 允许
+    /// task 增强的 `tools/call`（握手提议 2025-11-25 + 按能力协商 + 轮询
+    /// 驱动 + 崩溃重启续轮询）；false = 普通 MCP 零变化（请求不带 task
+    /// 增强，协议提议保持基线版本）。false 序列化跳过（存量 config 字节
+    /// 稳定）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tasks: bool,
     /// 未类型化键兜底（二次回归同族根修，对齐 `ModelConfig.extra`
     /// 惯例）：typed `save_config` round-trip 时编译器保证保留未知键，不再静默
     /// 抹掉（如未来新增的 per-server 键）。空 map 序列化跳过 → 无 unknown 键的
@@ -338,6 +345,7 @@ impl Default for McpServerConfig {
             tags: Vec::new(),
             command: String::new(),
             browser_profile: false,
+            tasks: false,
             extra: std::collections::BTreeMap::new(),
         }
     }
@@ -384,6 +392,12 @@ impl McpServerConfig {
     /// Builder: 打开浏览器 profile 注入 opt-in。
     pub fn browser_profile(mut self, yes: bool) -> Self {
         self.browser_profile = yes;
+        self
+    }
+
+    /// Builder: 打开 MCP Tasks opt-in（task 增强的 tools/call）。
+    pub fn tasks(mut self, yes: bool) -> Self {
+        self.tasks = yes;
         self
     }
 }

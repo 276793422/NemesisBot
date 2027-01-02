@@ -125,20 +125,23 @@ fn test_extract_sse_data_ignores_comments() {
 // B68：抽出 id/method 交调用方回 -32601（此前静默跳过）。
 #[test]
 fn bug56_sse_server_to_client_request_is_extracted() {
-    let req = r#"{"jsonrpc":"2.0","id":9,"method":"sampling/createMessage","params":{}}"#;
+    let req = r#"{"jsonrpc":"2.0","id":9,"method":"sampling/createMessage","params":{"n":1}}"#;
     match response_payload(req).unwrap() {
-        SsePayload::ServerRequest { id, method } => {
+        SsePayload::ServerRequest { id, method, params } => {
             assert_eq!(id, serde_json::json!(9), "id 原样抽出（数字态）");
             assert_eq!(method, "sampling/createMessage");
+            // B63：params 一并带出（入站处理器消费 message/requestedSchema）。
+            assert_eq!(params, Some(serde_json::json!({"n": 1})));
         }
         other => panic!("server-to-client request must extract id+method, got {other:?}"),
     }
-    // 字符串 id 形态同样透传。
+    // 字符串 id 形态同样透传；params 缺失 = None。
     let req_str = r#"{"jsonrpc":"2.0","id":"srv-1","method":"roots/list"}"#;
     match response_payload(req_str).unwrap() {
-        SsePayload::ServerRequest { id, method } => {
+        SsePayload::ServerRequest { id, method, params } => {
             assert_eq!(id, serde_json::json!("srv-1"));
             assert_eq!(method, "roots/list");
+            assert_eq!(params, None);
         }
         other => panic!("string-id server request must extract, got {other:?}"),
     }
@@ -1603,4 +1606,352 @@ async fn b68_http_server_ping_reply_post_empty_result() {
             .is_some_and(|d| d.contains("roots/list")),
         "能力类请求回执 data 必须带方法名"
     );
+}
+
+// ---------------------------------------------------------------------------
+// B63/B68：入站处理器在场（elicitation/create 交 client 处置器）+ 手动
+// deadline 等待期回补 + MCP-Protocol-Version 头
+// ---------------------------------------------------------------------------
+
+use crate::call_context::CallContext;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const ZERO_DELAY: std::time::Duration = std::time::Duration::ZERO;
+
+/// 真响应在 server 请求之后多久才发出（流式形态：处理器返回后还要再读
+/// 一个 chunk 才拿得到真响应）。
+const SECOND_EVENT_AT: std::time::Duration = std::time::Duration::from_millis(1700);
+
+/// 可编排的入站处理器：延迟后以固定结局应答，并记录调用上下文。
+struct HttpRecordingHandler {
+    delay: std::time::Duration,
+    reply: InboundReply,
+    seen: Arc<std::sync::Mutex<Vec<CallContext>>>,
+}
+
+#[async_trait]
+impl InboundRequestHandler for HttpRecordingHandler {
+    async fn handle_inbound(
+        &self,
+        _method: &str,
+        _params: Option<serde_json::Value>,
+    ) -> InboundReply {
+        tokio::time::sleep(self.delay).await;
+        self.seen
+            .lock()
+            .unwrap()
+            .push(crate::call_context::current_call_context());
+        self.reply.clone()
+    }
+}
+
+/// 极简 HTTP/1.1 测试服务器（wiremock 的静态响应体一次到齐，验证不了
+/// 「处理器等待期间响应流还挂着」的真流式形态）：请求体含 `trigger` 的
+/// 请求按 `script`（延迟, SSE data 事件 JSON）流式回 SSE；其余请求（回执
+/// POST）回 202。每个请求的头（小写）与体原样记进 `received`。
+/// 每连接处理完即关（Connection: close，无 Content-Length = 读到 EOF）。
+async fn spawn_scripted_sse_server(
+    trigger: &'static str,
+    script: Vec<(std::time::Duration, serde_json::Value)>,
+) -> (
+    String,
+    Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<(String, String)> {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let head_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.len() > 1 << 20 {
+                return None;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+        let len: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .map(|v| v.trim().parse().unwrap_or(0))
+            .unwrap_or(0);
+        while buf.len() < head_end + len {
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        Some((head, String::from_utf8_lossy(&buf[head_end..]).into_owned()))
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&received);
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let sink = Arc::clone(&sink);
+            let script = script.clone();
+            tokio::spawn(async move {
+                let Some((head, body)) = read_http_request(&mut stream).await else {
+                    return;
+                };
+                sink.lock().unwrap().push((head, body.clone()));
+                if body.contains(trigger) {
+                    let headers = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(headers).await.is_err() {
+                        return;
+                    }
+                    for (delay, event) in script {
+                        tokio::time::sleep(delay).await;
+                        let frame = format!("data: {event}\n\n");
+                        if stream.write_all(frame.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = stream.flush().await;
+                    }
+                } else {
+                    let ack =
+                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(ack).await;
+                }
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    (uri, received, handle)
+}
+
+fn elicit_event() -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "el-1",
+        "method": "elicitation/create",
+        "params": {"message": "city?", "requestedSchema": {"type": "object"}}
+    })
+}
+
+fn call_response_event() -> serde_json::Value {
+    serde_json::json!({"jsonrpc": "2.0", "id": 5, "result": {"ok": 1}})
+}
+
+fn scripted_events() -> Vec<(std::time::Duration, serde_json::Value)> {
+    vec![
+        (ZERO_DELAY, elicit_event()),
+        (SECOND_EVENT_AT, call_response_event()),
+    ]
+}
+
+/// 真流式形态：server 先发 `elicitation/create`，等一会儿才发真响应。
+/// 处理器等 1500ms > 本次 send 的 timeout（1000ms）——处理器返回后还要
+/// **再读一个 chunk** 才能拿到真响应：没有等待期回补的话此时 deadline
+/// 已过（timeout 红证）；回补后真响应照常拿到，回执 POST 带处理器结局。
+#[tokio::test]
+async fn b68_http_inbound_handler_wait_extends_deadline() {
+    let (uri, received, _server) = spawn_scripted_sse_server("tools/call", scripted_events()).await;
+    let mut t = HttpTransport::new(uri).expect("client build");
+    t.connect().await.unwrap();
+    t.set_protocol_version(Some("2025-11-25".to_string()));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    assert!(t.set_inbound_handler(Some(Arc::new(HttpRecordingHandler {
+        delay: std::time::Duration::from_millis(1500),
+        reply: InboundReply::Result(serde_json::json!({
+            "action": "accept",
+            "content": {"city": "Berlin"}
+        })),
+        seen: Arc::clone(&seen),
+    }))));
+
+    let ctx = CallContext {
+        session_key: Some("agent:main:session:s-1".into()),
+        chat_id: None,
+    };
+    let started = std::time::Instant::now();
+    let resp = crate::call_context::with_call_context(
+        ctx.clone(),
+        t.send(&w4c_request("tools/call", 5), 1000),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.id, serde_json::Value::Number(5.into()));
+    assert_eq!(resp.result.unwrap()["ok"], 1);
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(1500),
+        "处理器必须被真正等到"
+    );
+    assert_eq!(*seen.lock().unwrap(), vec![ctx], "处理器读到调用上下文");
+    t.close().await.unwrap();
+
+    // 回执 POST：id 回填 + 处理器结局 + 协商出的协议版本头
+    let received = received.lock().unwrap();
+    assert_eq!(received.len(), 2, "原请求 + 恰好一条回执 POST");
+    let reply: serde_json::Value = serde_json::from_str(&received[1].1).unwrap();
+    assert_eq!(reply["id"], "el-1");
+    assert_eq!(reply["result"]["action"], "accept");
+    assert_eq!(reply["result"]["content"]["city"], "Berlin");
+    assert!(reply.get("error").is_none());
+    assert!(
+        received[1].0.contains("mcp-protocol-version: 2025-11-25"),
+        "回执 POST 必须带协商出的协议版本头，实际头: {}",
+        received[1].0
+    );
+    assert!(
+        received[0].0.contains("mcp-protocol-version: 2025-11-25"),
+        "主请求必须带协商出的协议版本头，实际头: {}",
+        received[0].0
+    );
+}
+
+/// 对照组（证明上一则靠的是回补、不是超时被关掉）：未装处理器 = 旧行为
+/// ——server 请求立即回默认 -32601，真响应 1700ms 才到 > timeout 1000ms
+/// → 诚实 timeout。
+#[tokio::test]
+async fn b68_http_without_handler_request_timeout_unchanged() {
+    let (uri, received, _server) = spawn_scripted_sse_server("tools/call", scripted_events()).await;
+    let mut t = HttpTransport::new(uri).expect("client build");
+    t.connect().await.unwrap();
+    let started = std::time::Instant::now();
+    let err = t
+        .send(&w4c_request("tools/call", 5), 1000)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, -3, "必须诚实 timeout，实际 {err}");
+    assert!(
+        started.elapsed() < SECOND_EVENT_AT,
+        "必须按 1000ms 到点报超时，不等真响应"
+    );
+    t.close().await.unwrap();
+    let received = received.lock().unwrap();
+    assert_eq!(received.len(), 2, "原请求 + 默认处置回执");
+    let reply: serde_json::Value = serde_json::from_str(&received[1].1).unwrap();
+    assert_eq!(reply["error"]["code"], -32601, "未装处理器 = 默认处置");
+    assert!(
+        !received[0].0.contains("mcp-protocol-version"),
+        "未协商不得发协议版本头，实际头: {}",
+        received[0].0
+    );
+}
+
+/// 装了处理器也不等于取消时间闸：server 整个不回话时手动 deadline 照样
+/// 到点报 timeout（reqwest 整请求超时已放宽为硬兜底，真正的时间闸是
+/// 手动 deadline）。
+#[tokio::test]
+async fn b68_http_with_handler_silent_server_still_times_out() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(30)))
+        .mount(&server)
+        .await;
+    let mut t = HttpTransport::new(format!("{}/mcp", server.uri())).expect("client build");
+    t.connect().await.unwrap();
+    assert!(t.set_inbound_handler(Some(Arc::new(HttpRecordingHandler {
+        delay: ZERO_DELAY,
+        reply: InboundReply::Default,
+        seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+    }))));
+    let started = std::time::Instant::now();
+    let err = t
+        .send(&w4c_request("tools/call", 5), 300)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, -3, "实际 {err}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "手动 deadline 必须到点即报，不能等 reqwest 的 30s"
+    );
+    t.close().await.unwrap();
+}
+
+/// 处理器以 JSON-RPC 错误回执（规范要求 -32602 的场景，如不支持的
+/// elicitation mode）。
+#[tokio::test]
+async fn b68_http_inbound_handler_error_reply_post() {
+    let server = MockServer::start().await;
+    let body = format!(
+        "data: {elicit}\n\ndata: {resp}\n\n",
+        elicit = elicit_event(),
+        resp = call_response_event()
+    );
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .mount(&server)
+        .await;
+    let mut t = HttpTransport::new(format!("{}/mcp", server.uri())).expect("client build");
+    t.connect().await.unwrap();
+    assert!(t.set_inbound_handler(Some(Arc::new(HttpRecordingHandler {
+        delay: ZERO_DELAY,
+        reply: InboundReply::Error(TransportError::new(-32602, "unsupported elicitation mode")),
+        seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+    }))));
+    let resp = t.send(&w4c_request("tools/call", 5), 5000).await.unwrap();
+    assert_eq!(resp.result.unwrap()["ok"], 1);
+    t.close().await.unwrap();
+
+    // 到达序 = 主请求（触发 SSE 响应）在前、回执 POST 在后。
+    let received = server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 2, "主请求 + 恰好一条回执 POST");
+    let main: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
+    assert_eq!(main["method"], "tools/call");
+    let reply: serde_json::Value = serde_json::from_slice(&received[1].body).unwrap();
+    assert_eq!(reply["id"], "el-1");
+    assert_eq!(reply["error"]["code"], -32602);
+    assert_eq!(reply["error"]["message"], "unsupported elicitation mode");
+    assert!(reply.get("result").is_none());
+}
+
+/// `MCP-Protocol-Version` 头：仅握手协商后被记录才发（未记录 = 旧行为
+/// 不发）；记录后发；清除后回到不发。
+#[tokio::test]
+async fn b68_http_protocol_version_header_only_after_negotiation() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0", "id": 5, "result": {"ok": true}
+        })))
+        .mount(&server)
+        .await;
+
+    let has_version_header = |r: &wiremock::Request| {
+        r.headers
+            .iter()
+            .any(|(k, v)| k.as_str() == "mcp-protocol-version" && v == "2025-11-25")
+    };
+
+    // 未记录：旧行为，不发头
+    let mut t = HttpTransport::new(format!("{}/mcp", server.uri())).expect("client build");
+    t.connect().await.unwrap();
+    t.send(&w4c_request("tools/call", 5), 5000).await.unwrap();
+    let received = server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    assert!(!has_version_header(&received[0]), "未协商不得发协议版本头");
+
+    // 记录后：发头
+    t.set_protocol_version(Some("2025-11-25".to_string()));
+    t.send(&w4c_request("tools/call", 6), 5000).await.unwrap();
+    let received = server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 2);
+    assert!(
+        has_version_header(&received[1]),
+        "协商后必须发 MCP-Protocol-Version"
+    );
+
+    // 清除：回到不发
+    t.set_protocol_version(None);
+    t.send(&w4c_request("tools/call", 7), 5000).await.unwrap();
+    let received = server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 3);
+    assert!(!has_version_header(&received[2]));
+    t.close().await.unwrap();
 }

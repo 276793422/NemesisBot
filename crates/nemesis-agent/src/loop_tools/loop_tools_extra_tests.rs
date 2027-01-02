@@ -911,29 +911,99 @@ async fn test_install_skill_tool_slug_with_slash_rejected() {
 // FindSkillsTool: limit clamping
 // ===========================================================================
 
+/// 测试假注册表：恒有 51 个匹配技能（slug skill-0..skill-50），limit 由
+/// 调用方语义截取——clamp 上/下沿的观测点（BUG-20270102-008 确定性重钉）。
+struct FiftyOneSkillRegistry;
+
+fn make_search_result(i: usize) -> nemesis_skills::types::SkillSearchResult {
+    nemesis_skills::types::SkillSearchResult {
+        score: 1.0 - i as f64 * 0.001,
+        slug: format!("skill-{}", i),
+        display_name: format!("Skill {}", i),
+        summary: "fake".to_string(),
+        version: "1.0.0".to_string(),
+        registry_name: "fake".to_string(),
+        source_repo: String::new(),
+        download_path: String::new(),
+        downloads: 0,
+        truncated: false,
+    }
+}
+
+#[async_trait::async_trait]
+impl nemesis_skills::registry::SkillRegistry for FiftyOneSkillRegistry {
+    fn name(&self) -> &str {
+        "fake"
+    }
+
+    async fn search(
+        &self,
+        _query: &str,
+        limit: usize,
+    ) -> Result<Vec<nemesis_skills::types::SkillSearchResult>, nemesis_types::error::NemesisError>
+    {
+        let all: Vec<_> = (0..51).map(make_search_result).collect();
+        Ok(all.into_iter().take(limit).collect())
+    }
+
+    async fn get_skill_meta(
+        &self,
+        _slug: &str,
+    ) -> Result<nemesis_skills::types::SkillMeta, nemesis_types::error::NemesisError> {
+        Err(nemesis_types::error::NemesisError::Other(
+            "not used".to_string(),
+        ))
+    }
+
+    async fn download_and_install(
+        &self,
+        _slug: &str,
+        _version: &str,
+        _target_dir: &str,
+    ) -> Result<nemesis_skills::types::InstallResult, nemesis_types::error::NemesisError> {
+        Err(nemesis_types::error::NemesisError::Other(
+            "not used".to_string(),
+        ))
+    }
+}
+
 #[tokio::test]
 async fn test_find_skills_tool_with_limit_zero_clamped_to_one() {
-    // limit=0 should be clamped to 1; the search should still execute (and fail
-    // because the registry is empty).
+    // 确定性重钉（BUG-20270102-008）：旧 `is_ok() || is_err()` 恒真断言
+    // 零验证，且罩着的是「空注册表 = 确定性 Err(no registries
+    // configured)」（registry.rs search_all 空表臂）。limit=0 被
+    // memory_skills.rs clamp(1,50) 到 1：假注册表 51 条下——clamp 失效
+    // （limit 直传）→ take(0) = 空 → "No skills found"；clamp 生效 →
+    // 恰 1 条 → "Found 1 skill(s)"。上/下沿计数可观测。
     let registry = Arc::new(nemesis_skills::registry::RegistryManager::new_empty());
+    registry.add_registry(Arc::new(FiftyOneSkillRegistry));
     let tool = FindSkillsTool::new(registry);
     let ctx = RequestContext::new("web", "c1", "u1", "s1");
     let r = tool.execute(r#"{"query": "x", "limit": 0}"#, &ctx).await;
-    // Empty registry -> search returns Ok(empty vec) -> "No skills found"
-    // OR error from search failure. Either way, no panic.
-    assert!(r.is_ok() || r.is_err());
+    let out = r.expect("limit=0 clamp 后必须照常执行成功");
+    assert!(
+        out.contains("Found 1 skill(s)"),
+        "limit=0 必须 clamp 到 1（假注册表 51 条可观测）: {out}"
+    );
 }
 
 #[tokio::test]
 async fn test_find_skills_tool_with_limit_above_max_clamped() {
+    // 确定性重钉（BUG-20270102-008，同上）：limit=9999 被 clamp 到 50。
+    // 假注册表 51 条下——clamp 失效（9999 直传）→ 51 条全回
+    // "Found 51 skill(s)"；clamp 生效 → 恰 50 条 "Found 50 skill(s)"。
     let registry = Arc::new(nemesis_skills::registry::RegistryManager::new_empty());
+    registry.add_registry(Arc::new(FiftyOneSkillRegistry));
     let tool = FindSkillsTool::new(registry);
     let ctx = RequestContext::new("web", "c1", "u1", "s1");
     let r = tool
         .execute(r#"{"query": "test", "limit": 9999}"#, &ctx)
         .await;
-    // Should be clamped to 50 and either succeed (empty) or fail gracefully.
-    assert!(r.is_ok() || r.is_err());
+    let out = r.expect("limit=9999 clamp 后必须照常执行成功");
+    assert!(
+        out.contains("Found 50 skill(s)"),
+        "limit=9999 必须 clamp 到 50（假注册表 51 条可观测）: {out}"
+    );
 }
 
 // ===========================================================================

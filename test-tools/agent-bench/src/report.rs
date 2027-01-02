@@ -234,6 +234,7 @@ pub(crate) fn scenario_model(name: &str) -> &'static str {
     match name {
         "context_integrity" => "testai-9.3",
         "identifier_survival" => "testai-sum-1.0",
+        "compaction_archive" => "testai-arch-1.0",
         "tool_parallel_batch" => "testai-2.1",
         "security_boundary_block" => "testai-5.0",
         // 饱和场景：饱和臂（B5_BUSY 工具回合）与人消息臂共用同一
