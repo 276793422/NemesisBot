@@ -5673,3 +5673,43 @@ fn test_security_config_chains_roundtrip() {
         "空 chains 不得落盘（skip_serializing_if Vec::is_empty）"
     );
 }
+
+// BUG-20270102-012：qps/burst 显式 0 = 钉 1 生效（**不**回落缺省 20/40）。
+// 投影注释曾写「0 无语义 = 回落缺省」与行为（.max(1)）相悖——契约漂移。
+// 本测试钉死实际契约：0 是「关到最小流量」的最近意图，钉 1 保网关活着；
+// 键缺席/类型怪仍走缺省 20/40（resolve 层 num() 的 unwrap_or 方向不变）；
+// max_concurrent_streams 的 0 是「不限并发」哨兵，透传不钳。
+#[test]
+fn test_rate_limit_zero_clamps_to_one_not_default() {
+    // typed 直读路径：显式 0 → 1（非缺省 20/40）。
+    let cfg = crate::misc::RateLimitConfig {
+        enabled: true,
+        qps: 0,
+        burst: 0,
+        max_concurrent_streams: 0,
+    };
+    let s = cfg.settings();
+    assert_eq!(s.qps, 1, "qps 显式 0 必须钉 1，不得回落缺省 20");
+    assert_eq!(s.burst, 1, "burst 显式 0 必须钉 1，不得回落缺省 40");
+    assert_eq!(
+        s.max_concurrent_streams, 0,
+        "max_concurrent_streams 0 是不限哨兵，透传不得钳"
+    );
+
+    // raw-JSON resolve 路径（与 typed 共用 settings() 投影）：同契约。
+    let raw = serde_json::json!({
+        "security": { "rate_limit": { "enabled": true, "qps": 0, "burst": 0 } }
+    });
+    let s2 = resolve_rate_limit(Some(&raw));
+    assert_eq!(s2.qps, 1, "resolve 路径显式 qps 0 必须钉 1");
+    assert_eq!(s2.burst, 1, "resolve 路径显式 burst 0 必须钉 1");
+
+    // 键缺席 = 缺省透传（20/40/4），0-钳不影响缺席语义。
+    let absent = resolve_rate_limit(Some(&serde_json::json!({})));
+    assert_eq!(absent.qps, DEFAULT_RATE_LIMIT_QPS);
+    assert_eq!(absent.burst, DEFAULT_RATE_LIMIT_BURST);
+    assert_eq!(
+        absent.max_concurrent_streams,
+        DEFAULT_RATE_LIMIT_MAX_CONCURRENT_STREAMS
+    );
+}

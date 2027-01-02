@@ -827,9 +827,11 @@ impl Default for RateLimitConfig {
 
 impl RateLimitConfig {
     /// 运行参数投影（钳制逻辑单一真相源，#25）：qps/burst 钳下界 1
-    /// （0 无语义 = 回落缺省，防误配把网关整体关死）；`max_concurrent_
-    /// streams` 0 = 不限并发只限 QPS（有语义，透传）。raw-JSON 解析
-    /// （[`crate::resolve_rate_limit`]）与 typed 直读共用本投影。
+    /// （显式 0 按 1 生效——刻意**不**回落缺省 20/40：0 的最近意图是
+    /// 「关到最小流量」，回落缺省反而放大误配流量；下界 1 防 0 把
+    /// 网关整体关死）；`max_concurrent_streams` 0 = 不限并发只限 QPS
+    /// （有语义，透传）。raw-JSON 解析（[`crate::resolve_rate_limit`]）
+    /// 与 typed 直读共用本投影。
     pub fn settings(&self) -> crate::RateLimitSettings {
         crate::RateLimitSettings {
             enabled: self.enabled,
