@@ -338,7 +338,10 @@ pub struct SharedResources {
     /// 与项目 loop 的 ToolEventHook、评估引擎共用同一 Arc（会话键天然
     /// 隔离）；集群 loop 传 None（worker 永无 goal 绑定，捕获只进不出）。
     /// None（headless / 非 goals 构建）= 零捕获。
-    #[cfg(feature = "goals")]
+    /// （BUG-20270102-014）字段恒在场：goal_material 模块恒开（捕获恒开），
+    /// 类型两臂同型；此前字段 `#[cfg(feature = "goals")]` 与构造点
+    /// `#[cfg(not(feature = "goals"))] goal_material: None` 方向相反，
+    /// 非 goals 裁剪组合 E0560（trim-matrix 两腿连红实证）。
     pub goal_material: Option<Arc<nemesis_agent::goal_material::GoalMaterialRegistry>>,
 }
 
@@ -406,7 +409,6 @@ impl Default for SharedResources {
             board_home: PathBuf::default(),
             #[cfg(all(feature = "board", feature = "cluster"))]
             board_event_hub: None,
-            #[cfg(feature = "goals")]
             goal_material: None,
         }
     }
