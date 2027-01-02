@@ -122,10 +122,18 @@ fn resume_issue_review(deps: &BoardReviewDeps, issue_id: i64) -> ResumeOutcome {
             let deps2 = deps.clone();
             let draft = issue.clone();
             tokio::spawn(async move {
-                let _ = crate::board::orchestration::requirement_dev::draft::on_draft_delivered(
-                    &deps2, &draft,
-                )
-                .await;
+                // BUG-20270102-015：失败必须可见——清档已在 spawn 前完成，吞 Err = 恢复静默降级（重启/人工兜底）无痕，兄弟重启恢复臂同款 warn 纪律。
+                if let Err(e) =
+                    crate::board::orchestration::requirement_dev::draft::on_draft_delivered(
+                        &deps2, &draft,
+                    )
+                    .await
+                {
+                    warn!(
+                        "[BoardReview] resume：起草单 {} 补跑交付处理失败（恢复降级至重启恢复/人工 retrigger）：{e}",
+                        draft.number
+                    );
+                }
             });
             return ResumeOutcome::Launched;
         }
