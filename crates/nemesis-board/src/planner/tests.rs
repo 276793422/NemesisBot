@@ -910,6 +910,93 @@ fn shared_touch_transitive_chain_is_accepted() {
     assert_eq!(plan.len(), 3);
 }
 
+// ---------------------------------------------------------------------------
+// BUG-20270102-010：[TOUCH] 路径比较键归一——分隔符/./前缀/尾斜杠恒归一，
+// 大小写折叠仅 Windows（Linux 上 case 变体是真实不同文件）。
+// ---------------------------------------------------------------------------
+
+/// 分隔符变体（`\` vs `/`）归一后判交（两平台恒拦）：Windows 上反斜杠
+/// 声明与正斜杠同文件；Linux 上反斜杠文件名是病态形态，归一取舍与
+/// checkpoint path_key 家族一致。
+#[test]
+fn shared_touch_separator_variant_is_rejected() {
+    let raw = r#"[
+        {"title":"甲","acceptance_criteria":"[TOUCH] src\\common.h","depends_on":[]},
+        {"title":"乙","acceptance_criteria":"[TOUCH] src/common.h","depends_on":[]}
+    ]"#;
+    let err = parse_plan(raw).expect_err("分隔符变体归一后必须判交");
+    assert!(err.message.contains("共享文件冲突"), "{err}");
+    assert!(
+        err.message.contains("src/common.h"),
+        "回灌须点名归一形态路径: {err}"
+    );
+}
+
+/// `./` 前缀与尾斜杠变体归一后判交（两平台恒拦）。
+#[test]
+fn shared_touch_prefix_and_trailing_slash_variants_are_rejected() {
+    let raw = r#"[
+        {"title":"甲","acceptance_criteria":"[TOUCH] ./src/common.h","depends_on":[]},
+        {"title":"乙","acceptance_criteria":"[TOUCH] src/common.h/","depends_on":[]}
+    ]"#;
+    let err = parse_plan(raw).expect_err("./前缀与尾斜杠变体归一后必须判交");
+    assert!(
+        err.message.contains("src/common.h"),
+        "回灌须点名归一形态路径: {err}"
+    );
+}
+
+/// 大小写变体（Windows-only 判交）：NTFS 大小写不敏感，`SRC/Common.h`
+/// 与 `src/common.h` 同文件，精确等值假阴性 = R-9 旁路（对齐
+/// BUG-20261226-008/009 判例）。
+#[cfg(windows)]
+#[test]
+fn shared_touch_case_variant_is_rejected_on_windows() {
+    let raw = r#"[
+        {"title":"甲","acceptance_criteria":"[TOUCH] SRC/Common.h","depends_on":[]},
+        {"title":"乙","acceptance_criteria":"[TOUCH] src/common.h","depends_on":[]}
+    ]"#;
+    let err = parse_plan(raw).expect_err("Windows 上大小写变体必须判交");
+    assert!(err.message.contains("共享文件冲突"), "{err}");
+}
+
+/// 大小写变体（Linux 放行）：case-sensitive 文件系统上两声明是真实不同
+/// 文件——折叠会制造假冲突延后风暴；平台分叉语义在此钉死。
+#[cfg(not(windows))]
+#[test]
+fn shared_touch_case_variants_are_distinct_on_linux() {
+    let raw = r#"[
+        {"title":"甲","acceptance_criteria":"[TOUCH] SRC/Common.h","depends_on":[]},
+        {"title":"乙","acceptance_criteria":"[TOUCH] src/common.h","depends_on":[]}
+    ]"#;
+    parse_plan(raw).expect("Linux 上 case 变体是不同文件，必须放行");
+}
+
+/// 单子单内重复声明按归一键去重（`common.h` 与 `COMMON.h` Windows 记 1
+/// 条；Linux 记 2 条——语义与判交口径一致）。
+#[test]
+fn parse_touch_paths_dedups_by_normalized_key() {
+    let ac = "[TOUCH] common.h\n[TOUCH] ./common.h\n[TOUCH] common.h/";
+    let paths = parse_touch_paths(ac);
+    assert_eq!(paths.len(), 1, "前缀/尾斜杠变体必须去重为一条: {paths:?}");
+    assert_eq!(paths[0], "common.h");
+    let ac_case = "[TOUCH] common.h\n[TOUCH] COMMON.H";
+    let paths_case = parse_touch_paths(ac_case);
+    if cfg!(windows) {
+        assert_eq!(
+            paths_case.len(),
+            1,
+            "Windows case 变体必须去重: {paths_case:?}"
+        );
+    } else {
+        assert_eq!(
+            paths_case.len(),
+            2,
+            "Linux case 变体是不同路径: {paths_case:?}"
+        );
+    }
+}
+
 /// 长链 + 分支汇合形态（真实 planner 输出形状）放行：main.rs 由 8 骨架
 /// → 9 锁文件 → 10 核心 → 11 集成四段链串行（11 触 main.rs，8 也触），
 /// 8-11 传递可达；另一路径组（a.md/b.md 各自独立）不干扰。

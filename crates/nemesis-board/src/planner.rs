@@ -852,18 +852,43 @@ mod tests;
 /// R-9（goal）：解析 acceptance_criteria 里的 `[TOUCH] <路径>` 行——
 /// 子单写资源声明，调度互斥与交付回传清单的素材。非 [TOUCH] 行忽略；
 /// 路径 trim 后去空；相对路径形态不做强校验（宽容解析）。
+/// 提取后统一过 [`normalize_touch_path`] 比较键归一（BUG-20270102-010）：
+/// 全部消费点（共享文件分析 / R-9 互斥谓词 / replan 冲突图 / prd_gate
+/// 并集去重）都是「按路径相等判交」，原始拼写精确等值在 Windows 大小写
+/// 不敏感文件系统上被拼写变体旁路——归一在解析漏斗单点做，消费方全部
+/// 自动继承。
 pub fn parse_touch_paths(acceptance_criteria: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in acceptance_criteria.lines() {
         let t = line.trim();
         if let Some(p) = t.strip_prefix("[TOUCH]") {
-            let p = p.trim();
-            if !p.is_empty() && !out.iter().any(|x| x == p) {
-                out.push(p.to_string());
+            let p = normalize_touch_path(p.trim());
+            if !p.is_empty() && !out.iter().any(|x| x == &p) {
+                out.push(p);
             }
         }
     }
     out
+}
+
+/// `[TOUCH]` 路径比较键（BUG-20270102-010）。分隔符归一恒做：`\`→`/`、
+/// 剥 `./` 前缀（循环剥，`././a` 亦归一）、剥尾部 `/`（`src/` 与 `src`
+/// 同一处）；大小写折叠仅 Windows——Linux 上 case 变体是真实不同文件，
+/// 折叠会制造假冲突延后风暴。家族形态对齐 checkpoint `path_key`
+/// （BUG-20261226-008/009 判例：判重键必须与文件系统语义同口径）；不
+/// 上收 utils 单点：checkpoint 键处理绝对路径 `\\?\` 前缀族，本键只管
+/// 仓库相对声明，域不同。
+fn normalize_touch_path(p: &str) -> String {
+    let mut s = p.replace('\\', "/");
+    while let Some(stripped) = s.strip_prefix("./") {
+        s = stripped.to_string();
+    }
+    let s = s.trim_end_matches('/');
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s.to_string()
+    }
 }
 
 /// NB-43（输入基线缺失事故，2026-12-15）：解析 acceptance_criteria 里的
