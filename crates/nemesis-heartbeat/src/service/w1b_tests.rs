@@ -206,7 +206,7 @@ fn test_w1b_config_interval_boundaries() {
 
 #[test]
 fn test_w1b_build_prompt_non_utf8_skips_loud_without_overwrite() {
-    // BUG-20270102-003：非 UTF-8 HEARTBEAT.md = 读失败（read_text_capped
+    // BUG-20270102-004：非 UTF-8 HEARTBEAT.md = 读失败（read_text_capped
     // strict），不再 lossy 出乱码 prompt（旧行为坏编码文件每拍静默跑乱码
     // 零痕迹）。新契约：空 prompt（tick 诚实跳过）+ 不 panic + 用户文件
     // 原字节保留（兜底模板 exists 守卫不覆写）+ loud 留痕（文件日志

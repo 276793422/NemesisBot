@@ -82,7 +82,7 @@ pub struct HeartbeatConfig {
 /// `Instant + interval` 对 u64::MAX 秒 panic，BUG-20261114-057）。
 const MAX_INTERVAL_MINUTES: u64 = 30 * 24 * 60;
 
-/// HEARTBEAT.md 注入面读帽（BUG-20270102-003，整读族 1 MiB 族值——与
+/// HEARTBEAT.md 注入面读帽（BUG-20270102-004，整读族 1 MiB 族值——与
 /// pipe_cap::PIPE_CAPTURE_CAP_BYTES / skills lint::MAX_SURFACE_FILE_BYTES 同值）。
 const HEARTBEAT_MD_READ_CAP: usize = 1024 * 1024;
 
@@ -421,7 +421,7 @@ impl HeartbeatService {
 
         let heartbeat_path = std::path::Path::new(workspace).join("HEARTBEAT.md");
 
-        // BUG-20270102-003：整读族封顶（20261229-007 横向漏点，工作区文件每拍注入）。
+        // BUG-20270102-004：整读族封顶（20261229-007 横向漏点，工作区文件每拍注入）。
         match nemesis_utils::fsutil::read_text_capped(&heartbeat_path, HEARTBEAT_MD_READ_CAP) {
             Ok(content) => {
                 // Check if file is empty (only comments or blank lines)
@@ -448,7 +448,7 @@ impl HeartbeatService {
                 )
             }
             Err(e) => {
-                // BUG-20270102-003：读失败/非 UTF-8 loud 留痕不静默（旧 lossy
+                // BUG-20270102-004：读失败/非 UTF-8 loud 留痕不静默（旧 lossy
                 // 行为坏编码文件每拍静默跑乱码零痕迹）；兜底模板尝试受 exists
                 // 守卫，不覆写既有文件。
                 tracing::warn!(
@@ -905,7 +905,7 @@ fn build_prompt_from_workspace(workspace: &Option<String>) -> String {
 
     let heartbeat_path = std::path::Path::new(workspace).join("HEARTBEAT.md");
 
-    // BUG-20270102-003：整读族封顶（20261229-007 横向漏点，工作区文件每拍注入）。
+    // BUG-20270102-004：整读族封顶（20261229-007 横向漏点，工作区文件每拍注入）。
     match nemesis_utils::fsutil::read_text_capped(&heartbeat_path, HEARTBEAT_MD_READ_CAP) {
         Ok(content) => {
             if is_heartbeat_file_empty_static(content.as_bytes()) {
@@ -931,7 +931,7 @@ fn build_prompt_from_workspace(workspace: &Option<String>) -> String {
             )
         }
         Err(e) => {
-            // BUG-20270102-003：读失败/非 UTF-8 loud 留痕不静默（旧 lossy 行为
+            // BUG-20270102-004：读失败/非 UTF-8 loud 留痕不静默（旧 lossy 行为
             // 坏编码文件每拍静默跑乱码零痕迹）；兜底模板尝试受 exists 守卫，
             // 不覆写既有文件。
             tracing::warn!(

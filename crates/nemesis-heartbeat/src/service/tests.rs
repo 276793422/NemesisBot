@@ -300,7 +300,7 @@ fn test_create_default_template_never_overwrites_existing_content() {
     );
 }
 
-/// BUG-20270102-003 回归锁：HEARTBEAT.md 超帽（>1 MiB）时生产 tick 读路径
+/// BUG-20270102-004 回归锁：HEARTBEAT.md 超帽（>1 MiB）时生产 tick 读路径
 /// （build_prompt_from_workspace）封顶——prompt 有界、带诚实截断标记、
 /// 头部任务行保留、仍判非空照常驱动心跳（截尾语义 = 保头 + 文末标记，
 /// 与整读族 read_text_capped 契约一致）。修复前裸 fs::read 全文进内存
@@ -333,7 +333,7 @@ fn oversized_heartbeat_md_prompt_is_capped_with_marker() {
     );
 }
 
-/// BUG-20270102-003 帽内透传：正常大小 HEARTBEAT.md 内容逐字节进 prompt，
+/// BUG-20270102-004 帽内透传：正常大小 HEARTBEAT.md 内容逐字节进 prompt，
 /// 不误伤（截断逻辑不触碰帽内文件）。
 #[test]
 fn normal_size_heartbeat_md_prompt_is_uncapped_passthrough() {

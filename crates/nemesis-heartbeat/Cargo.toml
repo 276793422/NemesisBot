@@ -9,7 +9,7 @@ edition.workspace = true
 nemesis-path = { workspace = true }
 # 心跳排除通道集合与 nemesis-types 的内部通道语义对照（刻意不同，见 service.rs 注释）。
 nemesis-types = { workspace = true }
-# 整读族封顶单一出口（BUG-20270102-003：fsutil::read_text_capped）。
+# 整读族封顶单一出口（BUG-20270102-004：fsutil::read_text_capped）。
 nemesis-utils = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
