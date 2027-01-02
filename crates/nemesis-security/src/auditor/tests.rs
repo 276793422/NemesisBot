@@ -3699,6 +3699,100 @@ fn session_allow_all_is_session_scoped() {
     assert_eq!(state.status("agent:main:session:s2"), None, "s2 不得被计数");
 }
 
+// BUG-20270102-016 回归锁：子代理血统兜底臂。
+
+fn ctx_subagent(root: &str) -> ApprovalContext {
+    ApprovalContext {
+        channel: "web".to_string(),
+        session_key: "subagent:442b394c-9b4f".to_string(),
+        root_session_key: root.to_string(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn session_allow_all_lineage_covers_subagent_calls_and_bumps_root() {
+    // 父会话开启全部放行 → 子代理（session_key=subagent:{uuid}）的工具卡
+    // 按根会话键兜底放行；bump/审计记**命中键**（根键），子代理键不虚计数。
+    let (auditor, state) = session_auditor();
+    state.set("agent:main:session:parent", true);
+    let ctx = ctx_subagent("agent:main:session:parent");
+    let (allowed, err, _) =
+        auditor.request_permission_with_ctx(&exec_request("sa6", "del x"), Some(&ctx));
+    assert!(allowed, "父会话开启时子代理卡必须被血统兜底放行");
+    assert!(err.is_none());
+    assert_eq!(
+        state.status("agent:main:session:parent").unwrap().2,
+        1,
+        "count 记根键（UI 面板按挂靠会话计数）"
+    );
+    assert_eq!(
+        state.status("subagent:442b394c-9b4f"),
+        None,
+        "子代理键不虚计数"
+    );
+}
+
+#[test]
+fn session_allow_all_lineage_requires_root_enabled() {
+    // 根会话未开启 → 兜底不命中，照旧人工卡（血统不扩散放行面）。
+    let (auditor, state) = session_auditor();
+    state.set("agent:main:session:other", true);
+    let ctx = ctx_subagent("agent:main:session:parent");
+    let (allowed, err, _) =
+        auditor.request_permission_with_ctx(&exec_request("sa7", "t"), Some(&ctx));
+    assert!(!allowed, "根会话未开启时子代理卡不得放行");
+    assert!(err.unwrap().contains("approval required"));
+    assert_eq!(state.status("subagent:442b394c-9b4f"), None);
+}
+
+#[test]
+fn session_allow_all_lineage_ignores_empty_and_self_root() {
+    // 血统键空（board/headless/cron 直发）或 == session_key（非子代理）：
+    // 不参与兜底——无血统的来源不因误填根键而获得放行。
+    let (auditor, state) = session_auditor();
+    state.set("agent:main:session:parent", true);
+
+    let empty_root = ctx_subagent("");
+    let (a1, e1, _) =
+        auditor.request_permission_with_ctx(&exec_request("sa8a", "t"), Some(&empty_root));
+    assert!(!a1, "根键空不参与兜底");
+    assert!(e1.unwrap().contains("approval required"));
+
+    let self_root = ApprovalContext {
+        channel: "web".to_string(),
+        session_key: "subagent:same".to_string(),
+        root_session_key: "subagent:same".to_string(),
+        ..Default::default()
+    };
+    let (a2, e2, _) =
+        auditor.request_permission_with_ctx(&exec_request("sa8b", "t"), Some(&self_root));
+    assert!(!a2, "根键 == session_key（自身）不参与兜底");
+    assert!(e2.unwrap().contains("approval required"));
+    // 根键在本测试被显式 set（enabled），status 恒 Some——断言点是 bump 计数
+    // 恒 0：两次兜底 miss 都不得把放行记到根键上。
+    assert_eq!(state.status("agent:main:session:parent").unwrap().2, 0);
+}
+
+#[test]
+fn session_allow_all_subagent_scoped_exact_key_still_works() {
+    // 精确臂优先：子代理键自身被开启（无血统兜底也成立的形态）照常命中，
+    // bump 记子代理键自身。
+    let (auditor, state) = session_auditor();
+    state.set("subagent:442b394c-9b4f", true);
+    let ctx = ctx_subagent("agent:main:session:parent");
+    let (allowed, err, _) =
+        auditor.request_permission_with_ctx(&exec_request("sa9", "t"), Some(&ctx));
+    assert!(allowed, "子代理键自身开启 = 精确命中");
+    assert!(err.is_none());
+    assert_eq!(state.status("subagent:442b394c-9b4f").unwrap().2, 1);
+    assert_eq!(
+        state.status("agent:main:session:parent"),
+        None,
+        "根键未被开启不虚计数"
+    );
+}
+
 #[test]
 fn session_allow_all_needs_session_context() {
     // ctx 缺席 / 会话键空（cron 等无主体来源）：无会话可挂，跳过本块

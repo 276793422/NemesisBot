@@ -418,6 +418,11 @@ pub(crate) fn approval_routing_metadata(
         "approval_session_key".to_string(),
         context.session_key.clone(),
     );
+    // BUG-20270102-016：根会话键随行——子代理审批卡的会话级全部放行按根键兜底。
+    m.insert(
+        "approval_root_session_key".to_string(),
+        context.root_key().to_string(),
+    );
     m
 }
 

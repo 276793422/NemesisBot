@@ -1341,6 +1341,14 @@ impl SecurityPlugin {
                 .get("approval_session_key")
                 .cloned()
                 .unwrap_or_default(),
+            // BUG-20270102-016：根会话键随行（loop 在 invocation metadata 填
+            // approval_root_session_key）——子代理审批卡的会话级全部放行按
+            // 根键兜底命中；缺键 = 无血统（旧链路/board 直发），不参与兜底。
+            root_session_key: invocation
+                .metadata
+                .get("approval_root_session_key")
+                .cloned()
+                .unwrap_or_default(),
             // 原始 args 透传——审批卡 diff 预览的数据源（preview 在
             // 挂起点生成，args 只在这里可）。
             tool_args: invocation.args.clone(),

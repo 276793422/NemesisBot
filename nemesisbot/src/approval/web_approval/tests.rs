@@ -1469,6 +1469,7 @@ fn ctx_request_routes_session_key_into_entry_and_journal() {
                 chat_id: "sess-9".to_string(),
                 sender_id: "user-1".to_string(),
                 session_key: "agent:main:session:sess-9".to_string(),
+                root_session_key: String::new(),
                 tool_args: serde_json::Value::Null,
                 batch_id: String::new(),
             };

@@ -340,13 +340,16 @@ fn gate_and_write_boundary_resolves_relative_paths_against_root() {
 
 // ---------------------------------------------------------------------------
 // K4b 审批路由键回归锁：rename 合成 write_file 的 invocation metadata 必须
-// 带与 dispatch 主路径（tool_dispatch.rs 构造点）同源的三个审批路由键。
+// 带与 dispatch 主路径（tool_dispatch.rs 构造点）同源的审批路由键。
 // 此前 gate_and_write 的 metadata 是空 HashMap——配置了 ask 审批策略时，
 // 管线层 3 提取出的 ApprovalContext 三键全空：IM 发起的审批卡落 Dashboard
 // 不回源对话（ChannelApprovalManager 按 chat_id 寻址，空 = 落默认管理器）、
 // 重启补裁 respond_stale 丢 session_key 无法回灌原会话。同函数内 guardian
 // 二审的 ApprovalContext 是单独填的（channel/chat_id/session_key 齐全），
 // auditor 侧漏填属遗漏非设计。
+// BUG-20270102-016：approval_root_session_key 随行——会话级全部放行对
+// 子代理（LSP 工具在子代理内触发时 session_key=subagent:{uuid}）按根键
+// 兜底命中，根键缺失 = 兜底臂永远失效。
 // ---------------------------------------------------------------------------
 
 /// 数据管线缺陷（键集随行）无行为红形态：回归锁 = 构造点纯函数 +
@@ -370,6 +373,27 @@ fn rename_write_invocation_carries_approval_routing_keys() {
         m.get("approval_session_key").map(String::as_str),
         Some("agent:main:session:covlsp"),
         "重启补裁必须能回灌原会话: {m:?}"
+    );
+    assert_eq!(
+        m.get("approval_root_session_key").map(String::as_str),
+        Some("agent:main:session:covlsp"),
+        "根键随行（主会话 root==session_key）: {m:?}"
+    );
+
+    // 子代理形态：根键 = 父会话键，与 session_key 分离（血统兜底依据）。
+    let mut sub = cov_ctx();
+    sub.session_key = "subagent:442b394c".to_string();
+    sub.root_session_key = "agent:main:session:parent".to_string();
+    let ms = approval_routing_metadata(&sub);
+    assert_eq!(
+        ms.get("approval_root_session_key").map(String::as_str),
+        Some("agent:main:session:parent"),
+        "子代理 LSP 卡必须携带父会话根键: {ms:?}"
+    );
+    assert_eq!(
+        ms.get("approval_session_key").map(String::as_str),
+        Some("subagent:442b394c"),
+        "子代理自身键保持不变: {ms:?}"
     );
 }
 

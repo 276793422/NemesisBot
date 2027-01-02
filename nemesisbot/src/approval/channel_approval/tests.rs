@@ -101,6 +101,7 @@ fn ctx_of(channel: &str, chat: &str) -> ApprovalContext {
         chat_id: chat.to_string(),
         sender_id: "u1".to_string(),
         session_key: String::new(),
+        root_session_key: String::new(),
         tool_args: serde_json::Value::Null,
         batch_id: String::new(),
     }
@@ -288,6 +289,7 @@ fn rich_ctx(channel: &str, chat: &str) -> ApprovalContext {
         chat_id: chat.to_string(),
         sender_id: "u1".to_string(),
         session_key: "agent:main:session:ctx-fwd".to_string(),
+        root_session_key: String::new(),
         tool_args: serde_json::json!({ "command": "cargo test -p x", "cwd": "C:/proj" }),
         batch_id: "batch-ctx-fwd".to_string(),
     }
@@ -474,6 +476,7 @@ async fn composite_web_card_carries_session_key_preview_and_batch_through_real_d
                 chat_id: "legacy".to_string(),
                 sender_id: "web-user".to_string(),
                 session_key: "agent:main:session:legacy".to_string(),
+                root_session_key: String::new(),
                 tool_args: serde_json::json!({
                     "command": format!("cargo test -p {id}"),
                     "cwd": "C:/proj",

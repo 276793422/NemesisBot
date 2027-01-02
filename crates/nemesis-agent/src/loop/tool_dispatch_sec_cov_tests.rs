@@ -766,11 +766,13 @@ async fn mcp_discover_stdio_command_hits_process_deny_rule_e2e() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn dispatch_approval_ctx_fills_all_six_fields() {
+fn dispatch_approval_ctx_fills_all_seven_fields() {
     // guardian 二审路径曾以 ..Default::default() 漏接 sender_id/tool_args/
     // batch_id 三字段：审批卡丢 diff 预览（tool_args 是预览唯一数据源）、
     // 并行批内不进批聚合（前端按 batch_id 过滤）、审计丢发起人。装配点
-    // 必须六字段全填（与 pipeline 主路径/limits/凭据路径对称）。
+    // 必须七字段全填（与 pipeline 主路径/limits/凭据路径对称）。
+    // BUG-20270102-016：root_session_key 随行——主/项目会话 root==session_key
+    // （非子代理），子代理形态 root=父会话键（会话级全部放行血统兜底依据）。
     let ctx = sec_ctx();
     let tool_args = serde_json::json!({"path": "/tmp/x", "content": "hi"});
 
@@ -780,12 +782,28 @@ fn dispatch_approval_ctx_fills_all_six_fields() {
     assert_eq!(got.sender_id, "covuser", "发起人必须随行（审计记录用）");
     assert_eq!(got.session_key, "agent:main:session:seccov");
     assert_eq!(
+        got.root_session_key, "agent:main:session:seccov",
+        "主会话 root==session_key（非子代理，不参与兜底）"
+    );
+    assert_eq!(
         got.tool_args, tool_args,
         "args 必须透传（卡片 diff 预览数据源）"
     );
     assert_eq!(
         got.batch_id, "batch-abc",
         "并行批内必须带批号（批聚合过滤键）"
+    );
+
+    // 子代理形态：RequestContext 根键被 spawn 侧设为父会话键，审批卡
+    // ApprovalContext 必须带同一血统键（auditor 兜底臂的输入）。
+    let mut sub_ctx = sec_ctx();
+    sub_ctx.session_key = "subagent:442b394c".to_string();
+    sub_ctx.root_session_key = "agent:main:session:parent".to_string();
+    let got_sub = dispatch_approval_ctx(&sub_ctx, serde_json::Value::Null, None);
+    assert_eq!(got_sub.session_key, "subagent:442b394c");
+    assert_eq!(
+        got_sub.root_session_key, "agent:main:session:parent",
+        "子代理卡必须携带父会话血统键"
     );
 
     let got_serial = dispatch_approval_ctx(&ctx, serde_json::Value::Null, None);

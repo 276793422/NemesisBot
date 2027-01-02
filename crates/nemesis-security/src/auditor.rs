@@ -251,6 +251,12 @@ pub struct ApprovalContext {
     /// bus，项目会话经 ProjectLoopManager 归属转发，同一 session_key 两种
     /// 归宿都命中）。空 = 旧链路/无会话上下文，补裁退化为纯记账。
     pub session_key: String,
+    /// 根会话键（BUG-20270102-016）：子代理工具调用的 session_key 是
+    /// `subagent:{uuid}`（父会话全部放行按键精确匹配不命中 → 卡片照弹，
+    /// 无人值守语义对子代理失效）。会话级全部放行在本键也兜底命中。
+    /// 空 = 无血统（board/headless/cron 直发），== session_key = 非子代理
+    /// （主/项目会话自身），两者都不参与兜底匹配。
+    pub root_session_key: String,
     /// 审批卡 diff 预览数据源：触发审批的工具调用原始
     /// args（pipeline 从 `ToolInvocation.args` 透传）。`Value::Null`
     /// （Default）= 无 args（旧调用方 / limits 直发路径），预览不产。
@@ -1629,14 +1635,32 @@ impl SecurityAuditor {
         // RequireApproval；estop 冻结在上游 dispatch 已拦。ctx 缺席/无会话
         // 键（cron 等）= 无会话可挂，跳过本块（fail-safe 走后续路径）。
         // 集群来源天然按键匹配：B 端集群会话键不匹配照旧弹卡。
+        // BUG-20270102-016：子代理工具调用 session_key = `subagent:{uuid}`，
+        // 父会话开启的全部放行按键精确匹配不命中 → 卡照弹，无人值守语义
+        // 对子代理失效（spawn 链每张子卡干等 300s 超时拒）。session_key
+        // 未命中时回退 root_session_key 兜底命中——血统键由 loop 侧装配
+        // （dispatch_approval_ctx / invocation metadata / lsp 路由元数据），
+        // 空或 == session_key（非子代理）不参与兜底；bump/审计仍记**命中键**
+        // （count 面板按真实挂靠会话计数）。
+        let allow_all_hit = (|| {
+            let sa = self.session_allow_all.read().clone()?;
+            let c = ctx?;
+            if !c.session_key.is_empty() && sa.check(&c.session_key) {
+                return Some((sa, c.session_key.clone()));
+            }
+            if !c.root_session_key.is_empty()
+                && c.root_session_key != c.session_key
+                && sa.check(&c.root_session_key)
+            {
+                return Some((sa, c.root_session_key.clone()));
+            }
+            None
+        })();
         if decision == SecurityDecision::RequireApproval
-            && let Some(sa) = self.session_allow_all.read().clone()
-            && let Some(c) = ctx
-            && !c.session_key.is_empty()
-            && sa.check(&c.session_key)
+            && let Some((sa, hit_key)) = allow_all_hit
         {
             self.allowed_count.fetch_add(1, Ordering::SeqCst);
-            sa.bump(&c.session_key);
+            sa.bump(&hit_key);
             let event = AuditEvent {
                 event_id: uuid::Uuid::new_v4().to_string(),
                 request: eff.clone(),
@@ -1652,7 +1676,7 @@ impl SecurityAuditor {
                 eff.op_type,
                 eff.target,
                 eff.danger_level,
-                c.session_key
+                hit_key
             );
             return (true, None, None, None);
         }

@@ -265,9 +265,11 @@ pub(crate) fn filter_defs_by_environment_constraints(
 }
 
 /// BUG-20261204-027：dispatch 族审批卡 ApprovalContext 单一装配点
-/// （guardian 二审/limits 超限/凭据确认三路径共用）——六字段全填；
+/// （guardian 二审/limits 超限/凭据确认三路径共用）——七字段全填；
 /// 此前 guardian 路径 `..Default::default()` 漏接三字段，发卡丢 diff
-/// 预览、并行批不聚合、审计丢发起人。禁再散写六字段字面量。
+/// 预览、并行批不聚合、审计丢发起人。禁再散写七字段字面量。
+/// BUG-20270102-016：root_session_key 随行——子代理审批卡的会话级全部
+/// 放行按根会话键兜底命中（session_key=subagent:{uuid} 精确匹配必不中）。
 #[cfg(feature = "security")]
 pub(crate) fn dispatch_approval_ctx(
     context: &RequestContext,
@@ -279,6 +281,7 @@ pub(crate) fn dispatch_approval_ctx(
         chat_id: context.chat_id.clone(),
         sender_id: context.user.clone(),
         session_key: context.session_key.clone(),
+        root_session_key: context.root_key().to_string(),
         tool_args,
         batch_id: batch_id.unwrap_or_default().to_string(),
     }
@@ -1539,6 +1542,12 @@ impl AgentLoop {
                         m.insert(
                             "approval_session_key".to_string(),
                             context.session_key.clone(),
+                        );
+                        // BUG-20270102-016：根会话键随行——子代理工具调用的
+                        // 会话级全部放行按根键兜底命中（auditor 血统臂）。
+                        m.insert(
+                            "approval_root_session_key".to_string(),
+                            context.root_key().to_string(),
                         );
                         // 并行批审批聚合（第三层）：批号
                         // 随行——pipeline 从元数据提取进 ApprovalContext，

@@ -112,6 +112,7 @@ fn ctx_of(channel: &str) -> ApprovalContext {
         chat_id: "chat-1".into(),
         sender_id: "user-1".into(),
         session_key: String::new(),
+        root_session_key: String::new(),
         tool_args: serde_json::Value::Null,
         batch_id: String::new(),
     }
