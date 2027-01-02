@@ -76,7 +76,7 @@ const router = useRouter()
 const { request } = useWSAPI()
 const { allowAllBySession, sessionAllowAvailable, refreshSessionAllow, setSessionAllow } =
   useSessionAllowAll()
-const { sessionEffort, effortMarkFor, effortNoteFor, showShare, showDelegate, setSessionEffort } =
+const { sessionEffort, effortMarkFor, effortNoteFor, showShare, showDelegate, showHistoryPicker, setSessionEffort } =
   useComposerTools()
 
 /** 思考强度下拉切换（接值解包；无会话 id 时 select 已禁用不会触发）。 */
@@ -1080,6 +1080,13 @@ function subagentElapsed(row: Record<string, unknown>): string {
           :disabled="!props.sessionId || !!resolvedProject"
           @click="showDelegate = true"
         >🤝 委派</button>
+        <!-- 历史重发（/history 同款浮层，渲染在 ChatPanel） -->
+        <button
+          class="srp-tool-btn"
+          title="历史重发：检查本会话用户历史消息，选中可编辑重发（/history）"
+          :disabled="!props.sessionId"
+          @click="showHistoryPicker = true"
+        >🕘 历史重发</button>
         <select
           class="srp-tool-btn srp-effort-select"
           :value="sessionEffort"

@@ -80,6 +80,9 @@ pub const BUILTIN_SLASH_COMMANDS: &[&str] = &[
     "approve",
     "deny",
     "discipline",
+    // （2027-01-02 历史消息选择器）Dashboard 前端拦截开浮层；loop gate
+    // 同名静态回复臂给无浮层通道（IM/headless）诚实指路。
+    "history",
 ];
 
 /// Check if a channel is an internal channel.

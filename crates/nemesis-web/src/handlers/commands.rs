@@ -31,6 +31,8 @@ fn builtin_display_meta(name: &str) -> (&'static str, &'static str) {
         "approve" => ("审批卡回执：同意", "<id>"),
         "deny" => ("审批卡回执：拒绝", "<id>"),
         "discipline" => ("纪律模式切换（本会话）", "[on|off [理由]]"),
+        // （2027-01-02 历史消息选择器）清单扩项同步补 UI 标签。
+        "history" => ("历史消息列表（选择旧消息重发）", ""),
         _ => ("内置命令", ""),
     }
 }

@@ -27,7 +27,6 @@
 
 use nemesis_path::default_path_manager;
 use rusqlite::Connection;
-use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -201,6 +200,19 @@ fn recover_and_open(open_err: &rusqlite::Error) -> Result<(Connection, bool), St
             return Ok((c, true));
         }
         // 侧车清理后仍打不开 = 主库页级损坏（头在体坏）→ 落全量重建。
+    }
+    // 库位被目录占住（外部误建/异常残留——SQLite 自身不会建目录）：
+    // `remove_file` 对目录恒败，落进下面的删除阶梯只会把 10 次退避重试
+    // （约 4.4s，全程持 INDEX 锁）白付在**每一次**索引访问上
+    // （append/search/reindex 各一次）——「非 BUSY 失败 = 零成本快失败」
+    // 的前提（见 [`OPEN_RETRY_BACKOFF`]）在这形态下不成立。且目录树不是
+    // 本模块产物，不代删。诚实快失败：零成本、下次调用照常真重试（恢复
+    // 语义不变——阻塞物移除后下一次访问即恢复），错误信息点名形态。
+    if path.is_dir() {
+        return Err(format!(
+            "索引库打开失败（{open_err}）：库位 {} 被目录占用（非本模块产物，不自动删除；移除该目录后自动重建）",
+            path.display()
+        ));
     }
     let mut removed = 0usize;
     for suffix in ["-journal", "-wal", "-shm", ""] {
@@ -530,16 +542,22 @@ fn index_one_jsonl(path: &std::path::Path, stem: &str) -> (bool, bool) {
             return;
         }
         // Re-indexing a changed file: clear its rows first.
-        // BUG-20261211-009 读侧失败臂加固①：先开文件再做 DELETE——open
-        // 失败（Windows AV/索引器瞬时排他锁是常态不是异常）在任何 DB
-        // 变更前让位：旧行原样保留（陈旧但完整 > 清空），且不登记 mtime
-        // （下轮重试整文件重建）。旧序（DELETE → open）在 open 失败臂
-        // 会把「旧行已清 + 零行插入 + mtime 登记」固化成持久空索引——
-        // 后续 reindex 按 fresh 跳过，会话在 FTS 里失踪到 mtime 再变
-        // （静默会话永久失踪；FTS 正常返回空 → 线性兜底也不触发），正是
-        // BUG-20261115-029 注释点名的「半途失败仍登记 mtime」毒化形态
-        // 的读侧残留（其修复只堵了下方插行臂）。
-        let Ok(file) = std::fs::File::open(path) else {
+        // BUG-20261211-009 读侧失败臂加固①：先读文件再做 DELETE——读失败
+        // （open 失败 = Windows AV/索引器瞬时排他锁是常态不是异常；行读 IO
+        // 失败 = `.jsonl` 位被目录占位等）在任何 DB 变更前让位：旧行原样
+        // 保留（陈旧但完整 > 清空），且不登记 mtime（下轮重试整文件
+        // 重建）。旧序（DELETE → open）在 open 失败臂会把「旧行已清 +
+        // 零行插入 + mtime 登记」固化成持久空索引——后续 reindex 按
+        // fresh 跳过，会话在 FTS 里失踪到 mtime 再变（静默会话永久失踪；
+        // FTS 正常返回空 → 线性兜底也不触发），正是 BUG-20261115-029
+        // 注释点名的「半途失败仍登记 mtime」毒化形态的读侧残留（其修复
+        // 只堵了下方插行臂）。
+        // 2027-01-02（历史消息选择器批）：读内核换 [`read_record_lines`]
+        // ——整文件读成功/失败二值。原加固②「读完整性闸」（流式行读 Err
+        // 中断 → 不登记）由「读失败整体让位」承接，且让位更早（DELETE
+        // 之前，旧行不再被半途回滚）；撕裂行（非法 UTF-8）不再中断索引
+        // （旧行为：其后全部记录永不了索引，见 [`read_record_lines`] 注）。
+        let Ok(lines) = read_record_lines(path) else {
             return;
         };
         // BUG-20261115-029 横向加固：清旧行失败 = 库写锁被外部持有
@@ -556,35 +574,46 @@ fn index_one_jsonl(path: &std::path::Path, stem: &str) -> (bool, bool) {
         {
             return;
         }
-        // BUG-20261211-009 读侧失败臂加固②（读完整性闸）：行读 IO 失败
-        // （磁盘瞬态等）= 半索引——与下方插行失败臂同纪律：不登记 mtime
-        // （部分行留 DB，下轮 DELETE-first 整文件重建自愈），否则尾部
-        // 缺口持久到 mtime 再变（029 注释原文形态）。解密/解析失败行
-        // 照旧跳行（明文放行语义，不构成读失败）。
-        let mut fully_read = true;
-        for (seq, line) in std::io::BufReader::new(file).lines().enumerate() {
-            let Ok(line) = line else {
-                fully_read = false;
-                break;
-            };
+        // 解密/解析失败行照旧跳行（明文放行语义，不构成读失败）。
+        for (seq, line) in lines.iter().enumerate() {
             // BUG-20261115-029 横向加固：插行失败（BUSY 残余/
             // 磁盘满等瞬态）不登记 mtime——登记会让后续 reindex
             // 恒跳过本文件，半索引尾部缺口持久到 mtime 再变；
             // 不登记则下轮 DELETE-first 整文件重建自愈（幂等）。
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(
-                nemesis_utils::storage_enc::decrypt_line(&line).trim(),
+                nemesis_utils::storage_enc::decrypt_line(line).trim(),
             ) && insert_row(conn, stem, seq, &v).is_err()
             {
                 return;
             }
         }
-        if !fully_read {
-            return;
-        }
         indexed.insert(stem.to_string(), mtime);
         did_index = true;
     });
     (did_index, skipped_fresh)
+}
+
+/// 会话 jsonl 的记录行读取——与 `chat_log::read_chat_log` **同一解码内核**
+/// （`decode_jsonl_lines`；BUG-20261222-009 读侧逐行隔离纪律在读侧两处
+/// 补齐，2027-01-02 历史消息选择器批——该轮修复了 chat_log/replay 读视图，
+/// 检索索引与线性降级两个读侧同形态漏网）：
+/// - **坐标系同源**：返回 Vec 的下标 = `read_chat_log` 的 raw 行号坐标
+///   （`total - 1`）——空白行不入返回值、坏行（撕裂/粘行）占位只损失
+///   自身。`HistoryHit.seq` 与 `read_chat_log(key, 1, Some(seq + 1))`
+///   取回同一行由构造保证（选择器「搜索命中 → 取整行/上下文」的往返
+///   契约）。旧 `BufReader::lines()` 形态计空白行——空白行之后 seq 与
+///   读面坐标错位，往返取到相邻行；
+/// - **撕裂行不断流**：旧形态在非法 UTF-8 行（崩溃劈中多字节字符的
+///   撕裂尾，-012 撤逐条 repair 后与下一条粘成一行永驻）Err 即中断——
+///   其后全部记录**永不了索引**（不登记 mtime → 每轮重读每轮断在同一
+///   行；FTS 返回成功不触发线性回落，线性臂同形态同断流）：该会话
+///   撕裂点之后的消息对检索永久失踪，读面却照常显示。坏行本身降级为
+///   U+FFFD 文本 → JSON 解析失败跳行，纪律不变；
+/// - **整文件读成功/失败二值**：无「半索引」中间态——读失败由调用方
+///   整体让位（索引臂在 DELETE 之前，旧行保留且不登记）。
+fn read_record_lines(path: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let bytes = std::fs::read(path)?;
+    Ok(nemesis_utils::file::decode_jsonl_lines(&bytes).0)
 }
 
 /// v3 树内会话 chat_log 目标清单（批次 1 (g)）：`(jsonl 路径, 索引 stem)`。
@@ -793,37 +822,57 @@ fn ceil_char_boundary(s: &str, i: usize) -> usize {
 /// Query across sessions. FTS path first; on any DB failure degrade to a
 /// linear grep-style scan of the JSONL dir (goal §八 fallback).
 pub fn search(query: &str, limit: usize) -> Vec<HistoryHit> {
+    search_inner(query, limit, None)
+}
+
+/// Session-scoped search（2027-01-02 历史消息选择器）。索引 session_key
+/// 恒为 [`stem_of`]（reindex 与增量 append 两臂同源）——线性降级臂的
+/// `HistoryHit.session_key` 同值，两臂同一 stem 过滤。命中 `seq` = jsonl
+/// 物理行号（0-based），与 `read_chat_log` 的 `before_index` 同一坐标系：
+/// 取整行 = `read_chat_log(key, 1, Some(seq + 1))`。
+pub fn search_in_session(query: &str, limit: usize, session_key: &str) -> Vec<HistoryHit> {
+    search_inner(query, limit, Some(&stem_of(session_key)))
+}
+
+/// `session_stem` = `None` 跨会话 / `Some(stem)` 限单会话。
+fn search_inner(query: &str, limit: usize, session_stem: Option<&str>) -> Vec<HistoryHit> {
     let limit = limit.clamp(1, 100);
     if query.trim().is_empty() {
         return Vec::new();
     }
-    if let Some(hits) = search_fts(query, limit) {
+    if let Some(hits) = search_fts(query, limit, session_stem) {
         return hits;
     }
-    search_linear(query, limit)
+    search_linear(query, limit, session_stem)
 }
 
-fn search_fts(query: &str, limit: usize) -> Option<Vec<HistoryHit>> {
+/// `session_stem` = `None` 跨会话（SQL 与参数同改造前逐字节一致）/
+/// `Some(stem)` 追加 `AND session_key = ?3`（静态 SQL，零动态拼接）。
+fn search_fts(query: &str, limit: usize, session_stem: Option<&str>) -> Option<Vec<HistoryHit>> {
     with_conn(|conn, _| {
         let expr = match_expr(query);
-        let mut stmt = conn
-            .prepare(
+        let sql = match session_stem {
+            None => {
                 "SELECT session_key, seq, role, timestamp, content \
                  FROM history_fts WHERE history_fts MATCH ?1 \
-                 ORDER BY rank LIMIT ?2",
-            )
-            .ok()?;
-        let rows = stmt
-            .query_map(rusqlite::params![expr, limit as i64], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })
-            .ok()?;
+                 ORDER BY rank LIMIT ?2"
+            }
+            Some(_) => {
+                "SELECT session_key, seq, role, timestamp, content \
+                 FROM history_fts WHERE history_fts MATCH ?1 \
+                 AND session_key = ?3 \
+                 ORDER BY rank LIMIT ?2"
+            }
+        };
+        let mut stmt = conn.prepare(sql).ok()?;
+        let rows = match session_stem {
+            None => stmt
+                .query_map(rusqlite::params![expr, limit as i64], map_hit_row)
+                .ok()?,
+            Some(stem) => stmt
+                .query_map(rusqlite::params![expr, limit as i64, stem], map_hit_row)
+                .ok()?,
+        };
         let mut hits = Vec::new();
         for row in rows.flatten() {
             hits.push(HistoryHit {
@@ -839,9 +888,22 @@ fn search_fts(query: &str, limit: usize) -> Option<Vec<HistoryHit>> {
     .flatten()
 }
 
+/// FTS 行 → `(session_key, seq, role, timestamp, content)`（两 SQL 臂共用）。
+fn map_hit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, i64, String, String, String)> {
+    Ok((
+        r.get::<_, String>(0)?,
+        r.get::<_, i64>(1)?,
+        r.get::<_, String>(2)?,
+        r.get::<_, String>(3)?,
+        r.get::<_, String>(4)?,
+    ))
+}
+
 /// Degraded path: scan `session_logs/*.jsonl` + v3 树内 chat_log directly
 /// (no index). Same answers, slower — the DB failing must not break the tool.
-fn search_linear(query: &str, limit: usize) -> Vec<HistoryHit> {
+/// `session_stem` = `None` 跨会话 / `Some(stem)` 只扫该会话文件（文件名
+/// stem = 索引 stem 同源消毒键）。
+fn search_linear(query: &str, limit: usize, session_stem: Option<&str>) -> Vec<HistoryHit> {
     let dir = default_path_manager().sessions_log_dir();
     let mut hits = Vec::new();
     let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -879,18 +941,18 @@ fn search_linear(query: &str, limit: usize) -> Vec<HistoryHit> {
     }
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
     for (_, path, stem) in &entries {
-        let Ok(file) = std::fs::File::open(path) else {
+        // 会话过滤：单会话形态只扫目标文件（其余文件连 open 都省）。
+        if session_stem.is_some_and(|want| *stem != want) {
+            continue;
+        }
+        let Ok(lines) = read_record_lines(path) else {
             continue;
         };
-        for (seq, line) in std::io::BufReader::new(file)
-            .lines()
-            .map_while(Result::ok)
-            .enumerate()
-        {
+        for (seq, line) in lines.iter().enumerate() {
             // #59 静态加密：兜底臂同样过解密（明文行零拷贝；DEK 缺席/
             // 篡改信封行按原串放行 → parse 失败跳行，纪律与 reindex 同源）。
             let Ok(v) = serde_json::from_str::<serde_json::Value>(
-                nemesis_utils::storage_enc::decrypt_line(&line).trim(),
+                nemesis_utils::storage_enc::decrypt_line(line).trim(),
             ) else {
                 continue;
             };

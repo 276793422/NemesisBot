@@ -440,7 +440,13 @@ impl AgentLoop {
 
         match parts[0] {
             "/help" => Some(
-                "Commands: /show [model|channel|agents], /list [tools|models], /plan (计划模式: 停用文件修改), /build (切回构建模式), /compact (压缩会话上下文), /clear (清空会话历史), /undo (撤销上一轮), /help".to_string(),
+                "Commands: /show [model|channel|agents], /list [tools|models], /plan (计划模式: 停用文件修改), /build (切回构建模式), /compact (压缩会话上下文), /clear (清空会话历史), /undo (撤销上一轮), /history (历史消息列表：选择旧消息重发), /help".to_string(),
+            ),
+            // （2027-01-02 历史消息选择器）Dashboard 前端对 `/history` 做本地
+            // 拦截开浮层（不发后端）；到这里的是无浮层通道（IM/headless/
+            // ACP）或带参形态——静态指路，不起 agent 轮（无参数语义）。
+            "/history" => Some(
+                "/history 打开历史消息列表（浏览本会话全部历史消息、搜索、选择旧消息填入输入框或直接重发）。该浮层是 Dashboard 聊天页功能：点输入框旁「会话工具 → 历史消息」，或在 Dashboard 聊天输入框输入 /history。当前通道没有浮层界面。".to_string(),
             ),
             "/model" => {
                 if parts.len() < 2 {

@@ -3,7 +3,7 @@ import { ref, reactive, nextTick, onMounted, onUnmounted, watch, computed, injec
 import { useChatStore, type ChatMessage } from '../stores/chat'
 import { useAppStore } from '../stores/app'
 import { useAuthStore } from '../stores/auth'
-import { connect, send, sendHistoryRequest, onMessage, removeMessageHandler, wsStatus } from '../composables/useWebSocket'
+import { connect, send, sendHistoryRequest, onMessage, removeMessageHandler, wsStatus, type MediaRef } from '../composables/useWebSocket'
 import { useWSAPI } from '../composables/useWSAPI'
 // L2（devtool-upgrade 阶段 6）：SSE resync 提示 → 会话全量刷新兜底。
 import { on as onSSE, off as offSSE } from '../composables/useSSE'
@@ -43,6 +43,7 @@ import TodoPanel from './chat/TodoPanel.vue'
 import ShareModal from './ShareModal.vue'
 // 角色目录与客户端委派（2026-09-28）：委派弹窗（roles.list + chat.spawn）。
 import DelegateDialog from './DelegateDialog.vue'
+import HistoryPickerModal from './chat/HistoryPickerModal.vue'
 // 2026-10-30 Work 时间线：长任务「叙述+工具」交错折叠块（落地态+live 态
 // 共用），取代旧 ToolCallCard 卡片组 + roundTexts 折叠条。
 import WorkTimelineBlock from './chat/WorkTimelineBlock.vue'
@@ -236,6 +237,7 @@ const {
   syncSessionEffort: syncComposerEffort,
   showShare,
   showDelegate,
+  showHistoryPicker,
 } = useComposerTools()
 
 /** 进会话对齐（晚到回包围栏闭包：本组件持 effectiveSid 真值）。 */
@@ -3660,7 +3662,9 @@ const toast = useToast()
 // 期间无 receive 帧,45s 静默不该触发恢复)。全局单例的挂起列表,含其他
 // 会话的审批——误续期一个周期无害,不做会话过滤。
 const { pendingApprovals } = useApprovals()
-type PendingImage = UploadedImage & { name: string }
+// pathOnly：历史消息填入的图片走本地路径点名语义（chat.send media {path}）
+// ——没有 uploads id，发送时 map 分流 {path}（后端 attach_turn_images 验真）。
+type PendingImage = UploadedImage & { name: string; pathOnly?: boolean }
 const pendingImages = ref<PendingImage[]>([])
 const uploadingImages = ref(0)
 const imageFileInput = ref<HTMLInputElement | null>(null)
@@ -3818,10 +3822,18 @@ function onDrop(e: DragEvent) {
   addImageFiles(e.dataTransfer?.files ?? null)
 }
 
-function sendMessage() {
+function sendMessage(opts?: { skipSlashRoute?: boolean }) {
   // I4: 发送前把折叠占位符还原为全文（上行与本地回显都是全量）。
   const content = expandPastedPlaceholders(chatStore.input).trim()
-  const media = pendingImages.value.map(p => ({ id: p.id }))
+  // 历史重发选择器：/history 打开浮层（重发原文恰为 "/history" 时
+  // 由 skipSlashRoute 跳过，不会被再次拦截）。
+  if (!opts?.skipSlashRoute && content === '/history') {
+    showHistoryPicker.value = true
+    chatStore.clearInput()
+    return
+  }
+  // 历史消息填入的图片走 {path} 点名（无 uploads id）；上传图片走 {id}。
+  const media = pendingImages.value.map(p => (p.pathOnly ? { path: p.path } : { id: p.id }))
   if (!content && media.length === 0) return
   // LO1（2026-09-04 四轮盲审）：上传未完成时发送被拒——旧行为静默 return，
   // 用户按 Ctrl+Enter 毫无反馈（以为已发出）。toast 明示原因。
@@ -3857,13 +3869,46 @@ function sendMessage() {
   }
 }
 
+// --- 历史消息选择器（HistoryPickerModal）两动作落点 ---
+
+/** 历史行 → 待发附件（本地路径点名语义，pathOnly={path} 发送）。 */
+function pickerImagesToPending(images: string[]) {
+  for (const p of images) {
+    if (pendingImages.value.length >= MAX_IMAGES_PER_MESSAGE) break
+    pendingImages.value.push({ id: '', path: p, size: 0, name: baseNameOf(p), pathOnly: true })
+  }
+}
+
+function baseNameOf(p: string): string {
+  const i = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'))
+  return i >= 0 ? p.slice(i + 1) : p
+}
+
+/** 填入：覆盖输入框草稿（选择器语义=替换不是追加），带图行挂 path 附件。 */
+function onPickerFill(payload: { content: string; images: string[] }) {
+  chatStore.input = payload.content
+  pickerImagesToPending(payload.images)
+  showHistoryPicker.value = false
+  toast.success('已填入输入框（覆盖原草稿），可修改后发送')
+  nextTick(() => chatInput.value?.focus())
+}
+
+/** 直接发送：复用 sendMessage 全链（占位符展开/上传闸/busy 三态路由/toast
+ *  全继承，不在此重写发送逻辑）；原文恰为 "/history" 时跳过 slash 拦截。 */
+function onPickerSend(payload: { content: string; images: string[] }) {
+  showHistoryPicker.value = false
+  chatStore.input = payload.content
+  pickerImagesToPending(payload.images)
+  sendMessage({ skipSlashRoute: true })
+}
+
 /** 输入校验通过后的实际发送（sendMessage 的 async 续体；2026-09-26 起
  *  无会话锚时先建会话——见 sendValidated 内注释）。busyAtSend = 发送前
  *  busy 快照（sendMessage 的 wasStreaming）——缺陷 A 修复（2026-11-23）
  *  起 busy 注入不重置 watchdog（见下方 startWatchdog 处注释）。 */
 async function sendValidated(
   content: string,
-  media: { id: string }[],
+  media: MediaRef[],
   busyAtSend = false,
 ) {
   // 侧栏「新建对话」→ 秒发竞速修复（2026-11-07 FF chat e2e 全量实录）：
@@ -5047,6 +5092,16 @@ onUnmounted(() => {
         <span class="steer-mark">⚡</span>
         插队
       </button>
+      <!-- 历史重发（/history 同款浮层）：检查本会话用户历史消息，
+           填入输入框修改后发送或按原文直接重发 -->
+      <button
+        class="voice-btn history-btn"
+        :disabled="!effectiveSid"
+        title="历史重发：检查本会话用户历史消息，选中可编辑重发（/history）"
+        @click="showHistoryPicker = true"
+      >
+        🕘 历史重发
+      </button>
       <!-- Full Access 放行开关（2026-09-20 用户裁决；运行时态，
            Agent 重启后自动关闭）——与设置页【编辑器】TAB 同一状态 -->
       <button
@@ -5411,7 +5466,7 @@ onUnmounted(() => {
           <rect x="6" y="6" width="12" height="12" rx="2"/>
         </svg>
       </button>
-      <button v-if="!streaming || canQueueWhileBusy" class="btn btn-primary" @click="sendMessage" :disabled="(!chatStore.input.trim() && !pendingImages.length) || uploadingImages > 0">
+      <button v-if="!streaming || canQueueWhileBusy" class="btn btn-primary" @click="sendMessage()" :disabled="(!chatStore.input.trim() && !pendingImages.length) || uploadingImages > 0">
         发送
       </button>
       <span v-else-if="!showStopButton" class="btn btn-primary btn-disabled-workflow" title="工作流执行中，无法中断">
@@ -5460,6 +5515,14 @@ onUnmounted(() => {
       :session-id="effectiveSid"
       @done="onDelegateDone"
       @close="showDelegate = false"
+    />
+    <!-- 历史重发浮层（/history、资源窗「会话工具」、旧工具栏三入口） -->
+    <HistoryPickerModal
+      v-if="showHistoryPicker && effectiveSid"
+      :session-id="effectiveSid"
+      @close="showHistoryPicker = false"
+      @fill="onPickerFill"
+      @send="onPickerSend"
     />
   </div>
 </template>

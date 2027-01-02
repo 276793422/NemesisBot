@@ -84,9 +84,10 @@ fn hits_for(needle: &str, stem: &str) -> Vec<nemesis_agent::history_search::Hist
         .collect()
 }
 
-/// Persistent open failure (db path occupied by a DIRECTORY — open fails,
-/// recovery's remove_file cannot delete a directory) → every call retries
-/// instead of caching the failure; search degrades to the linear scan and
+/// Persistent open failure (db path occupied by a DIRECTORY — open fails;
+/// recovery fast-fails on the directory shape instead of burning the
+/// remove_file retry ladder) → every call retries instead of caching the
+/// failure; search degrades to the linear scan and
 /// answers from the jsonl source; incremental appends yield honestly without
 /// panicking; once the blocker is removed the very next call recovers and
 /// the full rescan backfills everything missed during the outage.

@@ -26,6 +26,7 @@
 use nemesis_web::api_handlers::AppState;
 use nemesis_web::events::EventHub;
 use nemesis_web::handlers::logs::LogsHandler;
+use nemesis_web::handlers::sessions::SessionsHandler;
 use nemesis_web::session::AuthMethod;
 use nemesis_web::session::SessionManager;
 use nemesis_web::ws_router::{ModuleHandler, RequestContext};
@@ -221,4 +222,255 @@ async fn test_history_search_finds_appended_message_e2e() {
     assert!(err.contains("unknown command"), "got: {err}");
 
     nemesis_agent::chat_log::delete_chat_log(&key);
+}
+
+/// 会话键推导与 `sessions.rs` handler 同式（`WEB_SESSION_KEY_PREFIX +
+/// sanitize_session_id`）。
+fn picker_key(sid: &str) -> String {
+    format!(
+        "{}{}",
+        nemesis_agent::cc_hooks::WEB_SESSION_KEY_PREFIX,
+        nemesis_agent::session::SessionStore::sanitize_session_id(sid)
+    )
+}
+
+/// `sessions.history_search` → `sessions.messages{before_index: seq + 1}`
+/// 往返 e2e（2027-01-02 历史消息选择器）。
+///
+/// 钉住的契约：
+/// - **会话过滤在内核**（`search_in_session`：`AND session_key = ?`）——另一
+///   会话里同样含关键词的行不串进来（索引 session_key 恒为 stem，单 stem
+///   过滤即精确）；
+/// - **坐标系一致**：命中 `seq` 与 `messages` 的 `before_index` 同为 jsonl
+///   raw 行号，`before_index = seq + 1, limit = 1` 恒取回**同一行**（content
+///   与 ts 逐字相等），`oldestIndex` 回显该 seq；
+/// - **fresh-first**：首搜之后追加的行，不经手工 reindex 再搜即命中；
+/// - 命中载荷形状 `{seq, role, ts, snippet}` + 信封回显（query trim 后 /
+///   limit 钳 1..=100）；role 不筛（system 注记行可被检索到——展示语义归
+///   前端）。
+#[tokio::test]
+async fn sessions_history_search_scopes_to_session_and_round_trips_to_messages() {
+    let _home = isolated_home();
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(&dir);
+    let h = SessionsHandler;
+
+    let marker = unique_marker("scope");
+    let s1 = format!("s1-{marker}");
+    let s2 = format!("s2-{marker}");
+    let k1 = picker_key(&s1);
+    let k2 = picker_key(&s2);
+
+    let search = |sid: &str, query: &str, limit: Option<u64>| {
+        let mut d = serde_json::json!({ "session_id": sid, "query": query });
+        if let Some(l) = limit {
+            d["limit"] = serde_json::json!(l);
+        }
+        h.handle_cmd("history_search", Some(d), &ctx)
+    };
+    let messages = |sid: &str, limit: u64, before: Option<u64>| {
+        let mut d = serde_json::json!({ "session_id": sid, "limit": limit });
+        if let Some(b) = before {
+            d["before_index"] = serde_json::json!(b);
+        }
+        h.handle_cmd("messages", Some(d), &ctx)
+    };
+
+    // k1：raw 行号 0..5 —— user / assistant / system 注记 / 无关 user /
+    // steer 带图 user。每行内容互异，往返时按 seq 精确比对。
+    let steer_imgs = ["C:/uploads/turn-a.png".to_string()];
+    let expected: [(u64, &str, String); 5] = [
+        (0, "user", format!("first question about {marker} alpha")),
+        (1, "assistant", format!("answer mentioning {marker} beta")),
+        (2, "system", format!("summary keeps {marker} gamma")),
+        (3, "user", "unrelated text only".to_string()),
+        (4, "user", format!("[steer] please refine {marker} delta")),
+    ];
+    nemesis_agent::chat_log::append_chat_log_meta(
+        &k1,
+        "user",
+        &expected[0].2,
+        &nemesis_agent::chat_log::ChatLogMeta {
+            channel: Some("web"),
+            ..Default::default()
+        },
+    );
+    nemesis_agent::chat_log::append_chat_log_with_model(
+        &k1,
+        "assistant",
+        &expected[1].2,
+        Some("prov/m"),
+    );
+    nemesis_agent::chat_log::append_compaction_note(&k1, &expected[2].2);
+    nemesis_agent::chat_log::append_chat_log(&k1, "user", &expected[3].2);
+    nemesis_agent::chat_log::append_chat_log_meta(
+        &k1,
+        "user",
+        &expected[4].2,
+        &nemesis_agent::chat_log::ChatLogMeta {
+            images: &steer_imgs,
+            steer: true,
+            channel: Some("web"),
+            ..Default::default()
+        },
+    );
+    // k2：同关键词的「别人家」行。
+    nemesis_agent::chat_log::append_chat_log(&k2, "user", &format!("other session {marker} echo"));
+
+    // 缺省 limit：4 个命中（0/1/2/4），seq 全部落在 k1 的行上。
+    let out = search(&s1, &marker, None).await.unwrap().expect("payload");
+    assert_eq!(out["session_id"], s1);
+    assert_eq!(out["query"], marker);
+    assert_eq!(out["limit"], 30);
+    assert_eq!(out["count"], 4, "{out}");
+    let hits = out["hits"].as_array().expect("hits array").clone();
+    assert_eq!(hits.len(), 4, "{hits:?}");
+    let mut seqs: Vec<u64> = hits.iter().map(|x| x["seq"].as_u64().unwrap()).collect();
+    seqs.sort_unstable();
+    assert_eq!(seqs, [0, 1, 2, 4], "k2 的同词行不得串入: {hits:?}");
+
+    // 逐命中：形状 + 坐标往返（seq → before_index=seq+1, limit=1 恰取回该行）。
+    for hit in &hits {
+        let seq = hit["seq"].as_u64().unwrap();
+        let (_, role, content) = expected
+            .iter()
+            .find(|(s, _, _)| *s == seq)
+            .unwrap_or_else(|| panic!("unexpected seq {seq}"));
+        assert_eq!(hit["role"], *role, "{hit}");
+        let snippet = hit["snippet"].as_str().unwrap_or("");
+        assert!(
+            snippet.contains(&marker),
+            "snippet must carry the match: {snippet}"
+        );
+        assert_eq!(
+            hit.as_object().unwrap().keys().len(),
+            4,
+            "hit shape is exactly seq/role/ts/snippet: {hit}"
+        );
+
+        let page = messages(&s1, 1, Some(seq + 1))
+            .await
+            .unwrap()
+            .expect("page");
+        let rows = page["messages"].as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "seq {seq} must fetch exactly its own row: {page}"
+        );
+        assert_eq!(rows[0]["content"], *content, "seq {seq} round-trip: {page}");
+        assert_eq!(rows[0]["role"], *role);
+        assert_eq!(
+            rows[0]["ts"], hit["ts"],
+            "seq {seq} ts mismatch: hit {hit} row {page}"
+        );
+        assert_eq!(page["oldestIndex"], seq);
+        assert_eq!(page["total"], 5);
+        assert_eq!(page["hasMore"], seq > 0);
+    }
+    // steer 带图行：往返页里图片引用与 steer 标记照常投影（重发复刻的数据面）。
+    let page = messages(&s1, 1, Some(5)).await.unwrap().unwrap();
+    assert_eq!(
+        page["messages"][0]["images"],
+        serde_json::json!(["C:/uploads/turn-a.png"])
+    );
+    assert_eq!(page["messages"][0]["steer"], true);
+
+    // 上下文窗口：命中 seq=4 取前 3 行 = 注记 / 无关 / 命中（命中行是窗口末行）。
+    let ctx_page = messages(&s1, 3, Some(5)).await.unwrap().unwrap();
+    let contents: Vec<&str> = ctx_page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        contents,
+        [
+            expected[2].2.as_str(),
+            expected[3].2.as_str(),
+            expected[4].2.as_str()
+        ]
+    );
+    assert_eq!(ctx_page["oldestIndex"], 2);
+
+    // limit 钳：1 → 恰 1 条且是 k1 的行；0 → 钳到 1；巨值 → 钳到 100。
+    let out = search(&s1, &marker, Some(1)).await.unwrap().unwrap();
+    assert_eq!(out["count"], 1);
+    let only = out["hits"][0]["seq"].as_u64().unwrap();
+    assert!([0, 1, 2, 4].contains(&only), "{out}");
+    assert_eq!(
+        search(&s1, &marker, Some(0)).await.unwrap().unwrap()["limit"],
+        1
+    );
+    assert_eq!(
+        search(&s1, &marker, Some(10_000)).await.unwrap().unwrap()["limit"],
+        100
+    );
+
+    // query trim 后回显，命中不变。
+    let out = search(&s1, &format!("  {marker}  "), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out["query"], marker);
+    assert_eq!(out["count"], 4);
+
+    // 无词：空命中数组 + count 0（不报错）。
+    let out = search(&s1, &format!("zzq_nomatch_{marker}_nomatch"), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out["hits"], serde_json::json!([]));
+    assert_eq!(out["count"], 0);
+
+    // fresh-first：首搜之后追加的行，再搜即命中（handler 查询前 reindex）。
+    nemesis_agent::chat_log::append_chat_log(
+        &k1,
+        "user",
+        &format!("freshly appended {marker} epsilon"),
+    );
+    let out = search(&s1, &marker, None).await.unwrap().unwrap();
+    assert_eq!(
+        out["count"], 5,
+        "appended row must be searchable without manual reindex: {out}"
+    );
+    assert!(
+        out["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["seq"] == 5),
+        "{out}"
+    );
+    let page = messages(&s1, 1, Some(6)).await.unwrap().unwrap();
+    assert_eq!(
+        page["messages"][0]["content"],
+        format!("freshly appended {marker} epsilon")
+    );
+    assert_eq!(page["total"], 6);
+
+    // 另一会话：只见自己的行。
+    let out = search(&s2, &marker, None).await.unwrap().unwrap();
+    assert_eq!(out["count"], 1, "{out}");
+    assert_eq!(out["hits"][0]["seq"], 0);
+    let page = messages(&s2, 1, Some(1)).await.unwrap().unwrap();
+    assert_eq!(
+        page["messages"][0]["content"],
+        format!("other session {marker} echo")
+    );
+
+    // 删除会话后：该会话检索恒空（索引行不残留）。
+    nemesis_agent::chat_log::delete_chat_log(&k2);
+    let out = search(&s2, &marker, None).await.unwrap().unwrap();
+    assert_eq!(
+        out["count"], 0,
+        "deleted session must not yield hits: {out}"
+    );
+
+    // 未知子命令仍然报错（命令清单没有被新臂撑坏）。
+    let err = h.handle_cmd("messages_nope", None, &ctx).await.unwrap_err();
+    assert!(err.contains("unknown sessions cmd"), "got: {err}");
+
+    nemesis_agent::chat_log::delete_chat_log(&k1);
 }

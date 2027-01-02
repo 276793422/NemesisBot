@@ -334,7 +334,11 @@ fn builtin_list_matches_shared_truth_source() {
         AgentLoop::BUILTIN_SLASH_COMMANDS,
         nemesis_types::constants::BUILTIN_SLASH_COMMANDS
     );
-    for name in ["compact", "clear", "plan", "build", "undo"] {
+    // 2027-01-02 /history 也是 gate 静态回复臂（Dashboard 前端本地拦截开
+    // 浮层；无浮层通道落到 gate 静态指路）——同属「gate 内全部短路臂必须
+    // 在名单」纪律：缺项 = 同名自定义命令/技能在 gate 前把 `/history` 改写
+    // 展开，起一轮无意义 agent 对话。
+    for name in ["compact", "clear", "plan", "build", "undo", "history"] {
         assert!(AgentLoop::BUILTIN_SLASH_COMMANDS.contains(&name));
     }
     // BUG-20261118-093：gate 短路臂（审批回执 + 纪律切换）必须在名单内

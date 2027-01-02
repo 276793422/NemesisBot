@@ -3949,8 +3949,37 @@ fn test_handle_command_help() {
     let result = agent_loop.handle_command("/help");
     assert!(result.is_some());
     assert!(result.as_ref().unwrap().contains("Commands:"));
+    // 2027-01-02 历史消息选择器：帮助文本 advertise /history。
+    assert!(result.as_ref().unwrap().contains("/history"));
     // 2026-11-25 /model 切换暂时停用——帮助文本不再 advertise。
     assert!(!result.as_ref().unwrap().contains("/model"));
+}
+
+/// `/history`（2027-01-02 历史消息选择器）：Dashboard 前端对它做本地拦截
+/// 开浮层（不发后端）；落到 gate 的是无浮层通道（IM/headless/ACP）——
+/// 静态指路回复，不起 agent 轮（`MockLlmProvider` 回复序列为空：若误起
+/// 轮，回复要么为空要么是 provider 错误，不会是指路文案）。
+#[test]
+fn test_handle_command_history_is_static_pointer() {
+    let agent_loop = AgentLoop::new(Box::new(MockLlmProvider::new(vec![])), test_config());
+    let result = agent_loop
+        .handle_command("/history")
+        .expect("/history answers");
+    assert!(result.contains("/history"));
+    assert!(result.contains("历史消息列表"));
+    // 指路 Dashboard 入口 + 诚实说明当前通道没有浮层界面。
+    assert!(result.contains("Dashboard"));
+    assert!(result.contains("没有浮层界面"));
+
+    // 带参形态（无参数语义）同样是静态回复，不是 None（None = 进 agent 轮）。
+    let with_args = agent_loop
+        .handle_command("  /history   关键词  ")
+        .expect("/history with args still answers statically");
+    assert_eq!(with_args, result, "带参形态回复与无参一致（参数无语义）");
+
+    // 近似名不命中（全等匹配，前缀/复数/大小写变体照旧走原路径）。
+    assert!(agent_loop.handle_command("/historical").is_none());
+    assert!(agent_loop.handle_command("/History").is_none());
 }
 
 #[test]

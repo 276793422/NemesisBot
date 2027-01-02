@@ -236,6 +236,11 @@ fn registry_anchor_commands_present() {
     assert!(cmds_of(&reg, "sessions").contains(&"trash_restore"));
     assert!(cmds_of(&reg, "sessions").contains(&"trash_purge"));
     assert!(cmds_of(&reg, "sessions").contains(&"trash_purge_all"));
+    // 历史消息选择器（2027-01-02）：会话消息分页读 + 会话内检索两命令
+    // 锚点。`history_search` 不设 feature 闸——history-search 关的构建
+    // 照常注册、命令诚实报「未编译进本构建」（清单与行为面一致，不漂移）。
+    assert!(cmds_of(&reg, "sessions").contains(&"messages"));
+    assert!(cmds_of(&reg, "sessions").contains(&"history_search"));
     assert!(cmds_of(&reg, "logs").contains(&"history_search"));
     assert!(cmds_of(&reg, "projects").contains(&"create"));
     // 角色目录：roles.list + chat.spawn 锚点。

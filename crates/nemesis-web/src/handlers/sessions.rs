@@ -22,6 +22,75 @@ const IMPORT_MAX_ROWS: usize = 50_000;
 /// 状态机、无迁移——任意新消息写入即刷新 lastTime，会话自然脱离归档。
 const ARCHIVE_AFTER_DAYS: i64 = 14;
 
+/// （2027-01-02 历史消息选择器）`sessions.messages` 单页行数上限（缺省
+/// [`MESSAGES_DEFAULT_PAGE`]）。浮层是翻页浏览语义，单页用不到更大——挡
+/// 的是误传巨型 limit 把整个 jsonl 投影成一份载荷。
+const MESSAGES_MAX_PAGE: usize = 200;
+const MESSAGES_DEFAULT_PAGE: usize = 50;
+
+/// `sessions.history_search` 单次命中上限（缺省 [`HISTORY_SEARCH_DEFAULT`]；
+/// 内核另有 100 硬闸，这里只为非法值钳边界）。
+const HISTORY_SEARCH_MAX: usize = 100;
+const HISTORY_SEARCH_DEFAULT: usize = 30;
+
+/// `sessions.messages` 行投影——**白名单**。原始 jsonl 行还带 file_changes /
+/// deliverables / work / tool_calls 等大字段，列表浏览与重发都用不到，
+/// 透传虚胖。投影字段：
+/// - `role` / `content`（归一纯文本，见 [`row_content_text`]）/ `ts`（原行
+///   `timestamp`）；
+/// - `images`（图片**路径引用**数组：user 行恒空——早落盘取舍；assistant
+///   行可能带）/ `model` / `cronJobName` / `sourceNode` / `channel`；
+/// - `steer`（轮中 steer 注入行）/ `systemNotice`（系统注入消息：role 仍
+///   为 user 但非真人发言）——前端据此把系统注记行滤出列表并计数。
+///
+/// **不投影物理行号**：`read_chat_log` 的 page 行不携带 raw 行号（坏行被
+/// 滤后数组序 ≠ 行号坐标），不给伪坐标；行定位走 `sessions.history_search`
+/// 命中的 `seq` + `before_index = seq + 1`（同一 raw 行号坐标系）。
+pub(super) fn project_message_row(row: &serde_json::Value) -> serde_json::Value {
+    let s = |k: &str| row.get(k).and_then(|v| v.as_str());
+    let mut out = serde_json::Map::new();
+    out.insert("role".into(), serde_json::json!(s("role").unwrap_or("")));
+    out.insert(
+        "content".into(),
+        serde_json::json!(row_content_text(row.get("content"))),
+    );
+    if let Some(ts) = s("timestamp") {
+        out.insert("ts".into(), serde_json::json!(ts));
+    }
+    if let Some(images) = row.get("images").filter(|v| v.is_array()) {
+        out.insert("images".into(), images.clone());
+    }
+    for (src, dst) in [
+        ("model", "model"),
+        ("cron_job_name", "cronJobName"),
+        ("source_node", "sourceNode"),
+        ("channel", "channel"),
+        ("system_notice", "systemNotice"),
+    ] {
+        if let Some(v) = s(src) {
+            out.insert(dst.into(), serde_json::json!(v));
+        }
+    }
+    if row.get("steer").and_then(|v| v.as_bool()) == Some(true) {
+        out.insert("steer".into(), serde_json::json!(true));
+    }
+    serde_json::Value::Object(out)
+}
+
+/// jsonl 行 `content` → 纯文本。落盘侧恒写字符串；Parts 数组形态（多模态
+/// 消息内容）宽容读拼 text part；其他形态（缺字段/错型）= 空串。
+pub(super) fn row_content_text(content: Option<&serde_json::Value>) -> String {
+    match content {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
 /// 归档筛选请求参数语义（`archived` 键）：`all`=不过滤（默认，向后
 /// 兼容零行为变化——仅新增行投影字段）/ `hide`=只看活跃 / `only`=只看
 /// 归档。缺 key / null = all；非法值响亮报错（不静默纠偏）。
@@ -86,6 +155,8 @@ impl ModuleHandler for SessionsHandler {
             "export",
             "import",
             "changed_files",
+            "messages",
+            "history_search",
             "rewind_to_message",
             "redo",
             "file_diff",
@@ -808,6 +879,152 @@ impl ModuleHandler for SessionsHandler {
                 Ok(Some(
                     serde_json::json!({ "session_id": session_id, "files": files }),
                 ))
+            }
+            // （2027-01-02 历史消息选择器）会话消息分页读——浮层列表数据面。
+            // 刻意不复用聊天流 WS history 通道（那边响应消费与 store 翻页
+            // 游标/seq 剔除深度纠缠，第二消费者会污染游标）。读盘内核同源
+            // `read_chat_log`（坏行隔离/静态加密/lenient 双读全部继承）；
+            // 直读磁盘不经 loop——会话忙/流式中照常可用。dumb reader：
+            // role 不过滤（system 行/系统注入行由前端过滤+计数）。
+            // wire `messages` 序 = 文件序（旧到新）；显示层倒序由前端做
+            // （HistoryPickerModal 渲染前 reverse——新到旧展示）。
+            // `oldestIndex` = 下一页 `before_index`（raw 行号坐标，调用方
+            // 自管游标）；`hasMore=false` 即已到会话开头。
+            "messages" => {
+                let session_id = data
+                    .as_ref()
+                    .and_then(|d| d.get("session_id"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing session_id".to_string())?
+                    .to_string();
+                let limit = data
+                    .as_ref()
+                    .and_then(|d| d.get("limit"))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(MESSAGES_DEFAULT_PAGE)
+                    .clamp(1, MESSAGES_MAX_PAGE);
+                let before_index = data
+                    .as_ref()
+                    .and_then(|d| d.get("before_index"))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize);
+                // role 过滤（2027-01-02 历史重发浮层）：data.role 非空时只回
+                // 该 role 的行（浮层浏览态传 "user"——AI 行无重发语义）。
+                // ⚠️ 过滤形态 total/oldestIndex 是过滤后序坐标，仅供同过滤
+                // 器分页递推；不带 role 的调用（FTS 上下文窗口）仍是 raw 行号
+                // 坐标，两条路径游标互不混用。
+                let role = data
+                    .as_ref()
+                    .and_then(|d| d.get("role"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .map(str::to_string);
+                let session_key = format!(
+                    "{}{}",
+                    WEB_SESSION_KEY_PREFIX,
+                    nemesis_agent::session::SessionStore::sanitize_session_id(&session_id)
+                );
+                let (page, total, has_more, oldest_index) = {
+                    let key = session_key;
+                    // join 失败 loud（本文件纪律；read_chat_log_async 的
+                    // 静默空回会把任务故障伪装成「空会话」）。
+                    tokio::task::spawn_blocking(move || match role.as_deref() {
+                        Some(r) => nemesis_agent::chat_log::read_chat_log_filtered(
+                            &key,
+                            limit,
+                            before_index,
+                            r,
+                        ),
+                        None => nemesis_agent::chat_log::read_chat_log(&key, limit, before_index),
+                    })
+                    .await
+                    .map_err(|e| format!("sessions.messages task join failed: {e}"))?
+                };
+                let messages: Vec<serde_json::Value> =
+                    page.iter().map(project_message_row).collect();
+                Ok(Some(serde_json::json!({
+                    "session_id": session_id,
+                    "messages": messages,
+                    "total": total,
+                    "hasMore": has_more,
+                    "oldestIndex": oldest_index,
+                })))
+            }
+            // （2027-01-02 历史消息选择器）会话内全文检索——FTS 内核包一层
+            // 会话过滤（`search_in_session`）。命中 `seq` = jsonl raw 行号，
+            // 与 `sessions.messages` 的 `before_index` 同坐标系：取命中行
+            // 及其上下文 = `messages { before_index: seq + 1, limit: N }`
+            // （返回窗口的最后一条即命中行）。dumb 过滤：role 不筛。
+            "history_search" => {
+                let session_id = data
+                    .as_ref()
+                    .and_then(|d| d.get("session_id"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing session_id".to_string())?
+                    .to_string();
+                let query = data
+                    .as_ref()
+                    .and_then(|d| d.get("query"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|q| !q.is_empty())
+                    .ok_or_else(|| "query must not be empty".to_string())?
+                    .to_string();
+                let limit = data
+                    .as_ref()
+                    .and_then(|d| d.get("limit"))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(HISTORY_SEARCH_DEFAULT)
+                    .clamp(1, HISTORY_SEARCH_MAX);
+                let session_key = format!(
+                    "{}{}",
+                    WEB_SESSION_KEY_PREFIX,
+                    nemesis_agent::session::SessionStore::sanitize_session_id(&session_id)
+                );
+                // history-search 关：FTS 模块未编译——诚实报错（不冒充
+                // 「无结果」；logs.history_search 同款）。
+                #[cfg(not(feature = "history-search"))]
+                {
+                    let _ = (query, limit, session_key);
+                    return Err("会话全文检索未编译进本构建（history-search 关）".to_string());
+                }
+                #[cfg(feature = "history-search")]
+                {
+                    let hits = {
+                        let key = session_key.clone();
+                        let q = query.clone();
+                        tokio::task::spawn_blocking(move || {
+                            // fresh-first：mtime 增量重建——工作但陈旧的索引
+                            // 不会回落线性臂（logs.history_search 同款纪律）。
+                            let _ = nemesis_agent::history_search::reindex_session_logs();
+                            nemesis_agent::history_search::search_in_session(&q, limit, &key)
+                        })
+                        .await
+                        .map_err(|e| format!("sessions.history_search task join failed: {e}"))?
+                    };
+                    let hits: Vec<serde_json::Value> = hits
+                        .iter()
+                        .map(|h| {
+                            serde_json::json!({
+                                "seq": h.seq,
+                                "role": h.role,
+                                "ts": h.timestamp,
+                                "snippet": h.snippet,
+                            })
+                        })
+                        .collect();
+                    let count = hits.len();
+                    Ok(Some(serde_json::json!({
+                        "session_id": session_id,
+                        "hits": hits,
+                        "count": count,
+                        "query": query,
+                        "limit": limit,
+                    })))
+                }
             }
             // （devtool-upgrade 阶段 5） 消息级回退——会话截断 + 文件恢复
             // 到锚 turn 开始时的状态 + 压 undo 栈。message_index 契约：本模块

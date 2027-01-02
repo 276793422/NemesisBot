@@ -660,6 +660,30 @@ pub fn read_chat_log(
     limit: usize,
     before_index: Option<usize>,
 ) -> (Vec<Value>, usize, bool, usize) {
+    read_chat_log_inner(session_key, limit, before_index, None)
+}
+
+/// role 过滤变体（2027-01-02 历史重发浮层）：只数/只收 `role_filter` 匹配
+/// 的记录行。⚠️ 过滤形态的 `total`/`oldest_index` 是**过滤后序**坐标（与
+/// raw 行号坐标不同源）——只可供「同一过滤器下自洽递推」的分页游标使用，
+/// 严禁与 FTS `seq` / rewind `message_index` 等 raw 坐标混算。坏行（无
+/// role）与 boundary 行天然不在过滤结果内。低频浏览面（重发浮层），过滤
+/// 形态全量逐行 parse 换取游标语义集中在存储层。
+pub fn read_chat_log_filtered(
+    session_key: &str,
+    limit: usize,
+    before_index: Option<usize>,
+    role_filter: &str,
+) -> (Vec<Value>, usize, bool, usize) {
+    read_chat_log_inner(session_key, limit, before_index, Some(role_filter))
+}
+
+fn read_chat_log_inner(
+    session_key: &str,
+    limit: usize,
+    before_index: Option<usize>,
+    role_filter: Option<&str>,
+) -> (Vec<Value>, usize, bool, usize) {
     // lenient 双读（拍板 4；读侧零副作用不触发定形）：typed 会话先查树内
     // 固定名，miss 回落全局平面旧位。
     let Some(path) = first_existing_file(&record_read_candidates(
@@ -697,6 +721,33 @@ pub fn read_chat_log(
     let mut raw_window: std::collections::VecDeque<String> = Default::default();
     let mut parsed_window: std::collections::VecDeque<Option<Value>> = Default::default();
     for raw in raw_lines {
+        // role 过滤形态（read_chat_log_filtered）：每行解析提 role，不匹配
+        // （含坏行/boundary）不计总数不进窗——过滤后序坐标，见变体函数注。
+        // 恒走解析窗口（浏览浮层 limit ≤ MAX_PAGE，内存可忽略）。
+        if let Some(rf) = role_filter {
+            let line = nemesis_utils::storage_enc::decrypt_line(&raw);
+            let parsed = serde_json::from_str::<Value>(line.as_ref()).ok();
+            let matched = parsed
+                .as_ref()
+                .and_then(|v| v.get("role"))
+                .and_then(Value::as_str)
+                == Some(rf);
+            if !matched {
+                continue;
+            }
+            total += 1;
+            let i = total - 1;
+            if let Some(bi) = before_index
+                && i >= bi
+            {
+                continue; // bi 之后的行只计数不进窗（bi = 排他上界，过滤序）
+            }
+            parsed_window.push_back(parsed);
+            if parsed_window.len() > limit {
+                parsed_window.pop_front();
+            }
+            continue;
+        }
         total += 1;
         // 静态加密：信封行先解密再进窗/解析（明文行零拷贝放行，
         // 新旧行平滑共存）；total 保持 raw 行号坐标（解密不改行数——
@@ -726,7 +777,7 @@ pub fn read_chat_log(
 
     let end = before_index.map_or(total, |bi| bi.min(total));
     let start = end.saturating_sub(limit);
-    let page: Vec<Value> = if whole_log {
+    let page: Vec<Value> = if whole_log || role_filter.is_some() {
         parsed_window.into_iter().flatten().collect()
     } else {
         raw_window

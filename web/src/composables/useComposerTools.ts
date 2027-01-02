@@ -34,6 +34,8 @@ export const effortNotes = ref<string[]>([])
 export const showShare = ref(false)
 /** 角色目录与客户端委派（2026-09-28）：委派弹窗开关（原工具栏按钮 → 资源窗）。 */
 export const showDelegate = ref(false)
+/** 历史重发浮层开关（/history、资源窗「会话工具」、旧工具栏三入口共用）。 */
+export const showHistoryPicker = ref(false)
 
 export function useComposerTools() {
   const { request } = useWSAPI()
@@ -108,6 +110,7 @@ export function useComposerTools() {
     effortNotes,
     showShare,
     showDelegate,
+    showHistoryPicker,
     effortMarkFor,
     effortNoteFor,
     loadEffortMarks,
@@ -123,4 +126,5 @@ export function _resetComposerToolsForTest() {
   effortNotes.value = []
   showShare.value = false
   showDelegate.value = false
+  showHistoryPicker.value = false
 }

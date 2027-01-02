@@ -29,7 +29,9 @@
 use nemesis_agent::chat_log::{
     append_chat_log, clear_chat_log, delete_chat_log, read_chat_log, truncate_chat_log_rows,
 };
-use nemesis_agent::history_search::{append_guard, reindex_session_logs, search};
+use nemesis_agent::history_search::{
+    append_guard, reindex_session_logs, search, search_in_session,
+};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -592,12 +594,11 @@ fn test_reindex_under_external_lock_leaves_no_stale_registration() {
 /// 按记录面分派解析会话 jsonl 真实路径（meta sidecar 树内锚优先，回落
 /// 平面）——v3 记录面接线后 assigned 键的 chat_log 落树内，平面路径手拼
 /// 会 NotFound（与 busy 测试的锚定模式同源；本 helper 供读侧失败臂用例
-/// 解析「文件在场但不可读」的目标位）。
-// 唯一调用者在下方 (a) 臂（独占句柄替身）——该臂是 Windows 形态专属
-// （share_mode 0 为 Windows 语义），整段同门 cfg(windows)：Linux 上测试
-// 被剔除时 helper 同步剔除，否则死代码炸 clippy -D warnings（平台分叉
-// 夹具纪律：只门测试漏门 helper = Linux CI 假红）。
-#[cfg(windows)]
+/// 解析「文件在场但不可读」的目标位）+ 撕裂行夹具的落点（下方选择器
+/// 坐标系用例跨平台直接向记录文件追加原始坏字节）。
+// 调用者：(a) 臂（Windows 形态）+ 撕裂行夹具两则（跨平台）——helper 不设
+// 平台门：Linux 上仍有调用者，不会沦为死代码（平台分叉夹具纪律：只门
+// 测试漏门 helper = Linux CI 假红）。
 fn session_record_path(stem: &str) -> PathBuf {
     let pm = nemesis_path::default_path_manager();
     let logs_dir = pm.sessions_log_dir();
@@ -735,6 +736,192 @@ fn test_fts_single_cjk_char_adjacent_latin_findable() {
         "trailing single CJK char after latin must be findable: {:?}",
         hits2
     );
+
+    delete_chat_log(&k);
+}
+
+// ---------------------------------------------------------------------------
+// 历史消息选择器（2027-01-02）：单会话检索 `search_in_session` + 坐标系
+// 往返。选择器的核心契约是「搜索命中 → 取回整行」：命中 `seq` 必须与
+// `read_chat_log` 的 raw 行号坐标同源（`before_index = seq + 1` 的窗口
+// 末条即命中行）。同源的前提 = 索引读侧与读面用同一套行解码
+// （decode_jsonl_lines：纯空白行不计、撕裂行逐行隔离占位）。
+// ---------------------------------------------------------------------------
+
+/// 单会话检索只回目标会话的命中：同一标记词写进两个会话，
+/// `search_in_session` 各自只见自己的行（`session_key` = 索引列的消毒
+/// stem）；跨会话 `search` 形态照旧两边都见（改造前行为零漂移）；会话
+/// 内无此词 / 无此会话 / 空查询 = 空（不做跨会话兜底）；limit 生效且
+/// 下限钳 1（不因传 0 返回空）。
+#[test]
+fn test_search_in_session_scopes_to_target_session() {
+    let _g = family_guard();
+    let k1 = fresh_session("scope1");
+    let k2 = fresh_session("scope2");
+    append_chat_log(&k1, "user", "scoped probe brillig one");
+    append_chat_log(&k1, "assistant", "scoped probe brillig two");
+    append_chat_log(&k2, "user", "scoped probe brillig three");
+    reindex_session_logs();
+
+    let stem1 = k1.replace(':', "_");
+    let stem2 = k2.replace(':', "_");
+    // 跨会话形态照旧（零漂移）。
+    let all: Vec<_> = search("brillig", 50)
+        .into_iter()
+        .filter(|h| h.session_key == stem1 || h.session_key == stem2)
+        .collect();
+    assert_eq!(all.len(), 3, "cross-session search unchanged: {all:?}");
+
+    let hits1 = search_in_session("brillig", 50, &k1);
+    assert_eq!(hits1.len(), 2, "only session 1: {hits1:?}");
+    assert!(
+        hits1.iter().all(|h| h.session_key == stem1),
+        "no foreign session leaks in: {hits1:?}"
+    );
+    let hits2 = search_in_session("brillig", 50, &k2);
+    assert_eq!(hits2.len(), 1, "only session 2: {hits2:?}");
+    assert_eq!(hits2[0].session_key, stem2);
+    assert_eq!(hits2[0].seq, 0);
+    assert_eq!(hits2[0].role, "user");
+
+    // limit 生效；0 钳到 1。
+    assert_eq!(search_in_session("brillig", 1, &k1).len(), 1);
+    assert_eq!(search_in_session("brillig", 0, &k1).len(), 1);
+    // 会话内无此词 / 无此会话 / 空查询 = 空（不跨会话兜底）。
+    assert!(search_in_session("zebraunicorn", 50, &k1).is_empty());
+    assert!(search_in_session("brillig", 50, &fresh_session("absent")).is_empty());
+    assert!(search_in_session("   ", 50, &k1).is_empty());
+
+    delete_chat_log(&k1);
+    delete_chat_log(&k2);
+}
+
+/// 坐标系往返（选择器核心契约）：逐行写 N 行唯一标记，每行经
+/// `search_in_session` 命中后 `read_chat_log(key, 1, Some(seq + 1))` 必须
+/// 取回**同一行**；上下文窗口（limit>1）的末条 = 命中行、`oldest_index`
+/// 即下一页游标。
+#[test]
+fn test_search_hit_seq_round_trips_to_read_chat_log() {
+    let _g = family_guard();
+    let k = fresh_session("roundtrip");
+    const N: usize = 12;
+    for i in 0..N {
+        let role = match i % 3 {
+            0 => "user",
+            1 => "assistant",
+            _ => "tool",
+        };
+        append_chat_log(&k, role, &format!("row {i} unique marker rt{i}q"));
+    }
+    reindex_session_logs();
+
+    for i in 0..N {
+        let hits = search_in_session(&format!("rt{i}q"), 10, &k);
+        assert_eq!(hits.len(), 1, "row {i}: {hits:?}");
+        assert_eq!(hits[0].seq, i, "row {i} hit seq");
+        let content = format!("row {i} unique marker rt{i}q");
+        let (page, total, has_more, oldest) = read_chat_log(&k, 1, Some(hits[0].seq + 1));
+        assert_eq!(total, N);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0]["content"], content, "row {i}");
+        assert_eq!(oldest, i);
+        assert_eq!(has_more, i > 0);
+
+        // 上下文窗口：命中行 + 其前 3 行，窗口末条 = 命中行。
+        let (ctx, _, _, oldest_ctx) = read_chat_log(&k, 4, Some(hits[0].seq + 1));
+        let want = (i + 1).min(4);
+        assert_eq!(ctx.len(), want, "row {i} context window");
+        assert_eq!(oldest_ctx, i + 1 - want);
+        assert_eq!(
+            ctx.last().unwrap()["content"],
+            content,
+            "row {i} window tail"
+        );
+    }
+
+    delete_chat_log(&k);
+}
+
+/// BUG-20261222-009 同族（检索索引读侧）回归锁 + 坐标系同源：撕裂行
+/// （崩溃劈中多字节字符的非法 UTF-8 行）与纯空白行夹在记录之间——
+/// (1) 其后记录照常入索引可检索。旧行为：索引读侧 `lines()` 在撕裂行
+///     Err 即中断 → 其后记录永不了索引，而 FTS「成功返回空」不触发
+///     线性兜底 = 会话尾部静语失踪；
+/// (2) 坐标不变：空白行不计（旧读侧计了 → seq 整体后移一位、取行错
+///     位），撕裂行占位——命中 `seq` 与 `read_chat_log` raw 行号坐标
+///     同源，往返取回同一行；
+/// (3) 撕裂行不再让本会话掉出增量索引：全量索引已登记 → 其后新追加
+///     经增量钩子立即可检索且 seq 正确。
+#[test]
+fn test_torn_line_is_isolated_and_keeps_read_coordinates() {
+    use std::io::Write as _;
+    let _g = family_guard();
+    let k = fresh_session("torn");
+    let stem = k.replace(':', "_");
+    append_chat_log(&k, "user", "intact head row frumious");
+    let path = session_record_path(&stem);
+    assert!(
+        path.is_file(),
+        "fixture file must exist before raw append: {}",
+        path.display()
+    );
+    {
+        // 撕裂尾：「撕」的 UTF-8 三字节只写前两字节（非法 UTF-8）+ 换行
+        // + 纯空白行。直写原始字节——生产写路径不会产出这种行，它是
+        // 崩溃残留的确定性替身（-012 撤除写侧 repair 后由读侧兜底）。
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open record for raw append");
+        f.write_all(b"{\"role\":\"user\",\"content\":\"torn tail zanzibar \xe6\x92\n\n")
+            .expect("raw torn bytes written");
+    }
+    append_chat_log(&k, "assistant", "after torn line mimsy");
+    append_chat_log(&k, "user", "last row after torn galumph");
+
+    // 读面（前提，-009 契约）：raw 行坐标 = 头行 + 撕裂行 + 其后两行；
+    // 纯空白行不计。
+    let (head, total, _, _) = read_chat_log(&k, 1, None);
+    assert_eq!(total, 4, "raw line coordinates");
+    assert_eq!(head[0]["content"], "last row after torn galumph");
+
+    reindex_session_logs();
+
+    // (1) 撕裂行之后的记录照常可检索（旧行为：此处 0 命中，必红）。
+    let mimsy: Vec<_> = search("mimsy", 50)
+        .into_iter()
+        .filter(|h| h.session_key == stem)
+        .collect();
+    assert_eq!(
+        mimsy.len(),
+        1,
+        "rows after a torn line stay indexed: {mimsy:?}"
+    );
+    let hits = search_in_session("galumph", 50, &k);
+    assert_eq!(hits.len(), 1, "{hits:?}");
+
+    // (2) 坐标同源：空白行不计 → seq 与 read_chat_log 行号一致。
+    assert_eq!(mimsy[0].seq, 2, "torn line occupies raw line 1");
+    assert_eq!(hits[0].seq, 3);
+    let (page, t2, _, oldest) = read_chat_log(&k, 1, Some(hits[0].seq + 1));
+    assert_eq!(t2, 4);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0]["content"], "last row after torn galumph");
+    assert_eq!(oldest, 3);
+
+    // 撕裂行自身不可检索（降级文本解析失败跳行）——只损失它自己。
+    assert!(
+        search("zanzibar", 50).iter().all(|h| h.session_key != stem),
+        "the torn line itself is lost, and nothing else"
+    );
+
+    // (3) 增量追加：已登记 → 不经全量 reindex 立即可检索，seq = 4。
+    append_chat_log(&k, "assistant", "incremental after torn vorpal");
+    let inc = search_in_session("vorpal", 10, &k);
+    assert_eq!(inc.len(), 1, "{inc:?}");
+    assert_eq!(inc[0].seq, 4);
+    let (tail, _, _, _) = read_chat_log(&k, 1, Some(inc[0].seq + 1));
+    assert_eq!(tail[0]["content"], "incremental after torn vorpal");
 
     delete_chat_log(&k);
 }
