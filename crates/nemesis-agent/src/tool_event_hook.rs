@@ -64,6 +64,11 @@ pub struct ToolEventHook {
     /// 生产装配点显式传值（防 FactoryConfig stream_mode 式静默漏接——
     /// 编译器兜底）。
     wip: crate::wip_journal::WipJournal,
+    /// 目标证据捕获注册表（提案式评估闸 P2，[`crate::goal_material`]）：
+    /// 全量 args/result 中截后入库，评估引擎按会话键读窥。`None`（测试 /
+    /// headless / 非 goals 构建）= 零捕获零克隆。第 5 参强制生产装配点
+    /// 显式传值（wip 同款编译器兜底纪律）。
+    material: Option<Arc<crate::goal_material::GoalMaterialRegistry>>,
 }
 
 impl ToolEventHook {
@@ -76,22 +81,28 @@ impl ToolEventHook {
             work,
             sanitize: None,
             wip: crate::wip_journal::WipJournal::default(),
+            material: None,
         }
     }
 
     /// 带出侧复扫同源净化器的构造形态（生产装配用；见字段注释）。
-    /// `wip` 必须传 `agent_loop.wip_journal()`（同一 Arc 实例）。
+    /// `wip` 必须传 `agent_loop.wip_journal()`（同一 Arc 实例）；
+    /// `material` 传 `shared.goal_material.clone()`（gateway 单例 Arc——
+    /// 主/项目 loop 同实例；集群 worker 传 None：worker 永无 goal 绑定，
+    /// 捕获只进不出）。
     pub fn new_with_sanitizer(
         tx: broadcast::Sender<AgentEvent>,
         work: crate::work_timeline::WorkRecorder,
         sanitize: Option<std::sync::Arc<dyn Fn(&str, &str, &str) -> String + Send + Sync>>,
         wip: crate::wip_journal::WipJournal,
+        material: Option<Arc<crate::goal_material::GoalMaterialRegistry>>,
     ) -> Self {
         Self {
             tx,
             work,
             sanitize,
             wip,
+            material,
         }
     }
 }
@@ -155,6 +166,12 @@ impl ToolHook for ToolEventHook {
         // Copy 的 Instant 再 await。
         let fallback_start = Instant::now();
         let dispatch_started = call.dispatch_started.unwrap_or(fallback_start);
+        // P2 证据捕获：全量 args 先克隆（`next(call)` 消费 call；
+        // 注册表缺席 = 零克隆零开销）。
+        let material_args = match &self.material {
+            Some(_) => call.arguments.clone(),
+            None => String::new(),
+        };
         let result = next(call).await;
         let duration_ms = dispatch_started.elapsed().as_millis() as u64;
 
@@ -176,6 +193,23 @@ impl ToolHook for ToolEventHook {
         };
 
         let result_preview = truncate_chars(&preview_source, RESULT_PREVIEW_CAP);
+
+        // P2 证据捕获（提案式评估闸，crate::goal_material）：全量 args +
+        // 净化后全量 result 入注册表（中截压缩在 record 内做）。捕获源
+        // 与预览面同源 sanitize（preview_source 已净化——BUG-20261118-090
+        // 同源纪律，sanitize 只跑一次）；键过滤（subagent:/cluster_rpc:
+        // 不捕获）在 record 内。
+        if let Some(reg) = &self.material {
+            reg.record(
+                &session_key,
+                &call_id,
+                &tool,
+                &material_args,
+                ok,
+                &preview_source,
+            );
+        }
+
         self.work
             .tool_finished(&session_key, &call_id, ok, duration_ms, &result_preview);
         // wip 侧车：工具结束事实落盘（与 work 时间线同一预览口径——

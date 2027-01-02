@@ -462,6 +462,15 @@ pub(crate) async fn init_agent(
         board_home: home.clone(),
         #[cfg(all(feature = "board", feature = "cluster"))]
         board_event_hub: Some(web_server.event_hub().clone()),
+        // goal 证据捕获注册表（提案式评估闸 P2）：gateway 建一次单例，
+        // 主 loop / 项目 loop 的 ToolEventHook 捕获 + goals_engine 读窥
+        // 共用同一 Arc；None（非 goals 构建）= 零捕获。
+        #[cfg(feature = "goals")]
+        goal_material: Some(std::sync::Arc::new(
+            nemesis_agent::goal_material::GoalMaterialRegistry::new(),
+        )),
+        #[cfg(not(feature = "goals"))]
+        goal_material: None,
         #[cfg(feature = "security")]
         approval_slot: std::sync::Arc::new(parking_lot::RwLock::new(
             None::<Arc<dyn nemesis_security::auditor::ApprovalManager>>,

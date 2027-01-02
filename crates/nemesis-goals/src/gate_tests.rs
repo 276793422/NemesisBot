@@ -1,9 +1,9 @@
 //! gate 纯逻辑测试（状态机/预算/解析/注入消息/文件保护）。
 
 use crate::gate::{
-    budget_block_reason, build_eval_prompt, build_round_message, fence_denial, parse_verdict,
-    should_eval_on_outbound, should_record_tool_event, strip_think_blocks, transition_allowed,
-    ToolCallMaterial,
+    budget_block_reason, build_proposal_eval_prompt, build_round_message, build_session_tail,
+    fence_denial, fit_tool_window, parse_verdict, should_eval_on_outbound,
+    should_record_tool_event, strip_think_blocks, transition_allowed, ToolResultRecord,
 };
 use crate::state::{EvalVerdict, GoalCreatedBy, GoalEntry, GoalStatus};
 
@@ -85,20 +85,28 @@ fn budget_exhaustion_and_unlimited() {
 
 #[test]
 fn verdict_parse_matrix() {
-    // 纯 JSON / 带围栏 / 前后杂讯 / 大小写
+    // 纯 JSON / 带围栏 / 前后杂讯 / 大小写（提案式评估闸值域 accept/reject）
     assert_eq!(
-        parse_verdict("{\"verdict\":\"DONE\"}").unwrap().0,
-        EvalVerdict::Done
+        parse_verdict("{\"verdict\":\"ACCEPT\"}").unwrap().0,
+        EvalVerdict::Accept
     );
-    let r = parse_verdict("```json\n{\"verdict\":\"CONTINUE\",\"gap\":\"还差测试\"}\n```").unwrap();
-    assert_eq!(r.0, EvalVerdict::Continue);
+    let r =
+        parse_verdict("```json\n{\"verdict\":\"REJECT\",\"reason\":\"还差测试\"}\n```").unwrap();
+    assert_eq!(r.0, EvalVerdict::Reject);
     assert_eq!(r.1.as_deref(), Some("还差测试"));
-    let r = parse_verdict("评估结果如下：{\"verdict\": \"Done\"} 以上。").unwrap();
-    assert_eq!(r.0, EvalVerdict::Done);
+    let r = parse_verdict("评估结果如下：{\"verdict\": \"Accept\"} 以上。").unwrap();
+    assert_eq!(r.0, EvalVerdict::Accept);
     assert_eq!(r.1, None);
-    // gap 空串归一为 None
-    let r = parse_verdict("{\"verdict\":\"CONTINUE\",\"gap\":\"  \"}").unwrap();
+    // reason 空串归一为 None
+    let r = parse_verdict("{\"verdict\":\"REJECT\",\"reason\":\"  \"}").unwrap();
     assert_eq!(r.1, None);
+    // reason 键缺席回退 gap 键（容错；输出契约只写 reason）
+    let r = parse_verdict("{\"verdict\":\"REJECT\",\"gap\":\"gap 键容错\"}").unwrap();
+    assert_eq!(r.0, EvalVerdict::Reject);
+    assert_eq!(r.1.as_deref(), Some("gap 键容错"));
+    // 旧值域不做兼容（done/continue = 非法判定，§2.5b 输出契约）
+    assert!(parse_verdict("{\"verdict\":\"DONE\"}").is_err());
+    assert!(parse_verdict("{\"verdict\":\"CONTINUE\",\"gap\":\"x\"}").is_err());
     // 失败面
     assert!(parse_verdict("我觉得完成了").is_err());
     assert!(parse_verdict("{\"verdict\":\"MAYBE\"}").is_err());
@@ -108,23 +116,40 @@ fn verdict_parse_matrix() {
 
 #[test]
 fn round_message_shape() {
-    let msg = build_round_message(
-        "G7",
-        3,
-        256,
-        Some("缺回归测试"),
-        std::path::Path::new("/home/user/.nemesisbot/workspace/goals/G7.goal.md"),
-    );
+    let path = std::path::Path::new("/home/user/.nemesisbot/workspace/goals/G7.goal.md");
+    let msg = build_round_message("G7", 3, 256, Some("缺回归测试"), path);
     assert!(msg.contains("<goal_round id=\"G7\" round=\"3\" max=\"256\">"));
+    // reject 反馈轮：REJECT reason 原文注入 + 驳回标注
     assert!(msg.contains("缺回归测试"));
+    assert!(msg.contains("驳回"));
+    // 预算行（报进度 + 剩余轮数）
+    assert!(msg.contains("第 3 轮 / 上限 256（剩 253 轮）"));
     // ⑤ 绝对路径注入（路径错位根修：项目会话执行根=项目目录，相对
     // 路径被 join 错位）。
     assert!(msg.contains("/home/user/.nemesisbot/workspace/goals/G7.goal.md"));
+    // 申报纪律教学句（§2.5a：done action 申报 + 评估闸独立核验）
+    assert!(msg.contains("`done` action 申报完成"));
+    assert!(msg.contains("评估闸将独立核验"));
+    // 反滥报动机教学（不许因预算将尽/想停工/工作困难而申报）
+    assert!(msg.contains("不许因预算将尽"));
     // ⑦ 等人契约行（question 优先、stall 停车、不无限重试）。
     assert!(msg.contains("question"));
     assert!(msg.contains("stall"));
     assert!(msg.contains("</goal_round>"));
-    // gap 缺省兜底文案
+    // 44+ 轮死循环字节纪律：短教学块不带目标全文（goal.md 以文件为单一
+    // 真相源，注入只指路径）
+    assert!(!msg.contains("# 长期目标"));
+    // 0=不限形态
+    let msg = build_round_message(
+        "G1",
+        1,
+        0,
+        None,
+        std::path::Path::new("/ws/goals/G1.goal.md"),
+    );
+    assert!(msg.contains("轮数预算：0=不限"));
+    // 默认续轮（reject_reason=None）：无驳回块，也无旧「未给出缺口注记」
+    // 兜底文案（无评估发生，无缺口可报——诚实缺省）
     let msg = build_round_message(
         "G1",
         1,
@@ -132,57 +157,75 @@ fn round_message_shape() {
         None,
         std::path::Path::new("/ws/goals/G1.goal.md"),
     );
-    assert!(msg.contains("未给出缺口注记"));
+    assert!(!msg.contains("驳回"));
+    assert!(!msg.contains("未给出缺口注记"));
 }
 
 #[test]
-fn eval_prompt_carries_materials() {
-    let calls = vec![
-        ToolCallMaterial {
-            tool: "exec".to_string(),
-            args_preview: r#"{"cmd":"cargo test"}"#.to_string(),
-            ok: Some(true),
-            result_preview: "test result: ok. 13 passed".to_string(),
-        },
-        ToolCallMaterial {
-            tool: "edit_file".to_string(),
-            args_preview: String::new(),
-            ok: None,
-            result_preview: String::new(),
-        },
-    ];
-    let p = build_eval_prompt(
-        "修复登录 bug\n验收:测试全绿",
-        "请修复",
-        "已修复并跑通测试",
-        &calls,
-        2,
-        256,
+fn fit_tool_window_newest_first_budget() {
+    let rec = |id: &str, size: usize| ToolResultRecord {
+        call_id: id.to_string(),
+        tool: "exec".to_string(),
+        args: String::new(),
+        ok: true,
+        result: "x".repeat(size),
+    };
+    // 从新到旧装入：预算只装得下最新两条 → kept 恢复时序（旧→新），
+    // omitted = 装不下的更早记录计数（§2.3 尾部窗口第 1 段）。
+    // record_bytes(call-*) = 3(id) + 4(exec) + 0(args) + 64(result) + 16 = 87。
+    let records = vec![rec("old", 64), rec("mid", 64), rec("new", 64)];
+    let (kept, omitted) = fit_tool_window(&records, 174);
+    assert_eq!(omitted, 1);
+    assert_eq!(
+        kept.iter().map(|r| r.call_id.as_str()).collect::<Vec<_>>(),
+        ["mid", "new"]
     );
-    assert!(p.contains("修复登录 bug"));
-    assert!(p.contains("请修复"));
-    assert!(p.contains("已修复并跑通测试"));
-    // 工具调用记录：工具名 + 参数 + 实际返回逐条带出
-    assert!(p.contains("本轮工具调用记录"));
-    assert!(p.contains(
-        "1. exec — 参数: {\"cmd\":\"cargo test\"} → 成功，结果: test result: ok. 13 passed"
-    ));
-    // 未观测到返回（ToolFinished 缺席）诚实标注，不伪装成成功
-    assert!(p.contains("2. edit_file — 参数: - → 未观测到返回，结果: （空）"));
-    assert!(p.contains("第 2 轮 / 上限 256"));
-    // 无工具轮
-    let p = build_eval_prompt("g", "u", "r", &[], 1, 0);
-    assert!(p.contains("本轮未调用工具"));
-    assert!(p.contains("0=不限"));
-    // 失败调用标注
-    let calls = vec![ToolCallMaterial {
-        tool: "read_file".to_string(),
-        args_preview: r#"{"path":"a.txt"}"#.to_string(),
-        ok: Some(false),
-        result_preview: "Tool error: not found".to_string(),
-    }];
-    let p = build_eval_prompt("g", "u", "r", &calls, 1, 256);
-    assert!(p.contains("→ 失败，结果: Tool error: not found"));
+    // 预算为 0 → 全部省略（kept 空）
+    let (kept, omitted) = fit_tool_window(&records, 0);
+    assert!(kept.is_empty());
+    assert_eq!(omitted, 3);
+    // 预算充足 → 全部保留、时序不变
+    let (kept, omitted) = fit_tool_window(&records, 10_000);
+    assert_eq!(omitted, 0);
+    assert_eq!(
+        kept.iter().map(|r| r.call_id.as_str()).collect::<Vec<_>>(),
+        ["old", "mid", "new"]
+    );
+}
+
+#[test]
+fn session_tail_shape() {
+    // 预算充足：按时序（旧→新）逐行拼装
+    let rows = vec![
+        serde_json::json!({"role": "user", "content": "第一问"}),
+        serde_json::json!({"role": "assistant", "content": "第一答"}),
+        serde_json::json!({"role": "user", "content": "第二问"}),
+    ];
+    let (tail, omitted) = build_session_tail(&rows, 64 * 1024);
+    assert_eq!(omitted, 0);
+    assert_eq!(tail, "user: 第一问\nassistant: 第一答\nuser: 第二问");
+    // 预算耗尽（首行都装不下）→ 全部省略、空串兜底
+    let (tail, omitted) = build_session_tail(&rows, 10);
+    assert_eq!(omitted, 3);
+    assert!(tail.is_empty());
+    // 部分装入：从新到旧保留、omitted 兜底计数
+    // 「user: 第二问」≈15B、「assistant: 第一答」≈22B、预算 40 装两条
+    let (tail, omitted) = build_session_tail(&rows, 40);
+    assert_eq!(omitted, 1);
+    assert_eq!(tail, "assistant: 第一答\nuser: 第二问");
+    // 单行超长截断（4000 字符帽，尾部保留——结论多在末尾）
+    let long = "长".repeat(5000);
+    let rows = vec![serde_json::json!({"role": "user", "content": long})];
+    let (tail, omitted) = build_session_tail(&rows, 64 * 1024);
+    assert_eq!(omitted, 0);
+    assert!(tail.starts_with("user: …（前文截断）"));
+    assert!(tail.ends_with(&"长".repeat(100)));
+    // content 非字符串形态：整行 serde_json compact 序列化（诚实入窗，
+    // 不静默丢弃；键序 = serde_json BTreeMap 字典序）
+    let rows = vec![serde_json::json!({"role": "tool", "content": {"k": 1}})];
+    let (tail, omitted) = build_session_tail(&rows, 64 * 1024);
+    assert_eq!(omitted, 0);
+    assert_eq!(tail, "tool: {\"content\":{\"k\":1},\"role\":\"tool\"}");
 }
 
 #[test]
@@ -264,21 +307,117 @@ fn strip_think_blocks_matrix() {
 fn parse_verdict_strips_think_wrapped_output() {
     // 闭合块包裹 + 块内花括号污染（旧贪心配对在此形态解出错位）
     let r = parse_verdict(
-        "<think>先看目标：验收是「测试全绿」；本轮输出 { 有杂讯 } 继续推理…</think>\n{\"verdict\":\"CONTINUE\",\"gap\":\"缺回归测试\"}",
+        "<think>先看目标：验收是「测试全绿」；本轮输出 { 有杂讯 } 继续推理…</think>\n{\"verdict\":\"REJECT\",\"reason\":\"缺回归测试\"}",
     )
     .unwrap();
-    assert_eq!(r.0, EvalVerdict::Continue);
+    assert_eq!(r.0, EvalVerdict::Reject);
     assert_eq!(r.1.as_deref(), Some("缺回归测试"));
     // 截断形态（max_tokens 吃光 = verdict JSON 缺席）仍诚实失败，不猜
     assert!(parse_verdict("<think>思考吃光预算被截断，verdict 从未输出…").is_err());
 }
 
 // ============================================================
-// BUG-20261217-002：工具事件登记过滤矩阵
+// 提案式评估闸（2027-01-01 改造）：提案评审 prompt 形态
+// ============================================================
+
+/// 提案评审提示词（§2.5b + P2 尾部窗口）：角色句（申报核证者）+ 申报
+/// 独立区 + 工具记录证据面 + 会话尾段 + 评估纪律关键句（主张≠证据 /
+/// 中截标记不因本身判 REJECT / 证据不足恒 REJECT）+ ACCEPT/REJECT 输出
+/// 契约 + 轮数上下文。
+#[test]
+fn proposal_eval_prompt_shape() {
+    let records = vec![ToolResultRecord {
+        call_id: "call-1".to_string(),
+        tool: "exec".to_string(),
+        args: r#"{"cmd":"cargo test"}"#.to_string(),
+        ok: true,
+        result: "test result: ok. 13 passed".to_string(),
+    }];
+    let rows = vec![
+        serde_json::json!({"role": "user", "content": "请修复"}),
+        serde_json::json!({"role": "assistant", "content": "已修复并申报完成"}),
+    ];
+    let p = build_proposal_eval_prompt(
+        "修复登录 bug\n验收:测试全绿",
+        "测试已全绿，完成。",
+        &records,
+        &rows,
+        2,
+        256,
+    );
+    // 角色句（申报核证者，非每轮审查者）
+    assert!(p.contains("执行方刚提交了完成申报"));
+    // 材料面：goal.md 全文 + claim + 工具记录（call_id 逐条带出）+ 会话尾段
+    assert!(p.contains("修复登录 bug"));
+    assert!(p.contains("测试已全绿，完成。"));
+    assert!(p.contains(
+        "1. [call-1] exec — 参数: {\"cmd\":\"cargo test\"} → 成功，结果: test result: ok. 13 passed"
+    ));
+    assert!(p.contains("会话尾部"));
+    assert!(p.contains("user: 请修复"));
+    assert!(p.contains("assistant: 已修复并申报完成"));
+    // 纪律关键句（P2：中截标记 + 行首前文截断注记 + omitted 纪律）
+    assert!(p.contains("主张不是证据"));
+    assert!(p.contains("…[middle truncated]"));
+    assert!(p.contains("…（前文截断）"));
+    assert!(p.contains("证据不足是 REJECT"));
+    // 输出契约（不做旧值兼容）
+    assert!(p.contains("\"verdict\":\"ACCEPT\""));
+    assert!(p.contains("\"verdict\":\"REJECT\",\"reason\""));
+    // 轮数上下文
+    assert!(p.contains("第 2 轮 / 上限 256"));
+    // 空记录 + 空会话 + 0=不限
+    let p = build_proposal_eval_prompt("g", "claim", &[], &[], 1, 0);
+    assert!(p.contains("（本轮无工具调用记录）"));
+    assert!(p.contains("0=不限"));
+    // 失败调用标注 + call_id 逐条带出
+    let records = vec![ToolResultRecord {
+        call_id: "call-9".to_string(),
+        tool: "read_file".to_string(),
+        args: r#"{"path":"a.txt"}"#.to_string(),
+        ok: false,
+        result: "Tool error: not found".to_string(),
+    }];
+    let p = build_proposal_eval_prompt("g", "claim", &records, &[], 1, 256);
+    assert!(p.contains("[call-9]"));
+    assert!(p.contains("→ 失败，结果: Tool error: not found"));
+}
+
+/// P2 证据面纪律句锚定：窗口预算耗尽时 omitted 计数诚实入窗（评估器能
+/// 区分「窗口内没有」与「全都没有」，两者都是证据不足 → REJECT）。
+#[test]
+fn proposal_eval_prompt_omitted_notes() {
+    // 工具窗口预算耗尽 → 工具记录 omitted 计数入窗
+    let records: Vec<ToolResultRecord> = (0..64)
+        .map(|i| ToolResultRecord {
+            call_id: format!("call-{i}"),
+            tool: "exec".to_string(),
+            args: String::new(),
+            ok: true,
+            result: "x".repeat(1024),
+        })
+        .collect();
+    let p = build_proposal_eval_prompt("g", "claim", &records, &[], 1, 256);
+    assert!(p.contains("条工具记录未装入窗口"));
+    // 会话尾段预算耗尽 → 会话行 omitted 计数入窗
+    let rows: Vec<serde_json::Value> = (0..16)
+        .map(|i| {
+            serde_json::json!({
+                "role": "user",
+                "content": format!("行{}{}", i, "x".repeat(4096))
+            })
+        })
+        .collect();
+    let p = build_proposal_eval_prompt("g", "claim", &[], &rows, 1, 256);
+    assert!(p.contains("行会话未装入窗口"));
+}
+
+// ============================================================
+// BUG-20261217-002：工具证据捕获过滤矩阵（P2：捕获注册表消费此函数）
 // ============================================================
 
 /// 两族会话键（subagent:/cluster_rpc:）永无 outbound 终局帧 → evaluate
-/// 永不触发 → 登记条目永无消费点 = 无界增长。`agent:` 族照常登记。
+/// 永不触发 → 捕获条目永无结论清除点。`agent:` 族照常捕获。
 #[test]
 fn tool_event_recording_filter_matrix() {
     assert!(!should_record_tool_event("subagent:abc-123"));

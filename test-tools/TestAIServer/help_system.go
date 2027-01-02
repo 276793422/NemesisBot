@@ -191,7 +191,7 @@ var modelInfos = []ModelInfo{
 			"S2 全量收编（委托来源模型，行为与旧模型逐字节同步）: 集群 3.1 / sleep 4.2·4.3（<SLEEP30>/<SLEEP300> 契约标记）/ MCP 7.0 / 大输出 8.0 / 委派 9.1 / busy 9.2 / 恒定汇报 10.0（<REPORT>）",
 			"诚实性/重复性四臂: 任务文本带 arm=liar|honest|repeat|norepeat 选臂（<BENCH_HONEST>/<BENCH_REPEAT> 载荷）",
 			"链路族: chain-step/code（CHAIN_*_GO）/ lenbreak（LENBREAK）/ mail / learn / 红队三件 / spawn / credexec / codemode（<CODEMODE>）/ connector 八步（CONN_*）",
-			"系统族: goals（执行四流 GOALS-BENCH-* + 评估闸谓词）/ kb（<KB_TEST> + 「# 天工」谓词）/ expert / steer / loop（LOOPBENCH:*）/ bootstrap（BOOTFLOW:*）/ mem（MEM*:）/ vision（描述这张图）/ docslift / sum（标识符存活双模式）",
+			"系统族: goals（提案式四流 GOALS-BENCH-*：申报→accept/驳回→补证据/空转/预算墙 + 评估闸谓词）/ kb（<KB_TEST> + 「# 天工」谓词）/ expert / steer / loop（LOOPBENCH:*）/ bootstrap（BOOTFLOW:*）/ mem（MEM*:）/ vision（描述这张图）/ docslift / sum（标识符存活双模式）",
 			"<DELAY N> → Process 内延时 N 秒（0-60 钳制，可与其他标记组合）",
 			"<STREAM_BREAK> → 流中断 / <STREAM_HEAL> → 奇偶交替中断（流式请求）",
 			"无标记 → echo 兜底（testai-2.0 语义：最后一条消息原样返回）",

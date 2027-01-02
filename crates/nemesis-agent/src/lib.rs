@@ -68,6 +68,10 @@ pub mod executor_pipe;
 pub mod executor_transport;
 pub mod formatter;
 pub mod fs_watcher;
+/// 目标证据捕获注册表（提案式评估闸 P2，2027-01-01 改造计划 §2.3）：
+/// hook 在 dispatch 出侧捕获全量工具调用证据（中截压缩），评估引擎按
+/// 会话键读窥 + 结论时清。捕获恒开（键过滤 + 双层字节预算）。
+pub mod goal_material;
 /// guardian（LLM 安全法官）语义二审决策表单一权威定义——
 /// dispatch 内联块与 LSP rename 合成写闸同源消费（此前只活在 dispatch，
 /// 合成闸缺席且文档声称继承）。

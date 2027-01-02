@@ -100,85 +100,202 @@ pub fn strip_think_blocks(raw: &str) -> String {
     }
 }
 
-/// 单次工具调用的评估材料（引擎从 ToolStarted/ToolFinished 事件按 call_id
-/// 关联装配）。args/结果原样透传（事件层 args 200 字符 / result 1KB 预览
-/// 是既有 infra 契约，此处不追加截断）。
+/// 工具结果中截标记（P2 证据面捕获形态单一真相源）：捕获点对 >8KB 的
+/// result 做头 3KB + 本标记 + 尾 4KB 压缩，头尾原样。评估纪律句与本标记
+/// 字面量同源消费（[`build_proposal_eval_prompt`]），捕获侧
+/// （nemesis-agent `goal_material`）导入本常量，两处不漂移。
+pub const TOOL_RESULT_MIDDLE_TRUNCATED_MARKER: &str = "\n…[middle truncated]\n";
+
+/// 单次工具调用的证据记录（P2 捕获注册表数据形态，2027-01-01 改造
+/// 计划 §2.3）：hook 在 dispatch 出侧捕获**全量** args/result——result
+/// 在捕获点中截压缩（≤8KB 原样；超限头 3KB +
+/// [`TOOL_RESULT_MIDDLE_TRUNCATED_MARKER`] + 尾 4KB，尾大份额：工具结果
+/// 开头是命令/路径、结尾是 summary/统计行）；args 同样中截（4KB 帽）。
+/// `ok` 单值：捕获发生在调用完成后，成败已判定（无旧两阶段事件的
+/// 「未观测到返回」形态）。
 #[derive(Debug, Clone)]
-pub struct ToolCallMaterial {
+pub struct ToolResultRecord {
+    pub call_id: String,
     pub tool: String,
-    pub args_preview: String,
-    /// None = 未观测到返回（工具悬挂 / 评估窗口错过 ToolFinished）。
-    pub ok: Option<bool>,
-    pub result_preview: String,
+    pub args: String,
+    pub ok: bool,
+    pub result: String,
 }
 
-/// 构建评估提示词（材料：goal.md 全文 + 本轮 user 消息 + 最终回复 + 本轮
-/// 工具调用记录（含实际返回）+ 轮数上下文——本轮材料面，不带全量会话历史）。
-pub fn build_eval_prompt(
+/// 提案评审 prompt 的工具记录段字节预算：捕获注册表自带上界（256KB/
+/// 会话），拼窗时再收到此值——评估 prompt 总体积可控。
+pub const TOOL_WINDOW_BUDGET_BYTES: usize = 32 * 1024;
+/// 提案评审 prompt 的会话尾段字节预算（chat_log 尾部 user/assistant 行）。
+pub const SESSION_TAIL_BUDGET_BYTES: usize = 16 * 1024;
+/// 会话尾段单行字符帽（对齐旧 [`truncate_str`] 用量；超长行尾部保留——
+/// 结论多在末尾）。
+const SESSION_TAIL_LINE_CAP_CHARS: usize = 4000;
+
+fn record_bytes(rec: &ToolResultRecord) -> usize {
+    // +16：结构/序号/标点的拼窗体积估计余量。
+    rec.call_id.len() + rec.tool.len() + rec.args.len() + rec.result.len() + 16
+}
+
+/// 工具记录窗口拼装（纯函数）：**从新到旧**逐条装入直到字节预算尽
+/// （§2.3 尾部窗口第 1 段——最新证据优先保留）；返回 kept 恢复时序
+/// （旧→新，评估器按时间先后读），omitted = 装不下的更早记录计数。
+pub fn fit_tool_window(
+    records: &[ToolResultRecord],
+    budget_bytes: usize,
+) -> (Vec<ToolResultRecord>, usize) {
+    let mut kept_rev = Vec::new();
+    let mut used = 0usize;
+    let mut omitted = 0usize;
+    for rec in records.iter().rev() {
+        let b = record_bytes(rec);
+        if used + b > budget_bytes {
+            omitted = records.len() - kept_rev.len();
+            break;
+        }
+        used += b;
+        kept_rev.push(rec.clone());
+    }
+    kept_rev.reverse();
+    (kept_rev, omitted)
+}
+
+/// 会话尾段拼装（纯函数，§2.3 尾部窗口第 2 段）：chat_log 行**从新到旧**
+/// 逐行装入直到字节预算尽（提案可能引用前几轮工作，跨轮视野兜底）；
+/// `<goal_round` 注入行与其他系统注入行照常入窗（评估器能看见自己发过的
+/// 指令也是上下文的一部分）。单行 4000 字符帽（[`truncate_str`] 尾部
+/// 保留形态）；content 非字符串行 serde_json compact 序列化（诚实入窗，
+/// 不静默丢弃）。返回（渲染文本 旧→新，omitted 未装入的更早行数）。
+pub fn build_session_tail(rows: &[serde_json::Value], budget_bytes: usize) -> (String, usize) {
+    let mut lines_rev: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    let mut omitted = 0usize;
+    for row in rows.iter().rev() {
+        let role = row.get("role").and_then(|v| v.as_str()).unwrap_or("system");
+        let content = match row.get("content").and_then(|c| c.as_str()) {
+            Some(s) => truncate_str(s, SESSION_TAIL_LINE_CAP_CHARS),
+            None => serde_json::to_string(row).unwrap_or_else(|_| "（序列化失败）".to_string()),
+        };
+        let line = format!("{role}: {content}");
+        if used + line.len() > budget_bytes {
+            omitted = rows.len() - lines_rev.len();
+            break;
+        }
+        used += line.len();
+        lines_rev.push(line);
+    }
+    lines_rev.reverse();
+    (lines_rev.join("\n"), omitted)
+}
+
+/// 工具调用记录渲染（逐行编号；结果为捕获点中截压缩后的形态——头尾
+/// 原样，中段被 [`TOOL_RESULT_MIDDLE_TRUNCATED_MARKER`] 替换）。
+fn render_tool_calls(records: &[ToolResultRecord]) -> String {
+    if records.is_empty() {
+        return "（窗口内无工具记录）".to_string();
+    }
+    let mut lines = Vec::with_capacity(records.len());
+    for (i, c) in records.iter().enumerate() {
+        let outcome = if c.ok { "成功" } else { "失败" };
+        let args = c.args.trim();
+        let args = if args.is_empty() { "-" } else { args };
+        let result = c.result.trim();
+        let result = if result.is_empty() {
+            "（空）"
+        } else {
+            result
+        };
+        lines.push(format!(
+            "{}. [{}] {} — 参数: {} → {}，结果: {}",
+            i + 1,
+            c.call_id,
+            c.tool,
+            args,
+            outcome,
+            result
+        ));
+    }
+    lines.join("\n")
+}
+
+/// 构建提案评审提示词（提案式评估闸，2027-01-01 改造计划 §2.5b/P2）：
+/// 评估闸只在 agent 申报完成（`goal done` → `pending_done`）时调用一次，
+/// 判断申报是否被证据支持。评估对象是「完成主张」——claim 不是证据，
+/// 每条验收标准都要指到工具结果。
+///
+/// 材料（P2 尾部窗口两段拼装）：goal.md 全文 +
+/// 申报 reason 全文（claim）+
+/// 工具结果记录窗口（注册表缓冲拼窗到 [`TOOL_WINDOW_BUDGET_BYTES`]，
+/// 从新到旧装入，omitted 计数）+
+/// 会话尾部行（chat_log 拼窗到 [`SESSION_TAIL_BUDGET_BYTES`]，
+/// omitted 计数）+ 轮数上下文。
+pub fn build_proposal_eval_prompt(
     goal_md: &str,
-    user_message: &str,
-    final_reply: &str,
-    tool_calls: &[ToolCallMaterial],
+    claim: &str,
+    tool_records: &[ToolResultRecord],
+    session_tail_rows: &[serde_json::Value],
     round: u64,
     max_rounds: u64,
 ) -> String {
-    let tools = if tool_calls.is_empty() {
-        "（本轮未调用工具）".to_string()
-    } else {
-        let mut lines = Vec::with_capacity(tool_calls.len());
-        for (i, c) in tool_calls.iter().enumerate() {
-            let outcome = match c.ok {
-                Some(true) => "成功",
-                Some(false) => "失败",
-                None => "未观测到返回",
-            };
-            let args = c.args_preview.trim();
-            let args = if args.is_empty() { "-" } else { args };
-            let result = c.result_preview.trim();
-            let result = if result.is_empty() {
-                "（空）"
-            } else {
-                result
-            };
-            lines.push(format!(
-                "{}. {} — 参数: {} → {}，结果: {}",
-                i + 1,
-                c.tool,
-                args,
-                outcome,
-                result
-            ));
-        }
-        lines.join("\n")
-    };
+    let (kept, tools_omitted) = fit_tool_window(tool_records, TOOL_WINDOW_BUDGET_BYTES);
+    let mut tools = render_tool_calls(&kept);
+    if tools_omitted > 0 {
+        tools.push_str(&format!(
+            "\n（另有更早 {tools_omitted} 条工具记录未装入窗口）"
+        ));
+    }
+    if tool_records.is_empty() {
+        tools = "（本轮无工具调用记录）".to_string();
+    }
+    let (tail, tail_omitted) = build_session_tail(session_tail_rows, SESSION_TAIL_BUDGET_BYTES);
+    let mut tail_section = tail;
+    if tail_omitted > 0 {
+        tail_section.push_str(&format!("\n（另有更早 {tail_omitted} 行会话未装入窗口）"));
+    }
+    if tail_section.is_empty() {
+        tail_section = "（空）".to_string();
+    }
     format!(
-        "你是目标评估闸（独立评审，不采信执行方的自我申报）。判断下面的执行回合是否已完整达成长期目标。\n\n\
+        "你是目标评估闸（独立评审）。执行方刚提交了完成申报。判断这份申报是否被证据支持。\n\n\
          # 长期目标（goal.md 全文）\n{goal_md}\n\n\
-         # 本轮用户消息\n{user_message}\n\n\
-         # 本轮 agent 最终回复\n{final_reply}\n\n\
-         # 本轮工具调用记录（含实际返回）\n{tools}\n\n\
+         # 完成申报（执行方的主张）\n{claim}\n\n\
+         # 工具结果记录（按时间先后，评估证据）\n{tools}\n\n\
+         # 会话尾部（最近对话行，跨轮上下文）\n{tail}\n\n\
          # 轮数进度\n第 {round} 轮 / 上限 {max}（{unlimited}）\n\n\
          评估纪律：\n\
-         - 独立核验：只根据目标与验收标准判断，agent 在回复里自称「完成」不构成完成；\
-         效果主张以工具调用记录中的实际返回为证据。\n\
-         - 严格标准：目标里的每条验收标准都必须满足；存在缺口就 CONTINUE。\n\
-         - CONTINUE 时 gap 必须具体指出还差什么、下一步该做什么。\n\n\
+         - 申报 reason 是主张不是证据；效果主张以工具结果记录中的实际返回为证据。\n\
+         - 逐条核验：目标里的每条验收标准都要能指到支持它的工具结果记录；\
+         claim 与证据不匹配（说读过某文件但窗口里没有该文件的读取结果）= REJECT。\n\
+         - 窗口内的截断标记不证明内容不完整——工具结果中段的\
+         「…[middle truncated]」表示头尾原样、中段被压缩；行首\
+         「…（前文截断）」是窗口压缩注记。不要因截断标记本身判 REJECT；\
+         read_file 类分段读取的 header（offset/chars_returned/total_chars）\
+         是工具的诚实输出，可采信用于完整性判断。\n\
+         - 省略计数>0 时：若申报所需证据可能在被省略的更早记录/更早消息里\
+         = REJECT（证据不足是 REJECT，永远不是 ACCEPT）。\n\
+         - ACCEPT 只在每条验收标准都有窗口内证据支持时。\n\
+         - REJECT 时 reason 必须具体：缺哪条证据 / 下一步做什么。\n\n\
          只输出一行 JSON，不要输出其他内容：\n\
-         {{\"verdict\":\"DONE\"}}\n或\n\
-         {{\"verdict\":\"CONTINUE\",\"gap\":\"<具体缺口>\"}}",
+         {{\"verdict\":\"ACCEPT\"}}\n或\n\
+         {{\"verdict\":\"REJECT\",\"reason\":\"<具体缺口/下一步>\"}}",
         goal_md = goal_md.trim(),
-        user_message = truncate_str(user_message, 4000),
-        final_reply = truncate_str(final_reply, 4000),
+        claim = claim.trim(),
         tools = tools,
+        tail = tail_section,
         round = round,
         max = max_rounds,
-        unlimited = if max_rounds == 0 { "0=不限" } else { "达到上限将停车" },
+        unlimited = if max_rounds == 0 {
+            "0=不限"
+        } else {
+            "达到上限将停车"
+        },
     )
 }
 
 /// 解析评估输出（宽松：先剥思考块（[`strip_think_blocks`]，恒思考模型
 /// 截断形态），再剥 markdown 围栏后取首个 `{` 到末个 `}`；verdict 大小写
-/// 不敏感；gap 缺省 None）。解析失败 = Err（调用方重试后停车）。
+/// 不敏感，值域 accept/reject（提案式评估闸；不做旧值 done/continue 兼容
+/// ——内部调用无外部消费者）；reject reason 读 `reason` 键（回退 `gap`
+/// 键容错），缺省 None）。解析失败 = Err（调用方重试后停车）。
 pub fn parse_verdict(raw: &str) -> Result<(EvalVerdict, Option<String>), String> {
     let stripped = strip_think_blocks(raw);
     let body = stripped.trim();
@@ -201,12 +318,13 @@ pub fn parse_verdict(raw: &str) -> Result<(EvalVerdict, Option<String>), String>
         .and_then(|v| v.as_str())
         .ok_or("missing \"verdict\" string field")?;
     let verdict = match verdict_raw.to_ascii_lowercase().as_str() {
-        "done" => EvalVerdict::Done,
-        "continue" => EvalVerdict::Continue,
+        "accept" => EvalVerdict::Accept,
+        "reject" => EvalVerdict::Reject,
         other => return Err(format!("unknown verdict: {other}")),
     };
     let gap = json
-        .get("gap")
+        .get("reason")
+        .or_else(|| json.get("gap"))
         .and_then(|g| g.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -214,6 +332,14 @@ pub fn parse_verdict(raw: &str) -> Result<(EvalVerdict, Option<String>), String>
 }
 
 /// 构建 goal 轮注入消息（`<goal_round>` 块惯例；经 bus 入站注入开启下一轮）。
+///
+/// 提案式评估闸形态（2027-01-01 改造计划 §2.5a）：**短教学块**——评估
+/// 不再每轮审读，注入只做三件事：报预算进度、教申报纪律、指 goal.md
+/// 绝对路径（**不带目标全文**——44+ 轮死循环根修的字节纪律，目标以文件
+/// 为单一真相源每次动手前重读，改造不得回退撑爆注入消息）。
+///
+/// `reject_reason`：Some = 提案驳回反馈轮（REJECT reason 原文注入）；
+/// None = 默认续轮（无评估发生，无缺口可报）。
 ///
 /// `goal_path` = 目标文件**绝对路径**（调用方由 workspace 根派生）：
 /// 注入文案不再写相对路径——项目会话执行根 = 项目目录，相对路径
@@ -226,18 +352,27 @@ pub fn build_round_message(
     id: &str,
     round: u64,
     max_rounds: u64,
-    gap: Option<&str>,
+    reject_reason: Option<&str>,
     goal_path: &std::path::Path,
 ) -> String {
-    let gap_line = match gap {
-        Some(g) if !g.trim().is_empty() => g.trim().to_string(),
-        _ => "（评估器未给出缺口注记，请对照目标自查进度）".to_string(),
+    let budget_line = if max_rounds == 0 {
+        "轮数预算：0=不限。".to_string()
+    } else {
+        let remaining = max_rounds.saturating_sub(round);
+        format!("轮数预算：第 {round} 轮 / 上限 {max_rounds}（剩 {remaining} 轮）。")
+    };
+    let reject_block = match reject_reason {
+        Some(r) if !r.trim().is_empty() => format!(
+            "完成申报被评估闸驳回（证据不足）。评估闸理由：\n{}\n\n",
+            r.trim()
+        ),
+        _ => String::new(),
     };
     format!(
         "<goal_round id=\"{id}\" round=\"{round}\" max=\"{max}\">\n\
-         目标未达成，评估闸判定继续。缺口：\n{gap_line}\n\n\
-         请继续推进目标（目标全文见 {goal_path}，每次动手前重读）；\
-         本轮结束时评估闸会再次核验，完成前请勿自行宣告完成。\n\
+         {budget_line}\n\
+         {reject_block}继续推进目标。目标全文见 {goal_path}，每次动手前重读。\n\
+         目标已完整达成、没有剩余工作时，调用 `goal` 工具的 `done` action 申报完成（附完成主张：逐条验收标准怎么被满足）；评估闸将独立核验，accept 才算完成。不许因预算将尽、想停工或工作困难而申报；申报前逐条验收标准找到证明它的工具结果——不在最近的工具记录里就现在重新执行（评估闸只看最近的记录）。\n\
          需要用户提供材料/授权/裁决才能推进时，必须调用 `question` 工具发\
          结构化提问（不要只在回复正文里喊话）；question 超时或不可用、或\
          材料短期无法到位时，调用 `goal` 工具的 `stall` action 诚实停车\
@@ -306,32 +441,6 @@ pub fn fence_denial(
         },
         _ => None,
     }
-}
-
-/// 从 chat_log 窗口行提取本轮材料：最后一条 user 行 + 最后一条 assistant
-/// 行（各自独立取——多轮窗口内 user 在前 assistant 在后；boundary 行由
-/// read_chat_log 过滤不入窗口）。content 非字符串形态（历史兼容）按缺省。
-pub fn extract_turn_material(rows: &[serde_json::Value]) -> (Option<String>, Option<String>) {
-    let mut user = None;
-    let mut reply = None;
-    for row in rows {
-        match row.get("role").and_then(|v| v.as_str()) {
-            Some("user") => {
-                user = row
-                    .get("content")
-                    .and_then(|c| c.as_str())
-                    .map(String::from)
-            }
-            Some("assistant") => {
-                reply = row
-                    .get("content")
-                    .and_then(|c| c.as_str())
-                    .map(String::from)
-            }
-            _ => {}
-        }
-    }
-    (user, reply)
 }
 
 /// 提示词材料截断封顶（评估材料防超长烧 token；尾部保留——结论多在末尾）。

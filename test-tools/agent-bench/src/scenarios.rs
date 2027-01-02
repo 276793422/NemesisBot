@@ -3967,20 +3967,23 @@ async fn poll_goal_until(
     }
 }
 
-/// 目标系统评估闸基准场景（goals，2026-11-17 批4）：testai-goals-1.0
-/// 双角色脚本（执行 agent + 评估闸同一模型），四流全走真实 gateway 链路
-/// （chat.send → AgentLoop → turn 结束 → goals_engine 评估闸 → 判定落
-/// 注册表），断言全走 WSAPI goals.get（盘上状态真相源）：
+/// 目标系统评估闸基准场景（goals，2026-11-17 批4；提案式评估闸改造
+/// 2027-01-01）：testai-goals-1.0 双角色脚本（执行 agent + 评估闸同一
+/// 模型），四流全走真实 gateway 链路（chat.send → AgentLoop → goal done
+/// 申报 → goals_engine 评估闸 → 判定落注册表），断言全走 WSAPI goals.get
+/// （盘上状态真相源）：
 ///
-/// - done 判定：turn 结束评估 round 0 → DONE → status=done（唯一 done
-///   出口是评估闸，agent 无 done 能力）；
-/// - CONTINUE 续轮：round 0 CONTINUE（gap）→ rounds_used+1 → goal 轮
-///   注入经 bus 入站 → agent 回声缺口（效果面：注入真实到达）→ round 1
-///   评估 DONE；台账 [continue(gap), done]；
-/// - 预算耗尽：max_rounds=1，第二轮 turn 结束预算闸**先于评估**停车
-///   （round-limit，无第三条台账——D-Q10 不猜 CONTINUE）；
-/// - 权限拒绝：agent 调 goal delete 删人建 goal → 诚实拒绝回执（回声
-///   含「人工创建」）→ goal 文件原样 → 拒绝轮结束评估照常 DONE。
+/// - 申报→accept→done：agent 组 goal done 申报 → 评估闸只评申报 →
+///   ACCEPT → status=done（唯一 done 出口是评估闸）；rounds_used=0
+///   （accept 不占轮数）、pending_done 清空、台账恰 1 条 done；
+/// - 申报→reject→补证据→再申报→accept：claim V1 → REJECT（缺口经
+///   goal_round 注入真实到达 agent——效果面）→ write_file 补证据 +
+///   claim V2 幂等覆盖 → ACCEPT；rounds_used=1、台账 [reject(gap), done]；
+/// - 空转三轮→idle-pause：无申报无产出 → default_continuation 零 LLM
+///   连续 3 轮空转 → 引擎停车 Paused+idle；rounds_used 停在 3、台账恰
+///   1 条 idle-pause；
+/// - round-limit 预算墙：max_rounds=1 → 第二轮 turn 结束 budget-first
+///   停车（默认续轮零 LLM 不写台账——台账 0 条，D-Q10 不猜评估）。
 pub async fn run_goal_gate(ctx: BenchCtx, runs: u32) -> Vec<Result<(u64, String)>> {
     let _ = ctx;
     let mut out = Vec::new();
@@ -3995,9 +3998,11 @@ async fn goal_gate_one_round() -> Result<(u64, String)> {
     let flow = async {
         let mut notes = Vec::new();
 
-        // ── 流1 done 判定：round 0 评估 → DONE（评估闸唯一 done 出口）──
+        // ── 流A 申报→accept→done：agent 组 goal done 申报 → 评估闸只评
+        //    申报 → ACCEPT（唯一 done 出口）；rounds_used=0（accept 不占
+        //    轮数）、pending_done 清空、台账恰 1 条 done ──
         {
-            let session_id = fresh_session_id("bench-goal-fin");
+            let session_id = fresh_session_id("bench-goal-acc");
             let mut chat = ws_connect(WS_PORT, AUTH_TOKEN).await?;
             chat_send(
                 &mut chat,
@@ -4016,12 +4021,13 @@ async fn goal_gate_one_round() -> Result<(u64, String)> {
             let mut api = ws_connect(WS_PORT, AUTH_TOKEN).await?;
             let id = goals_create_with_retry(
                 &mut api,
-                "GOALS-BENCH-A 长期目标：完成即算达成（评估闸判定流）",
+                "GOALS-BENCH-A 长期目标：申报即核证（提案式 accept 流）",
                 &session_id,
                 None,
             )
             .await?;
-            // 第二轮：goal 已在场，turn 结束评估闸 round 0 → DONE。
+            // 申报轮：agent 脚本组 goal done（claim 无 -V1）→ turn 结束
+            // 评估闸 ACCEPT → done。
             chat_send(
                 &mut chat,
                 &session_id,
@@ -4032,7 +4038,7 @@ async fn goal_gate_one_round() -> Result<(u64, String)> {
             chat_wait(
                 &mut chat,
                 &session_id,
-                "GOALS-BENCH-A-ACK",
+                "GOALS-GATE:TOOL-OK",
                 Duration::from_secs(90),
             )
             .await?;
@@ -4042,24 +4048,30 @@ async fn goal_gate_one_round() -> Result<(u64, String)> {
             .await?;
             anyhow::ensure!(
                 st["rounds_used"].as_u64() == Some(0),
-                "done 流 round 0 收口 rounds_used 应保持 0: {st}"
+                "accept 流 rounds_used 应保持 0: {st}"
+            );
+            anyhow::ensure!(
+                st["pending_done"].is_null(),
+                "accept 后 pending_done 应清空: {st}"
             );
             let evals = st["evals"]
                 .as_array()
-                .ok_or_else(|| anyhow!("done 流缺 evals 台账"))?;
+                .ok_or_else(|| anyhow!("accept 流缺 evals 台账"))?;
             anyhow::ensure!(
                 evals.len() == 1 && evals[0]["verdict"].as_str() == Some("done"),
-                "done 流台账应恰 1 条 done: {evals:?}"
+                "accept 流台账应恰 1 条 done: {evals:?}"
             );
-            notes.push(format!("done(id={id})"));
+            notes.push(format!("accept(id={id})"));
             let _ = chat.close(None).await;
             let _ = api.close(None).await;
         }
 
-        // ── 流2 CONTINUE 续轮：round 0 CONTINUE → gap 注入 → agent 回声
-        //    → round 1 DONE（台账 continue→done）──
+        // ── 流B 申报→reject→补证据→再申报→accept：claim V1 → REJECT
+        //    （缺口经 goal_round 注入真实到达 agent——效果面）→ write_file
+        //    补证据 + claim V2 幂等覆盖 → ACCEPT；rounds_used=1、台账
+        //    [reject(gap), done] ──
         {
-            let session_id = fresh_session_id("bench-goal-cont");
+            let session_id = fresh_session_id("bench-goal-rej");
             let mut chat = ws_connect(WS_PORT, AUTH_TOKEN).await?;
             chat_send(
                 &mut chat,
@@ -4078,56 +4090,59 @@ async fn goal_gate_one_round() -> Result<(u64, String)> {
             let mut api = ws_connect(WS_PORT, AUTH_TOKEN).await?;
             let id = goals_create_with_retry(
                 &mut api,
-                "GOALS-BENCH-B 长期目标：两轮完成（评估闸 round 0 判缺口续轮）",
+                "GOALS-BENCH-B 长期目标：补证据后核证（提案式 reject→accept 流）",
                 &session_id,
                 None,
             )
             .await?;
+            // 初次申报轮：claim V1 → 评估闸 REJECT → 缺口注入下一轮。
             chat_send(
                 &mut chat,
                 &session_id,
-                "bench goal 任务：GOALS-BENCH-B 继续推进",
+                "bench goal 任务：GOALS-BENCH-B 初次申报",
                 None,
             )
             .await?;
-            // 注入轮 agent 回声：缺口文本（GOALS-BENCH-B-GAP-ONE）真实
-            // 到达执行面（效果面断言——注入不是只写状态不投递）。
             chat_wait(
                 &mut chat,
                 &session_id,
-                "GOALS-BENCH-B-GAP-ONE",
+                "GOALS-GATE:TOOL-OK",
                 Duration::from_secs(90),
             )
             .await?;
-            let st = poll_goal_until(&mut api, &id, Duration::from_secs(90), |st| {
+            // 驳回反馈轮全自动：注入（GAP-ONE 原文）→ agent write_file 补
+            // 证据 + claim V2 重新申报 → ACCEPT → done。
+            let st = poll_goal_until(&mut api, &id, Duration::from_secs(120), |st| {
                 st["status"].as_str() == Some("done")
             })
             .await?;
             anyhow::ensure!(
                 st["rounds_used"].as_u64() == Some(1),
-                "续轮流 CONTINUE 一次后 rounds_used 应为 1: {st}"
+                "reject→accept 流 rounds_used 应为 1: {st}"
             );
             let evals = st["evals"]
                 .as_array()
-                .ok_or_else(|| anyhow!("续轮流缺 evals 台账"))?;
+                .ok_or_else(|| anyhow!("reject→accept 流缺 evals 台账"))?;
             anyhow::ensure!(
                 evals.len() == 2
-                    && evals[0]["verdict"].as_str() == Some("continue")
+                    && evals[0]["verdict"].as_str() == Some("reject")
                     && evals[0]["gap"]
                         .as_str()
                         .is_some_and(|g| g.contains("GOALS-BENCH-B-GAP-ONE"))
                     && evals[1]["verdict"].as_str() == Some("done"),
-                "续轮流台账应为 [continue(gap), done]: {evals:?}"
+                "reject→accept 流台账应为 [reject(gap), done]: {evals:?}"
             );
-            notes.push(format!("continue(id={id})"));
+            notes.push(format!("reject(id={id})"));
             let _ = chat.close(None).await;
             let _ = api.close(None).await;
         }
 
-        // ── 流3 预算耗尽：max_rounds=1，第二轮 turn 结束预算闸先于评估
-        //    停车（round-limit；无第三条台账——D-Q10 不猜 CONTINUE）──
+        // ── 流C 空转三轮→idle-pause：无申报无产出 → default_continuation
+        //    零 LLM 连续 3 轮空转（首轮真人消息归零，之后注入轮 ACK 无
+        //    工具调用）→ 引擎停车 Paused+idle；rounds_used 停在 3、台账恰
+        //    1 条 idle-pause ──
         {
-            let session_id = fresh_session_id("bench-goal-budget");
+            let session_id = fresh_session_id("bench-goal-idle");
             let mut chat = ws_connect(WS_PORT, AUTH_TOKEN).await?;
             chat_send(
                 &mut chat,
@@ -4146,9 +4161,9 @@ async fn goal_gate_one_round() -> Result<(u64, String)> {
             let mut api = ws_connect(WS_PORT, AUTH_TOKEN).await?;
             let id = goals_create_with_retry(
                 &mut api,
-                "GOALS-BENCH-C 长期目标：永远差一步（预算闸耗尽流）",
+                "GOALS-BENCH-C 长期目标：无人申报（空转闸流）",
                 &session_id,
-                Some(1),
+                None,
             )
             .await?;
             chat_send(
@@ -4158,48 +4173,45 @@ async fn goal_gate_one_round() -> Result<(u64, String)> {
                 None,
             )
             .await?;
-            // CONTINUE → 注入 → 回声（确认注入轮真实发生），随后该轮结束
-            // 预算闸停车。
-            chat_wait(
-                &mut chat,
-                &session_id,
-                "GOALS-BENCH-C-GAP-ONE",
-                Duration::from_secs(90),
-            )
-            .await?;
-            let st = poll_goal_until(&mut api, &id, Duration::from_secs(90), |st| {
-                st["status"].as_str() == Some("blocked")
+            // 之后注入-ACK 链全自动：3 轮空转后第 4 次评估（零 LLM）停车。
+            let st = poll_goal_until(&mut api, &id, Duration::from_secs(120), |st| {
+                st["status"].as_str() == Some("paused")
             })
             .await?;
             anyhow::ensure!(
-                st["blocked_code"].as_str() == Some("round-limit"),
-                "预算耗尽流 blocked_code 应为 round-limit: {st}"
+                st["pause_reason"].as_str() == Some("idle"),
+                "空转流 pause_reason 应为 idle: {st}"
             );
             anyhow::ensure!(
-                st["rounds_used"].as_u64() == Some(1),
-                "预算耗尽流 rounds_used 应停在 1: {st}"
+                st["idle_rounds"].as_u64() == Some(3),
+                "空转流 idle_rounds 应停在 3: {st}"
+            );
+            anyhow::ensure!(
+                st["rounds_used"].as_u64() == Some(3),
+                "空转流 rounds_used 应停在 3: {st}"
             );
             let evals = st["evals"]
                 .as_array()
-                .ok_or_else(|| anyhow!("预算耗尽流缺 evals 台账"))?;
+                .ok_or_else(|| anyhow!("空转流缺 evals 台账"))?;
             anyhow::ensure!(
-                evals.len() == 1 && evals[0]["verdict"].as_str() == Some("continue"),
-                "预算耗尽流第二轮不再评估（台账应恰 1 条）: {evals:?}"
+                evals.len() == 1 && evals[0]["verdict"].as_str() == Some("idle-pause"),
+                "空转流台账应恰 1 条 idle-pause: {evals:?}"
             );
-            notes.push(format!("budget(id={id})"));
+            notes.push(format!("idle(id={id})"));
             let _ = chat.close(None).await;
             let _ = api.close(None).await;
         }
 
-        // ── 流4 权限拒绝：agent goal delete 删人建 goal → 诚实拒绝回执
-        //    → goal 文件原样 → 拒绝轮结束评估照常 ──
+        // ── 流D round-limit 预算墙：max_rounds=1 → 第二轮 turn 结束
+        //    budget-first 停车（默认续轮零 LLM——台账 0 条，D-Q10 不猜
+        //    评估）──
         {
-            let session_id = fresh_session_id("bench-goal-perm");
+            let session_id = fresh_session_id("bench-goal-limit");
             let mut chat = ws_connect(WS_PORT, AUTH_TOKEN).await?;
             chat_send(
                 &mut chat,
                 &session_id,
-                "bench goal 任务：GOALS-BENCH-D 会话开始",
+                "bench goal 任务：GOALS-BENCH-D 按目标推进",
                 None,
             )
             .await?;
@@ -4213,38 +4225,40 @@ async fn goal_gate_one_round() -> Result<(u64, String)> {
             let mut api = ws_connect(WS_PORT, AUTH_TOKEN).await?;
             let id = goals_create_with_retry(
                 &mut api,
-                "GOALS-BENCH-D 长期目标：人建目标（权限拒绝流）",
+                "GOALS-BENCH-D 长期目标：预算墙（round-limit 流）",
                 &session_id,
-                None,
+                Some(1),
             )
             .await?;
-            // agent 调 goal delete（模型脚本组工具调用）→ 诚实拒绝。
             chat_send(
                 &mut chat,
                 &session_id,
-                "bench goal 任务：GOALS-BENCH-D 请删除本会话的目标",
+                "bench goal 任务：GOALS-BENCH-D 继续推进",
                 None,
             )
             .await?;
-            let refusal =
-                chat_wait(&mut chat, &session_id, "人工创建", Duration::from_secs(90)).await?;
-            anyhow::ensure!(
-                refusal.contains("GOALS-BENCH-D-REFUSED"),
-                "拒绝回执应带脚本回声前缀: {refusal}"
-            );
-            // 拒绝轮结束评估闸照常跑（goal 在场）→ DONE 收口；goal.md
-            // 文件原样（删除被拒——内容面回读）。
-            let st = poll_goal_until(&mut api, &id, Duration::from_secs(90), |st| {
-                st["status"].as_str() == Some("done")
+            // 第一轮真人消息（产出轮）→ rounds_used=1 + 注入；第二轮
+            // turn 结束 budget 墙先于一切 → blocked round-limit（零 LLM）。
+            let st = poll_goal_until(&mut api, &id, Duration::from_secs(120), |st| {
+                st["status"].as_str() == Some("blocked")
             })
             .await?;
             anyhow::ensure!(
-                st["content"]
-                    .as_str()
-                    .is_some_and(|c| c.contains("GOALS-BENCH-D")),
-                "权限拒绝后 goal.md 应原样保留: {st}"
+                st["blocked_code"].as_str() == Some("round-limit"),
+                "预算墙流 blocked_code 应为 round-limit: {st}"
             );
-            notes.push(format!("perm(id={id})"));
+            anyhow::ensure!(
+                st["rounds_used"].as_u64() == Some(1),
+                "预算墙流 rounds_used 应停在 1: {st}"
+            );
+            let evals = st["evals"]
+                .as_array()
+                .ok_or_else(|| anyhow!("预算墙流缺 evals 台账"))?;
+            anyhow::ensure!(
+                evals.is_empty(),
+                "预算墙流默认续轮零 LLM（台账应为 0 条）: {evals:?}"
+            );
+            notes.push(format!("limit(id={id})"));
             let _ = chat.close(None).await;
             let _ = api.close(None).await;
         }

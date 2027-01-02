@@ -1862,35 +1862,26 @@ pub(crate) async fn init_post_agent(
     }
 
     // 目标系统评估闸驱动器（feature=`goals`）：订阅 bus outbound（带会话
-    // 键的终局回复 = turn 结束）+ AgentEvent（ToolStarted 工具名累积）；
-    // 评估闸 LLM 独立评审 goal.md → DONE 落状态（唯一 done 出口）/
-    // CONTINUE 注入 goal 轮（bus 入站，durable loop 注入同款形态）。裁决
+    // 键的终局回复 = turn 结束）；评估闸 LLM 独立评审 goal.md → done 申报
+    // 判定 ACCEPT 落状态（唯一 done 出口）/ REJECT 注入缺口轮（bus 入站，
+    // durable loop 注入同款形态）。证据面 = goal_material 注册表（P2：
+    // ToolEventHook 捕获 + 评估读窥，gateway 建一次的单例 Arc）。裁决
     // 逻辑单一真相源在 nemesis-goals crate；estop 冻结期评估跳过（goal
-    // 状态不动）。agent_event_tx 缺席（装配形态变体）= 空 channel 的
-    // sender 刻意 forget 保活（rx 永远收不到事件但不 Closed——工具名
-    // 材料缺失是诚实降级，watcher 不退）。
+    // 状态不动）。注册表缺席（非 goals 构建 / 装配变体）= 空证据诚实降级，
+    // watcher 照常在岗。
     #[cfg(feature = "goals")]
     {
         let bus_for_goals = bus.clone();
         let estop_for_goals = std::sync::Arc::clone(&shared_resources.estop);
         let ws_for_goals = shared_resources.workspace_dir();
         let loop_ref_for_goals = ctx.board_moderator_loop.clone();
-        let event_rx_for_goals = shared_resources
-            .agent_event_tx
-            .as_ref()
-            .map(|tx| tx.subscribe())
-            .unwrap_or_else(|| {
-                let (tx, rx) =
-                    tokio::sync::broadcast::channel::<nemesis_types::agent::AgentEvent>(1);
-                std::mem::forget(tx); // 保活防 Closed → watcher 提前退出
-                rx
-            });
+        let material_for_goals = shared_resources.goal_material.clone();
         crate::goals::goals_engine::spawn_goals_engine(
             bus_for_goals,
             loop_ref_for_goals,
             estop_for_goals,
             ws_for_goals,
-            event_rx_for_goals,
+            material_for_goals,
             conv_router.clone(),
         );
         info!("[Gateway] goals evaluation engine armed");

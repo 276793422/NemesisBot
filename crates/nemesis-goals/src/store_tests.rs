@@ -45,6 +45,32 @@ fn registry_roundtrip_and_update() {
     assert_eq!(loaded[0].status, GoalStatus::Active);
     assert_eq!(loaded[0].max_rounds, 10);
     assert_eq!(loaded[1].status, GoalStatus::Done);
+    // 提案式评估闸：pending_done / idle_rounds / pause_reason serde round-trip
+    // 保留（新字段全 serde default，旧注册表文件零迁移加载）。
+    let mut with_pending = mk_entry("G3", GoalStatus::Active);
+    with_pending.pending_done = Some(crate::state::PendingDone {
+        reason: "验收达标".to_string(),
+        at_ms: 2_000,
+        round: 3,
+    });
+    with_pending.idle_rounds = 2;
+    with_pending.pause_reason = Some("idle".to_string());
+    save_registry(&ws, &[mk_entry("G1", GoalStatus::Active), with_pending]).unwrap();
+    let loaded = load_registry(&ws).unwrap();
+    let g3 = loaded.iter().find(|e| e.id == "G3").unwrap();
+    let pending = g3
+        .pending_done
+        .as_ref()
+        .expect("pending_done round-trip 保留");
+    assert_eq!(pending.reason, "验收达标");
+    assert_eq!(pending.round, 3);
+    assert_eq!(g3.idle_rounds, 2);
+    assert_eq!(g3.pause_reason.as_deref(), Some("idle"));
+    // 缺省形态（无申报/零空转）round-trip 后字段不冒值。
+    let fresh = loaded.iter().find(|e| e.id == "G1").unwrap();
+    assert!(fresh.pending_done.is_none());
+    assert_eq!(fresh.idle_rounds, 0);
+    assert!(fresh.pause_reason.is_none());
     // update：状态转移 + 字段更新
     update_registry(&ws, |entries| {
         let e = entries.iter_mut().find(|e| e.id == "G1").unwrap();

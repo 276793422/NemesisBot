@@ -167,6 +167,7 @@ fn build_rig(responses: Vec<Result<LlmResponse, String>>) -> TestRig {
             agent_loop.work_recorder(),
             agent_loop.output_preview_sanitizer(),
             agent_loop.wip_journal(),
+            None,
         ),
     ));
     TestRig {

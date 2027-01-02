@@ -3,12 +3,17 @@
 //! （停用当前会话目标；人建目标受 `goals.allow_agent_disable` 全局开关）/
 //! `stall`（等人停车：blocked+stalled，2026-12-15 goal 链⑥——agent 缺
 //! 材料/授权/裁决时诚实停车而非无限重试，人经 Dashboard goals.enable
-//! 解锁；闸与 disable 同款）。
+//! 解锁；闸与 disable 同款）/ `done`（完成申报，提案式评估闸
+//! 2027-01-01 改造：提案落注册表 `pending_done`，评估闸只评申报）。
 //!
-//! 防自锁（计划钦定）：agent 工具面**不含** enable / done——enable 归人
-//! （paused/blocked 恢复），done 唯一出口是评估闸判定（agent 自称完成不
-//! 生效）。agent 只能新建、删自有、停用；「目标何时算完成」永远由评估闸
-//! 说了算。
+//! ⚠ 钦定变更（2027-01-01_goal提案式评估闸改造计划 §2.1）：原钦定
+//! 「agent 工具面不含 enable / done——done 唯一出口是评估闸判定」**有意
+//! 推翻 done 一半**：agent 获得 done **申报**通道（`goal done` 落
+//! `pending_done` 提案，磁盘真相），但**申报 ≠ 生效**——评估闸仍是唯一
+//! 判定者（accept 才 done，reject 带缺口注入下一轮）。核证权归属不变，
+//! 改的只是「发现完成」的主动权从闸转给模型。enable 仍归人（防自锁
+//! 不变）。done 无状态转移（只写提案），不受 `goals.allow_agent_disable`
+//! 约束（提案免费：人建目标同样接受申报，评估闸核证兜底）。
 //!
 //! 绑定模型：goal 注册表条目带 `session_key`，工具执行时按
 //! `context.session_key` 反查——agent 无 id 参数，只动**本会话**的目标
@@ -92,22 +97,28 @@ impl GoalTool {
 impl nemesis_agent::r#loop::Tool for GoalTool {
     fn description(&self) -> String {
         "Manage a self-supervision goal bound to this session. Actions: \
-         `add` (create a goal file for this session — the evaluation gate \
-         independently re-checks every turn against it and decides DONE or \
-         CONTINUE, so write concrete acceptance criteria), `delete` (remove \
-         your own goal; human-created goals cannot be deleted by agent), \
-         `disable` (pause the session goal until a human re-enables it; \
-         human-created goals may be blocked by config \
-         `goals.allow_agent_disable`), `stall` (block the goal as \
-         stalled and stop retrying — use when you are missing user \
-         input, authorization or a decision to make progress; provide a \
-         human-readable `reason`; a human re-enables it from the \
-         Dashboard). You cannot mark a goal done or \
-         re-enable it — only the evaluation gate decides completion and \
-         only a human unlocks. For long tasks (likely dozens of tool \
-         rounds), call `add` at the start with verifiable acceptance \
-         criteria — the gate, not self-reporting, decides when the task \
-         is done."
+         `add` (create a goal file for this session — write concrete \
+         acceptance criteria into it), `delete` (remove your own goal; \
+         human-created goals cannot be deleted by agent), `disable` (pause \
+         the session goal until a human re-enables it; human-created goals \
+         may be blocked by config `goals.allow_agent_disable`), `stall` \
+         (block the goal as stalled and stop retrying — use when you are \
+         missing user input, authorization or a decision to make progress; \
+         provide a human-readable `reason`; a human re-enables it from the \
+         Dashboard), `done` (declare the goal complete — provide a `reason` \
+         stating how each acceptance criterion is met; the evaluation gate \
+         independently verifies the claim against actual tool results and \
+         accepts (goal done) or rejects (its reason is injected as \
+         next-round feedback). Declare only when the objective is fully \
+         achieved with no remaining work — never because the budget is \
+         nearly exhausted, you want to stop, or the work is hard. Before \
+         declaring, make sure each acceptance criterion is backed by a tool \
+         result in recent records — if not, re-run it now; the gate only \
+         sees recent records). You cannot re-enable a disabled/blocked \
+         goal — only a human unlocks. For long tasks (likely dozens of \
+         tool rounds), call `add` at the start with verifiable acceptance \
+         criteria — declare `done` when done; the gate, not \
+         self-reporting, decides completion."
             .to_string()
     }
 
@@ -115,11 +126,11 @@ impl nemesis_agent::r#loop::Tool for GoalTool {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["add", "delete", "disable", "stall"], "description": "Which goal operation to perform." },
-                "content": { "type": "string", "description": "add: goal text with concrete acceptance criteria (the gate checks every turn against this)." },
-                "max_rounds": { "type": "integer", "minimum": 0, "description": "add: CONTINUE-round budget (0 = unlimited, default 256)." },
+                "action": { "type": "string", "enum": ["add", "delete", "disable", "stall", "done"], "description": "Which goal operation to perform." },
+                "content": { "type": "string", "description": "add: goal text with concrete acceptance criteria." },
+                "max_rounds": { "type": "integer", "minimum": 0, "description": "add: goal-round budget (0 = unlimited, default 256)." },
                 "eval_model": { "type": "string", "description": "add: evaluation model slot; \"small\" uses the chore model, omit for the main model." },
-                "reason": { "type": "string", "description": "stall: human-readable reason you are blocked (missing input / authorization / decision) — shown on the Dashboard." }
+                "reason": { "type": "string", "description": "stall: human-readable reason you are blocked (missing input / authorization / decision) — shown on the Dashboard. done: your completion claim (how each acceptance criterion is met — the evaluation gate verifies it against tool results)." }
             },
             "required": ["action"]
         })
@@ -131,7 +142,7 @@ impl nemesis_agent::r#loop::Tool for GoalTool {
         let action = parsed
             .get("action")
             .and_then(|v| v.as_str())
-            .ok_or("缺少 action（add/delete/disable/stall）")?;
+            .ok_or("缺少 action（add/delete/disable/stall/done）")?;
         if context.session_key.is_empty() {
             return Err("本会话无会话键，无法绑定目标".to_string());
         }
@@ -140,7 +151,10 @@ impl nemesis_agent::r#loop::Tool for GoalTool {
             "delete" => self.delete(context).await,
             "disable" => self.disable(context).await,
             "stall" => self.stall(&parsed, context).await,
-            other => Err(format!("未知 action: {other}（add/delete/disable/stall）")),
+            "done" => self.done(&parsed, context).await,
+            other => Err(format!(
+                "未知 action: {other}（add/delete/disable/stall/done）"
+            )),
         }
     }
 }
@@ -201,8 +215,7 @@ impl GoalTool {
             Ok(id)
         })?;
         Ok(format!(
-            "目标 {id} 已创建并绑定本会话（created_by=agent）。从下一个回合结束起，评估闸会独立核验目标达成情况：\
-             未达成会注入缺口让你继续，达成才判 done——请勿在回复中自行宣告完成。目标全文：goals/{id}.goal.md。"
+            "目标 {id} 已创建并绑定本会话（created_by=agent）。从下一个回合结束起：目标已完整达成、没有剩余工作时主动调用 done action 申报（附完成主张），评估闸核验 accept 才完成；未申报则自动续轮。目标全文：goals/{id}.goal.md。"
         ))
     }
 
@@ -304,6 +317,63 @@ impl GoalTool {
              由人工经 Dashboard goals.enable 解锁后继续。不要继续重试该目标——解锁前再做也是白烧轮次。",
             goal.id
         ))
+    }
+
+    /// 完成申报（提案式评估闸，2027-01-01 改造 §2.1）：落 `pending_done`
+    /// 提案（磁盘真相），本轮结束后评估闸只评这份申报——accept 才 done，
+    /// reject 带缺口注入下一轮。**无状态转移**（只写提案字段）；不受
+    /// `goals.allow_agent_disable` 约束（提案免费，评估闸核证兜底）；
+    /// 幂等：已有未消费申报再调 = 新主张覆盖旧申报（评估闸只看最新）。
+    /// 非 Active（paused/blocked）诚实拒——评估闸不触发，申报会静默
+    /// 搁置误导模型；done 终态由 find_bound_goal 跳过 = 同款「未绑定」。
+    async fn done(
+        &self,
+        parsed: &serde_json::Value,
+        context: &RequestContext,
+    ) -> Result<String, String> {
+        let reason = parsed
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("缺少 reason（完成主张：逐条验收标准怎么被满足——评估闸对照工具记录核证）")?;
+        let goal = find_bound_goal(&self.workspace, &context.session_key)?
+            .ok_or_else(|| "本会话未绑定任何未完成目标".to_string())?;
+        let ts = now_ms();
+        let replaced = update_registry(&self.workspace, |entries| {
+            let e = entries
+                .iter_mut()
+                .find(|e| e.id == goal.id)
+                .ok_or_else(|| format!("goal {} 不存在", goal.id))?;
+            if e.status != GoalStatus::Active {
+                return Err(format!(
+                    "goal {} 当前状态 {}，评估闸不触发——先由人工经 Dashboard goals.enable 解锁后再申报",
+                    e.id,
+                    e.status.as_str()
+                ));
+            }
+            let replaced = e.pending_done.is_some();
+            e.pending_done = Some(nemesis_goals::PendingDone {
+                reason: reason.to_string(),
+                at_ms: ts,
+                round: e.rounds_used,
+            });
+            e.updated_at_ms = ts;
+            Ok(replaced)
+        })?;
+        if replaced {
+            Ok(format!(
+                "目标 {} 的完成申报已更新（新主张覆盖旧申报）。本轮结束后评估闸将核验：accept 才完成；\
+                 reject 会带具体缺口注入下一轮——按缺口补齐证据后可再申报。",
+                goal.id
+            ))
+        } else {
+            Ok(format!(
+                "目标 {} 的完成申报已提交。本轮结束后评估闸将独立核验：accept 才完成；\
+                 reject 会带具体缺口注入下一轮——按缺口补齐证据后可再申报。在此之前不要自行宣告完成。",
+                goal.id
+            ))
+        }
     }
 }
 

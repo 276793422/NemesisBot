@@ -314,11 +314,14 @@ pub fn build_cluster_agent_loop(
     if let Some(tx) = shared.agent_event_tx.clone() {
         agent_loop.add_tool_hook(std::sync::Arc::new(
             // BUG-20261118-090：预览走出侧复扫同源净化（同主 loop）。
+            // goal 证据捕获恒 None：worker loop 无 goal 绑定（goal 工具
+            // 不注册），捕获只进不出会白占会话预算。
             nemesis_agent::tool_event_hook::ToolEventHook::new_with_sanitizer(
                 tx,
                 agent_loop.work_recorder(),
                 agent_loop.output_preview_sanitizer(),
                 agent_loop.wip_journal(),
+                None,
             ),
         ));
     }

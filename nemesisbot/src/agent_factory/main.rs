@@ -231,6 +231,12 @@ pub fn build_agent_loop(
     // 工具事件观察 hook——有订阅通道才挂（None = CLI/exec_worker 零开销）。
     // 纯观察者（不改写/不拦截），事件由 gateway 建、web pump 消费。
     if let Some(tx) = shared.agent_event_tx.clone() {
+        // goal 证据捕获槽（提案式评估闸 P2）：主 loop 与评估引擎共用
+        // 同一注册表 Arc；非 goals 构建 = None（零捕获）。
+        #[cfg(feature = "goals")]
+        let goal_material_slot = shared.goal_material.clone();
+        #[cfg(not(feature = "goals"))]
+        let goal_material_slot = None;
         agent_loop.add_tool_hook(std::sync::Arc::new(
             // BUG-20261118-090：预览走出侧复扫同源净化（work 时间线 /
             // Dashboard 事件面不落复扫前原文；与 dispatch 尾部权威复扫同源）。
@@ -239,6 +245,7 @@ pub fn build_agent_loop(
                 agent_loop.work_recorder(),
                 agent_loop.output_preview_sanitizer(),
                 agent_loop.wip_journal(),
+                goal_material_slot,
             ),
         ));
     }

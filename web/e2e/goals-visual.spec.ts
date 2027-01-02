@@ -35,6 +35,9 @@ interface SeedEntry {
   blocked_message: string | null
   created_at_ms: number
   updated_at_ms: number
+  pending_done?: { reason: string; at_ms: number; round: number }
+  idle_rounds?: number
+  pause_reason?: string
 }
 
 function seedEntry(over: Partial<SeedEntry>): SeedEntry {
@@ -188,6 +191,79 @@ test('goals 视觉自测：空态/四态列表/blocked 红卡详情/编辑形态
   await page.locator('[data-testid="goal-row-4"]').click()
   await expect(page.getByText('目标文件缺失')).toBeVisible()
   await page.screenshot({ path: path.join(SHOT_DIR, '6-goals-detail-missing.png'), fullPage: true })
+
+  cleanupSeed()
+  if (consoleErrs.length > 0) {
+    console.log('CONSOLE ERRORS:\n' + consoleErrs.join('\n'))
+  }
+  expect(consoleErrs).toEqual([])
+})
+
+/**
+ * 提案式评估闸观测面（2027-01-01 P3，UI 视觉自测纪律）。
+ *
+ * 截图两处新增 UI 人工看图：
+ *   1. 列表：active+pending_done「待验收」徽标 + paused+idle
+ *      「空转停车（连续 3 轮无产出）」原因文案
+ *   2. 详情：完成申报卡（主张/轮次/时间）+ 待验收徽标 + 台账
+ *      done/reject/idle-pause/error 四值域中文标签与配色
+ */
+test('goals 提案式评估闸观测面：待验收徽标/空转停车文案/申报卡/台账四值域', async ({ browser }) => {
+  const page = await newAuthedPage(browser)
+  await page.setViewportSize({ width: 1440, height: 2200 })
+  const consoleErrs: string[] = []
+  page.on('console', (m) => {
+    if (m.type() === 'error') consoleErrs.push(m.text().slice(0, 300))
+  })
+  page.on('pageerror', (e) => consoleErrs.push('PAGE-ERR: ' + String(e).slice(0, 400)))
+
+  cleanupSeed()
+  const now = Date.now()
+  const entries: SeedEntry[] = [
+    // row 0: active + 申报在途 → 待验收徽标（列表 + 详情徽标 + 申报卡）
+    {
+      ...seedEntry({ id: 'GV1', session_key: 'agent:main:session:gv-a', rounds_used: 5 }),
+      pending_done: {
+        reason: '验收标准全部满足：编译零错误（cargo build 通过）、测试 37/37 全绿、文档已归档 REPORT。',
+        at_ms: now - 60_000,
+        round: 5,
+      },
+    },
+    // row 1: paused + 空转停车 → 原因文案带连续轮数
+    {
+      ...seedEntry({ id: 'GV2', session_key: 'agent:main:session:gv-b', status: 'paused', rounds_used: 8 }),
+      pause_reason: 'idle',
+      idle_rounds: 3,
+    },
+  ]
+  fs.mkdirSync(path.dirname(REGISTRY), { recursive: true })
+  fs.writeFileSync(REGISTRY, JSON.stringify(entries, null, 2))
+  writeGoalMd('GV1', 'GOALS-VISUAL-GV1 修复登录 bug\n验收：测试全绿')
+  writeGoalMd('GV2', 'GOALS-VISUAL-GV2 巡检日志目录\n验收：无 ERROR')
+  writeEvals('GV1', [
+    { at_ms: now - 240_000, round: 3, verdict: 'reject', gap: '回归测试未补——tests.rs 缺 done 三则', model: 'glm-5.3-flash', duration_ms: 4120, raw_excerpt: '' },
+    { at_ms: now - 180_000, round: 4, verdict: 'error', gap: null, model: 'glm-5.3-flash', duration_ms: 980, raw_excerpt: '输出非 JSON：…' },
+    { at_ms: now - 120_000, round: 5, verdict: 'idle-pause', gap: null, model: '', duration_ms: 0, raw_excerpt: '' },
+    { at_ms: now - 60_000, round: 5, verdict: 'done', gap: null, model: 'glm-5.3-flash', duration_ms: 5230, raw_excerpt: '' },
+  ])
+
+  // —— 1. 列表：待验收徽标 + 空转停车文案 ——
+  await gotoRoute(page, '/#/goals')
+  await page.locator('[data-testid="goal-row-0"]').waitFor({ state: 'visible' })
+  await expect(page.getByText('待验收')).toBeVisible()
+  await expect(page.getByText('空转停车（连续 3 轮无产出）')).toBeVisible()
+  await page.screenshot({ path: path.join(SHOT_DIR, '7-goals-pending-list.png'), fullPage: true })
+
+  // —— 2. 详情 GV1：申报卡 + 台账四值域中文标签 ——
+  await page.locator('[data-testid="goal-row-0"]').click()
+  await expect(page.getByText('完成申报（待评估闸核证）')).toBeVisible()
+  await expect(page.getByText('测试 37/37 全绿、文档已归档 REPORT。')).toBeVisible()
+  await expect(page.getByText('第 5 轮申报')).toBeVisible()
+  for (const label of ['核证通过', '申报驳回', '空转停车', '评估失败']) {
+    await expect(page.getByText(label).first()).toBeVisible()
+  }
+  await expect(page.getByText('缺口：回归测试未补——tests.rs 缺 done 三则')).toBeVisible()
+  await page.screenshot({ path: path.join(SHOT_DIR, '8-goals-detail-proposal.png'), fullPage: true })
 
   cleanupSeed()
   if (consoleErrs.length > 0) {

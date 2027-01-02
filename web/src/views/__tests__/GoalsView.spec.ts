@@ -46,6 +46,9 @@ function goal(over: Record<string, unknown> = {}) {
     eval_model: null,
     blocked_code: null,
     blocked_message: null,
+    pending_done: null,
+    idle_rounds: 0,
+    pause_reason: null,
     created_at: 1700000000000,
     updated_at: 1700000100000,
     ...over,
@@ -403,6 +406,91 @@ describe('GoalsView（目标管理面）', () => {
     await w.find('[data-testid="create-btn"]').trigger('click')
     await flushPromises()
     expect(w.find('[data-testid="create-session"]').text()).toContain('选择会话…')
+    w.unmount()
+  })
+})
+
+describe('提案式评估闸 P3 观测面（2027-01-01）', () => {
+  it('active + pending_done → 列表行「待验收」徽标；无申报不显示', async () => {
+    requestMock.mockImplementation(async (_m: string, cmd: string) => {
+      if (cmd === 'list')
+        return {
+          goals: [
+            goal({ pending_done: { reason: '全部验收标准满足', at: 1700000060000, round: 5 } }),
+            goal({ id: 'G2' }),
+          ],
+          total: 2,
+        }
+      return {}
+    })
+    const w = mountView()
+    await flushPromises()
+    expect(w.find('[data-testid="pending-badge-0"]').exists()).toBe(true)
+    expect(w.find('[data-testid="pending-badge-0"]').text()).toContain('待验收')
+    expect(w.find('[data-testid="pending-badge-1"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('paused + pause_reason=idle → 空转停车行文案带连续轮数', async () => {
+    requestMock.mockImplementation(async (_m: string, cmd: string) => {
+      if (cmd === 'list')
+        return { goals: [goal({ status: 'paused', pause_reason: 'idle', idle_rounds: 3 })], total: 1 }
+      return {}
+    })
+    const w = mountView()
+    await flushPromises()
+    expect(w.text()).toContain('空转停车（连续 3 轮无产出）')
+    w.unmount()
+  })
+
+  it('详情：申报卡显示主张/轮次/时间 + 待验收徽标', async () => {
+    requestMock.mockImplementation(async (_m: string, cmd: string) => {
+      if (cmd === 'get')
+        return {
+          ...goal({ pending_done: { reason: '测试 37/37 全绿、文档已归档', at: 1700000060000, round: 5 } }),
+          content: '目标内容',
+          evals: [],
+        }
+      if (cmd === 'list') return { goals: [goal()], total: 1 }
+      return {}
+    })
+    const w = mountView()
+    await flushPromises()
+    await w.find('[data-testid="goal-row-0"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="detail-pending-badge"]').exists()).toBe(true)
+    expect(w.find('[data-testid="pending-card"]').exists()).toBe(true)
+    expect(w.text()).toContain('完成申报')
+    expect(w.text()).toContain('测试 37/37 全绿、文档已归档')
+    expect(w.text()).toContain('第 5 轮申报')
+    w.unmount()
+  })
+
+  it('评估台账：reject/idle-pause 徽标 + 中文标签（新 verdict 值域）', async () => {
+    requestMock.mockImplementation(async (_m: string, cmd: string) => {
+      if (cmd === 'get')
+        return {
+          ...goal(),
+          content: '目标内容',
+          evals: [
+            { at: 1700000050000, round: 4, verdict: 'reject', gap: '回归测试未补', model: 'm', duration_ms: 60 },
+            { at: 1700000060000, round: 5, verdict: 'idle-pause', gap: null, model: 'm', duration_ms: 40 },
+          ],
+        }
+      if (cmd === 'list') return { goals: [goal()], total: 1 }
+      return {}
+    })
+    const w = mountView()
+    await flushPromises()
+    await w.find('[data-testid="goal-row-0"]').trigger('click')
+    await flushPromises()
+    const records = w.findAll('[data-testid="eval-record"]')
+    expect(records.length).toBe(2)
+    expect(records[0].find('.badge-warning').exists()).toBe(true)
+    expect(records[0].text()).toContain('申报驳回')
+    expect(records[0].text()).toContain('缺口：回归测试未补')
+    expect(records[1].find('.badge-warning').exists()).toBe(true)
+    expect(records[1].text()).toContain('空转停车')
     w.unmount()
   })
 })

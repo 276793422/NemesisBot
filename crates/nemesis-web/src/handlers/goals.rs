@@ -87,9 +87,27 @@ fn summary_view(e: &GoalEntry) -> serde_json::Value {
         "eval_model": e.eval_model,
         "blocked_code": e.blocked_code,
         "blocked_message": e.blocked_message,
+        "pending_done": pending_view(e),
+        "idle_rounds": e.idle_rounds,
+        "pause_reason": e.pause_reason,
         "created_at": e.created_at_ms,
         "updated_at": e.updated_at_ms,
     })
+}
+
+/// 待验收申报投影（提案式评估闸 P3：前端「待验收」徽标数据源；null =
+/// 无申报在途）。
+fn pending_view(e: &GoalEntry) -> serde_json::Value {
+    e.pending_done
+        .as_ref()
+        .map(|p| {
+            serde_json::json!({
+                "reason": p.reason,
+                "at": p.at_ms,
+                "round": p.round,
+            })
+        })
+        .unwrap_or(serde_json::Value::Null)
 }
 
 /// 详情视图（含 goal.md 内容与评估台账尾部）。
@@ -117,6 +135,9 @@ fn detail_view(ws: &std::path::Path, e: &GoalEntry, goal_md: Option<String>) -> 
         "eval_model": e.eval_model,
         "blocked_code": e.blocked_code,
         "blocked_message": e.blocked_message,
+        "pending_done": pending_view(e),
+        "idle_rounds": e.idle_rounds,
+        "pause_reason": e.pause_reason,
         "created_at": e.created_at_ms,
         "updated_at": e.updated_at_ms,
         "content": goal_md,
@@ -312,10 +333,15 @@ impl ModuleHandler for GoalsHandler {
                         ));
                     }
                     e.status = target;
-                    // 解锁时清停车注记（重新进入运行态）。
+                    // 解锁时清停车注记（重新进入运行态）；空转停车 resume =
+                    // 用户要求再跑一轮——idle_rounds 清零（否则下一轮空转
+                    // 判定从旧计数续跑，1 轮就再停）+ pause_reason 清（投影
+                    // 面不再显示「空转停车」注记）。
                     if target == GoalStatus::Active {
                         e.blocked_code = None;
                         e.blocked_message = None;
+                        e.idle_rounds = 0;
+                        e.pause_reason = None;
                     }
                     e.updated_at_ms = now_ms();
                     Ok(e.status.as_str())

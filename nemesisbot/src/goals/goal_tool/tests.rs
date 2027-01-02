@@ -394,6 +394,129 @@ async fn stall_requires_reason_and_rejects_non_active() {
     assert!(err.contains("未绑定"), "unexpected: {err}");
 }
 
+// ---------------------------------------------------------------------------
+// done action（完成申报，提案式评估闸 2027-01-01 改造）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn done_submits_pending_proposal() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    seed_goal(ws, "G1", GoalCreatedBy::Agent, GoalStatus::Active);
+    let out = tool(ws)
+        .execute(
+            r#"{"action":"done","reason":"全部验收标准达成：测试全绿且锚点通过"}"#,
+            &ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        out.contains("G1") && out.contains("已提交") && out.contains("评估闸"),
+        "申报回执必须说明评估闸将核验：{out}"
+    );
+    assert!(
+        out.contains("不要自行宣告完成"),
+        "回执必须阻止模型自行宣告完成（判定权在评估闸）"
+    );
+    let entries = nemesis_goals::load_registry(ws).unwrap();
+    let pending = entries[0].pending_done.as_ref().expect("申报必须落注册表");
+    assert_eq!(
+        pending.reason, "全部验收标准达成：测试全绿且锚点通过",
+        "完成主张原样入提案"
+    );
+    assert_eq!(pending.round, 0, "申报轮 = 申报时 rounds_used 快照");
+    assert_eq!(
+        entries[0].status,
+        GoalStatus::Active,
+        "申报不改变状态（accept 才 done）"
+    );
+}
+
+#[tokio::test]
+async fn done_replaces_existing_proposal() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    seed_goal(ws, "G1", GoalCreatedBy::Agent, GoalStatus::Active);
+    let _ = tool(ws)
+        .execute(r#"{"action":"done","reason":"旧主张"}"#, &ctx())
+        .await
+        .unwrap();
+    let out = tool(ws)
+        .execute(
+            r#"{"action":"done","reason":"新主张：补齐回归证据"}"#,
+            &ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        out.contains("已更新"),
+        "重复申报 = 覆盖并明示（区别于首次提交文案）：{out}"
+    );
+    let entries = nemesis_goals::load_registry(ws).unwrap();
+    let pending = entries[0].pending_done.as_ref().unwrap();
+    assert_eq!(
+        pending.reason, "新主张：补齐回归证据",
+        "评估闸只看最新申报（新主张覆盖旧申报）"
+    );
+}
+
+#[tokio::test]
+async fn done_requires_reason_and_rejects_unbound_or_non_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+
+    // reason 必填（空串同罪——完成主张是评估闸核证的输入）。
+    seed_goal(ws, "G1", GoalCreatedBy::Agent, GoalStatus::Active);
+    let err = tool(ws)
+        .execute(r#"{"action":"done"}"#, &ctx())
+        .await
+        .unwrap_err();
+    assert!(err.contains("reason"), "unexpected: {err}");
+    let err = tool(ws)
+        .execute(r#"{"action":"done","reason":"   "}"#, &ctx())
+        .await
+        .unwrap_err();
+    assert!(err.contains("reason"), "unexpected: {err}");
+
+    // 未绑定会话诚实报错（done/stall 同款——不造「申报了但没人评」假象）。
+    let err = tool(ws)
+        .execute(r#"{"action":"done","reason":"x"}"#, &unbound_ctx())
+        .await
+        .unwrap_err();
+    assert!(err.contains("未绑定"), "unexpected: {err}");
+
+    // 非 Active（paused）拒：评估闸不触发，申报会静默搁置误导模型。
+    nemesis_goals::update_registry(ws, |entries| {
+        entries[0].status = GoalStatus::Paused;
+        Ok(())
+    })
+    .unwrap();
+    let err = tool(ws)
+        .execute(r#"{"action":"done","reason":"x"}"#, &ctx())
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("enable") || err.contains("不允许"),
+        "unexpected: {err}"
+    );
+
+    // blocked 同拒（stalled 目标不收申报）。
+    nemesis_goals::update_registry(ws, |entries| {
+        entries[0].status = GoalStatus::Blocked;
+        entries[0].blocked_code = Some("stalled".to_string());
+        Ok(())
+    })
+    .unwrap();
+    let err = tool(ws)
+        .execute(r#"{"action":"done","reason":"x"}"#, &ctx())
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("enable") || err.contains("不允许"),
+        "unexpected: {err}"
+    );
+}
+
 #[test]
 fn allow_agent_disable_defaults_and_reads() {
     // None = 缺省 true（fail-open）。

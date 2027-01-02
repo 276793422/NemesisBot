@@ -64,6 +64,19 @@ impl GoalCreatedBy {
     }
 }
 
+/// agent 的完成申报提案（`goal done` action 落盘；评估闸 accept 才
+/// 消费——申报 ≠ 生效，核证权仍在评估闸）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingDone {
+    /// 完成主张（人工可读：逐条验收标准怎么被满足）。评估闸对照工具
+    /// 记录核证。
+    pub reason: String,
+    /// 申报时刻（毫秒）。
+    pub at_ms: i64,
+    /// 申报时 rounds_used 现值（留痕：申报发生在第几轮）。
+    pub round: u64,
+}
+
 /// 注册表条目（`config/goals.json` 数组元素）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoalEntry {
@@ -90,6 +103,20 @@ pub struct GoalEntry {
     /// blocked 人读说明。
     #[serde(default)]
     pub blocked_message: Option<String>,
+    /// agent 完成申报提案（`goal done` 落此；评估闸 accept 消费并清空，
+    /// reject 保留申报 + 注入缺口——按缺口补齐证据后可重新申报覆盖）。
+    /// 磁盘真相，重启不丢（提案式评估闸，2027-01-01 改造计划 §2.1）。
+    #[serde(default)]
+    pub pending_done: Option<PendingDone>,
+    /// 空转连续计数（提案式评估闸默认续轮路径维护：产出轮 / 真人轮
+    /// 归零；空转轮 +1；达引擎空转停车阈值（3 轮）→ Paused）。人
+    /// enable 解锁时清零。
+    #[serde(default)]
+    pub idle_rounds: u32,
+    /// 引擎发起 pause 的原因（`"idle"` = 空转停车；人 disable 不写此
+    /// 字段——前端据此区分「机器停」与「人停」）。
+    #[serde(default)]
+    pub pause_reason: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -117,30 +144,38 @@ impl GoalEntry {
             eval_model,
             blocked_code: None,
             blocked_message: None,
+            pending_done: None,
+            idle_rounds: 0,
+            pause_reason: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         }
     }
 }
 
-/// 评估判定（gate 解析产物）。
+/// 评估判定（gate `parse_verdict` 解析产物；提案式评估闸——评估闸只在
+/// agent 申报完成时调用一次，判断申报是否被证据支持）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvalVerdict {
-    /// 目标达成——唯一 done 出口。
-    Done,
-    /// 未达成——缺口注记注入下一轮。
-    Continue,
+    /// 完成提案被证据支持——唯一 done 出口（D-Q7 语义精化：agent 有
+    /// 申报通道，判定权仍在评估闸）。
+    Accept,
+    /// 未被证据支持——reject reason 注入下一轮（缺口反馈轮）。
+    Reject,
 }
 
 /// 评估台账记录（`goals/{id}.evals.jsonl` 逐行）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalRecord {
     pub at_ms: i64,
-    /// 触发时的轮数（rounds_used 现值；预算耗尽停车轮 = 耗尽前值）。
+    /// 触发时的轮数（rounds_used 现值；预算耗尽停车轮 = 耗尽前值；
+    /// idle-pause 停车轮 = 停车前值，空转轮不占预算）。
     pub round: u64,
-    /// `done` / `continue` / `error`（解析失败留痕）。
+    /// `done`（提案 accept）/ `reject`（提案驳回，gap = reject reason）/
+    /// `idle-pause`（空转停车，无 LLM 调用）/ `error`（解析失败留痕）。
     pub verdict: String,
-    /// 缺口注记（CONTINUE 时评估器给出；error 时为空）。
+    /// 缺口注记（提案式评估闸：reject reason 复用此字段；error /
+    /// idle-pause 时为空）。
     #[serde(default)]
     pub gap: Option<String>,
     /// 评估用模型显示名。

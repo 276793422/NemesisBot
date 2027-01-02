@@ -334,6 +334,12 @@ pub struct SharedResources {
     /// SSE 事件 hub（plan_ready/plan_failed 推送；None = 不推）。
     #[cfg(all(feature = "board", feature = "cluster"))]
     pub board_event_hub: Option<Arc<nemesis_web::events::EventHub>>,
+    /// 目标证据捕获注册表单例（提案式评估闸 P2）：gateway 建一次，主 loop
+    /// 与项目 loop 的 ToolEventHook、评估引擎共用同一 Arc（会话键天然
+    /// 隔离）；集群 loop 传 None（worker 永无 goal 绑定，捕获只进不出）。
+    /// None（headless / 非 goals 构建）= 零捕获。
+    #[cfg(feature = "goals")]
+    pub goal_material: Option<Arc<nemesis_agent::goal_material::GoalMaterialRegistry>>,
 }
 
 /// Default `SharedResources` for tests: empty/dummy infrastructure. Real
@@ -400,6 +406,8 @@ impl Default for SharedResources {
             board_home: PathBuf::default(),
             #[cfg(all(feature = "board", feature = "cluster"))]
             board_event_hub: None,
+            #[cfg(feature = "goals")]
+            goal_material: None,
         }
     }
 }

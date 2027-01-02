@@ -426,6 +426,138 @@ async fn enable_disable_state_machine() {
     }
 }
 
+/// 提案式评估闸（2027-01-01）：空转停车（pause_reason="idle"）的 enable
+/// 必须清 idle_rounds——resume = 用户要求再跑一轮，不清则下一轮从旧计数
+/// 续跑、1 轮空转就再停（enable = 永久 1 轮寿命的死循环）。
+#[tokio::test]
+async fn enable_resume_clears_idle_rounds() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(home.path());
+    let _g = isolate(home.path(), SESSION_KEY);
+    create_goal(&ctx, "bench-goal-a").await.unwrap();
+    let ws = home.path().join("workspace");
+    // 模拟引擎空转停车落盘形态。
+    nemesis_goals::update_registry(&ws, |entries| {
+        let e = entries.iter_mut().find(|e| e.id == "G1").unwrap();
+        e.status = nemesis_goals::GoalStatus::Paused;
+        e.pause_reason = Some("idle".to_string());
+        e.idle_rounds = 3;
+        Ok(())
+    })
+    .unwrap();
+    let out = GoalsHandler
+        .handle_cmd("enable", Some(serde_json::json!({"id": "G1"})), &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out["status"].as_str(), Some("active"));
+    // P3 观测面：goals.get 投影带 idle_rounds/pause_reason（enable 后已
+    // 清零/清注记），前端 pause 原因行数据源。（enable/disable 臂保持
+    // 精简返回形态，投影加宽按计划明文只落 list/get。）
+    let got = GoalsHandler
+        .handle_cmd("get", Some(serde_json::json!({"id": "G1"})), &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got["idle_rounds"].as_u64(), Some(0));
+    assert!(got["pause_reason"].is_null());
+    // 注册表真相复核。
+    let entries = nemesis_goals::load_registry(&ws).unwrap();
+    let e = entries.iter().find(|e| e.id == "G1").unwrap();
+    assert_eq!(
+        e.idle_rounds, 0,
+        "enable 必须清空转计数（resume = 再跑一轮，不从旧计数续停）"
+    );
+    assert!(e.pause_reason.is_none());
+    assert_eq!(e.status, nemesis_goals::GoalStatus::Active);
+}
+
+/// 提案式评估闸（2027-01-01）P3 观测面：goals.list/get 投影加宽三字段
+/// ——`pending_done`（`{reason, at, round}` 对象或 null）/`idle_rounds`/
+/// `pause_reason`（GoalsView「待验收」徽标 + pause 原因行数据源）。
+#[tokio::test]
+async fn projection_pending_done_idle_pause() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(home.path());
+    let _g = isolate(home.path(), SESSION_KEY);
+    create_goal(&ctx, "bench-goal-a").await.unwrap();
+
+    // 初态：pending_done = null（无申报在途）、idle 计数 0、无 pause 原因。
+    let got = GoalsHandler
+        .handle_cmd("get", Some(serde_json::json!({"id": "G1"})), &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(got["pending_done"].is_null(), "fresh goal 无申报");
+    assert_eq!(got["idle_rounds"].as_u64(), Some(0));
+    assert!(got["pause_reason"].is_null());
+    let list = GoalsHandler
+        .handle_cmd("list", None, &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(list["goals"][0]["pending_done"].is_null());
+    assert_eq!(list["goals"][0]["idle_rounds"].as_u64(), Some(0));
+
+    // 模拟引擎侧 agent 申报落盘形态（goal done action → PendingDone）。
+    let ws = home.path().join("workspace");
+    nemesis_goals::update_registry(&ws, |entries| {
+        let e = entries.iter_mut().find(|e| e.id == "G1").unwrap();
+        e.pending_done = Some(nemesis_goals::PendingDone {
+            reason: "验收标准 1/2/3 全部满足：编译零错误、测试 37/37、文档归档".to_string(),
+            at_ms: 1_766_000_000_000,
+            round: 5,
+        });
+        Ok(())
+    })
+    .unwrap();
+
+    // get + list 双面都投影申报对象（reason/at/round 与 evals 行 at 命名
+    // 惯例一致；at_ms → at）。
+    let got = GoalsHandler
+        .handle_cmd("get", Some(serde_json::json!({"id": "G1"})), &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    let pd = &got["pending_done"];
+    assert_eq!(
+        pd["reason"].as_str(),
+        Some("验收标准 1/2/3 全部满足：编译零错误、测试 37/37、文档归档")
+    );
+    assert_eq!(pd["at"].as_i64(), Some(1_766_000_000_000));
+    assert_eq!(pd["round"].as_u64(), Some(5));
+    let list = GoalsHandler
+        .handle_cmd("list", None, &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        list["goals"][0]["pending_done"]["round"].as_u64(),
+        Some(5),
+        "列表面同样携带徽标数据源"
+    );
+
+    // 空转计数在场的投影（pause 原因行数据源；paused 形态）。
+    nemesis_goals::update_registry(&ws, |entries| {
+        let e = entries.iter_mut().find(|e| e.id == "G1").unwrap();
+        e.status = nemesis_goals::GoalStatus::Paused;
+        e.pause_reason = Some("idle".to_string());
+        e.idle_rounds = 3;
+        Ok(())
+    })
+    .unwrap();
+    let got = GoalsHandler
+        .handle_cmd("get", Some(serde_json::json!({"id": "G1"})), &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got["idle_rounds"].as_u64(), Some(3));
+    assert_eq!(got["pause_reason"].as_str(), Some("idle"));
+    // handler 忠实投影注册表：pending_done 在场就照投（清不清归引擎侧
+    // 语义，投影层不做过滤）。
+    assert_eq!(got["pending_done"]["round"].as_u64(), Some(5));
+}
+
 #[tokio::test]
 async fn stalled_goal_unlock_roundtrip() {
     // ⑥（2026-12-15 goal 链）：agent stall → blocked/stalled 呈现 +

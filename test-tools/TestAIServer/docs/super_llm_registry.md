@@ -53,7 +53,7 @@ super-llm 是**单模型多场景路由器**：按全历史 user 消息标记扫
 | `<CRED_EXEC>` | 凭据注入 exec 链路（vault 别名 + 掩码回显） | testai-credexec-1.0 | `<CRED_EXEC> 跑` |
 | `<CODEMODE>` | code_run 脚本编排；tool 轮 `CODEMODE_DONE:<值>`（bench 断言 `CODEMODE_DONE:42`） | testai-codemode-1.0 | `<CODEMODE> 编排计算` |
 | `<CONN_FIND>` 等 8 标记 | connector 八步状态机（find/quote/order/apply 主链 + nobudget/remote/cred 异常臂 + final 收口） | testai-conn-1.0 | `<CONN_FIND> 找` → `<CONN_ORDER> 下单` → `<CONN_FINAL> 收口` |
-| `GOALS-BENCH-A/B/C/D` + 谓词「你是目标评估闸」 | 目标系统双角色：执行四流（A 恒 DONE/B 一轮续/C 永不达/D goal delete）+ 评估闸结构化 ACK。谓词 = 评估闸判别头（system 提示词，任意角色扫） | testai-goals-1.0 | `GOALS-BENCH-A 目标：…`；评估闸请求整条走谓词 |
+| `GOALS-BENCH-A/B/C/D` + 谓词「你是目标评估闸」 | 目标系统双角色（提案式评估闸）：执行四流（A 申报→accept/B 驳回→补证据→再申报/C 空转三轮停车/D 预算墙）+ 评估闸 claim 段判别（`-V1` → REJECT 否则 ACCEPT）。谓词 = 评估闸判别头（system 提示词，任意角色扫） | testai-goals-1.0 | `GOALS-BENCH-A 目标：…`；评估闸请求整条走谓词 |
 | `<KB_TEST>` + 谓词 `# 天工` | 知识库重定向（read/write/edit 工具调用；tool 轮 `KB_DECL=<bool> KB_RESULT=…`）。谓词 = 声明注入面镜像（任意消息任意角色——与来源模型「不挑注入形态」同构）。约束与旧模型相同：勿在 kb 声明工作区跑非 kb 场景 | testai-kb-1.0 | `<KB_TEST>{"op":"read","path":"docs/a.md"}</KB_TEST>`；声明经 system-reminder 到达 |
 | `<EXPERT_E2E`（不带闭括号）/ `*_CHILD_TASK` | 集群职能框架双角色：master spawn 调用（:EXPERT/:ADHOC/:PLAIN 变体）；子代理职能对话机 | testai-expert-1.0 | `<EXPERT_E2E:EXPERT> 发车` / `EXPERT_CHILD_TASK 实现…` |
 | `<STEER_E2E>` / `STEER_CHILD_TASK` / `[父代理指令]` | 子代理飞行中驾驶双角色：master spawn 后台子代理（park 停等）；子代理 list_dir 保活轮换 + ≥12 轮 `STEER_TIMEOUT`；注入轮 `STEER_OK:<原文>`。**委托壳内 sleep 1s 复刻来源模型 Delay()**（bench 注入窗口依赖轮距） | testai-steer-1.0 | `bench: <STEER_E2E> 派子代理` / `STEER_CHILD_TASK 调查…` |

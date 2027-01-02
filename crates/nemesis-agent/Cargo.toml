@@ -52,6 +52,11 @@ nemesis-types = { workspace = true }
 # guest agent 同源消费——单一真相源）。
 nemesis-exec-protocol = { workspace = true }
 nemesis-prompts = { workspace = true }
+# 目标证据捕获注册表（提案式评估闸 P2）：goal_material 消费
+# ToolResultRecord + should_record_tool_event 单一真相源（同 R4 providers
+# 先例：dev-dep 升正依赖；R3 黑名单制、goals 不在列，无环——goals 只认
+# types/utils 叶子）。小纯逻辑 crate，随 nemesis-agent 全形态编译。
+nemesis-goals = { workspace = true }
 nemesis-config = { workspace = true }
 nemesis-utils = { workspace = true, features = ["http"] }
 nemesis-routing = { workspace = true }
@@ -148,7 +153,6 @@ winreg = "0.55"
 libc = "0.2"
 
 [dev-dependencies]
-nemesis-goals = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "macros"] }
 mockall = { workspace = true }
 # usage-store 行为测试经 dev-dependencies 带回真 SQLite 账本（resolver 2：

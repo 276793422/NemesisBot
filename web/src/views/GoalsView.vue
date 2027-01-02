@@ -160,6 +160,29 @@ function fmtTime(ms: any): string {
   return d.toLocaleString()
 }
 
+// 评估台账 verdict 值域（提案式评估闸 2027-01-01）：
+// done = 完成申报核证通过（终态出口）/ reject = 申报驳回（按缺口补证据）/
+// idle-pause = 空转停车 / error = 评估调用失败。
+function verdictCls(v: string): string {
+  switch (v) {
+    case 'done': return 'badge-info'
+    case 'reject': return 'badge-warning'
+    case 'idle-pause': return 'badge-warning'
+    case 'error': return 'badge-error'
+    default: return 'badge-neutral'
+  }
+}
+
+function verdictLabel(v: string): string {
+  switch (v) {
+    case 'done': return '核证通过'
+    case 'reject': return '申报驳回'
+    case 'idle-pause': return '空转停车'
+    case 'error': return '评估失败'
+    default: return v
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 绑定会话选择器（2026-12-15）：goals.create 的 session_id 入参 = 裸 sid，
 // 与 sessions.list 返回 id 同形态——后端零改动，前端把手输 input 换成
@@ -266,9 +289,10 @@ onUnmounted(() => {
       <div class="card" style="margin-bottom: var(--space-4);">
         <div class="card-body">
           <p style="font-size: var(--text-sm); color: var(--text-secondary); margin: 0;">
-            目标文件驱动的自监督循环：agent 绑定会话的每个回合结束时，评估闸独立重读目标文件判定——
-            <strong>DONE</strong>（唯一完成出口，agent 自称完成不生效）或 <strong>CONTINUE</strong>（注入缺口继续循环）。
-            预算耗尽或评估失败自动停车；预算耗尽需先编辑目标调整轮数预算再「启用」（直接启用会被拒绝），评估失败检查评估模型后「启用」；急停期间评估冻结。
+            目标文件驱动的自监督循环（提案式评估闸）：agent 用 <strong>goal done</strong> 申报完成，
+            评估闸只评申报——证据支持 → <strong>ACCEPT</strong>（核证通过，唯一完成出口）；不足 → <strong>REJECT</strong>（按缺口补证据后可重新申报）。
+            无申报回合默认续轮不调 LLM，连续空转 3 轮自动暂停（「启用」解锁清空转计数）；
+            预算耗尽或评估失败自动停车，预算耗尽需先编辑目标调整轮数预算再「启用」（直接启用会被拒绝），评估失败检查评估模型后「启用」；急停期间评估冻结。
             状态真相源 <code>workspace/config/goals.json</code> + <code>goals/*.goal.md</code>。
           </p>
         </div>
@@ -375,11 +399,14 @@ onUnmounted(() => {
                     <td style="font-family: monospace;">{{ g.id }}</td>
                     <td>
                       <span class="badge" :class="statusCls(g.status)" :data-testid="'goal-status-' + idx">{{ statusLabel(g.status) }}</span>
+                      <span v-if="g.status === 'active' && g.pending_done" class="badge badge-warning" :data-testid="'pending-badge-' + idx" style="margin-left: var(--space-1);">待验收</span>
                     </td>
                     <td style="font-size: var(--text-xs); white-space: nowrap;">{{ g.rounds_used }}/{{ g.max_rounds === 0 ? '∞' : g.max_rounds }} 轮</td>
                     <td style="font-size: var(--text-xs);">{{ g.created_by === 'human' ? '人' : 'agent' }}</td>
                     <td style="font-size: var(--text-xs); max-width: 180px; word-break: break-all;">
                       <template v-if="g.blocked_message">{{ g.blocked_message }}</template>
+                      <template v-else-if="g.status === 'paused' && g.pause_reason === 'idle'">空转停车（连续 {{ g.idle_rounds }} 轮无产出）</template>
+                      <template v-else-if="g.status === 'paused' && g.pause_reason">{{ g.pause_reason }}</template>
                       <template v-else>-</template>
                     </td>
                     <td style="max-width: 200px; font-family: monospace; font-size: var(--text-xs); word-break: break-all;">{{ g.session_key }}</td>
@@ -401,13 +428,23 @@ onUnmounted(() => {
           <div class="card-header">
             <h3>详情 {{ detail.id }}</h3>
             <span class="badge" :class="statusCls(detail.status)">{{ statusLabel(detail.status) }}</span>
+            <span v-if="detail.status === 'active' && detail.pending_done" class="badge badge-warning" data-testid="detail-pending-badge">待验收</span>
           </div>
           <div class="card-body">
             <p style="font-size: var(--text-xs); color: var(--text-secondary); margin: 0 0 var(--space-2);">
               会话 <code>{{ detail.session_key }}</code> · 创建者 {{ detail.created_by === 'human' ? '人' : 'agent' }} ·
               进度 {{ detail.rounds_used }}/{{ detail.max_rounds === 0 ? '∞' : detail.max_rounds }} 轮 ·
               评估模型 {{ detail.eval_model || '主模型' }} · 更新 {{ fmtTime(detail.updated_at) }}
+              <template v-if="detail.status === 'paused' && detail.pause_reason === 'idle'"> · 空转停车（连续 {{ detail.idle_rounds }} 轮无产出）</template>
+              <template v-else-if="detail.status === 'paused' && detail.pause_reason"> · 暂停原因：{{ detail.pause_reason }}</template>
             </p>
+            <!-- agent 完成申报卡（提案式评估闸）：申报 ≠ 生效，核证权在评估闸 -->
+            <div v-if="detail.pending_done" class="card" data-testid="pending-card" style="margin-bottom: var(--space-2); background: var(--bg-secondary, rgba(127,127,127,.06)); border-color: var(--color-warning, #f39c12);">
+              <div class="card-body" style="padding: var(--space-2); font-size: var(--text-sm);">
+                <strong style="color: var(--color-warning, #f39c12);">完成申报（待评估闸核证）：</strong>{{ detail.pending_done.reason }}
+                <span style="color: var(--text-secondary); font-size: var(--text-xs); margin-left: var(--space-1);">（第 {{ detail.pending_done.round }} 轮申报 · {{ fmtTime(detail.pending_done.at) }}）</span>
+              </div>
+            </div>
             <div v-if="detail.blocked_message" class="card" style="margin-bottom: var(--space-2); background: var(--color-danger-bg, rgba(192,57,43,.08)); border-color: var(--color-danger, #c0392b);">
               <div class="card-body" style="padding: var(--space-2);">
                 <strong style="color: var(--color-danger, #c0392b);">停车（{{ detail.blocked_code }}）：</strong>{{ detail.blocked_message }}
@@ -439,7 +476,7 @@ onUnmounted(() => {
             <!-- 评估台账 -->
             <div v-if="(detail.evals || []).length > 0" style="font-size: var(--text-xs); border-top: 1px solid var(--border-color, #ddd); padding-top: var(--space-2); max-height: 260px; overflow-y: auto;">
               <div v-for="(e, i) in detail.evals" :key="i" data-testid="eval-record" style="margin-bottom: var(--space-1);">
-                <span class="badge" :class="e.verdict === 'done' ? 'badge-info' : (e.verdict === 'error' ? 'badge-error' : 'badge-neutral')" style="margin-right: var(--space-1);">{{ e.verdict }}</span>
+                <span class="badge" :class="verdictCls(e.verdict)" style="margin-right: var(--space-1);">{{ verdictLabel(e.verdict) }}</span>
                 第 {{ e.round }} 轮 · {{ fmtTime(e.at) }} · {{ e.model }} · {{ e.duration_ms }}ms
                 <div v-if="e.gap" style="color: var(--text-secondary); margin-left: var(--space-4);">缺口：{{ e.gap }}</div>
               </div>
