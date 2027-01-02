@@ -212,8 +212,9 @@ pub(crate) struct GoalsEngine {
     /// 词呈现「无工具记录」——不反向阻塞评估闸）。
     material: Option<Arc<nemesis_agent::goal_material::GoalMaterialRegistry>>,
     /// session → 上一轮 (tool,args) 有序序列签名（空转闸条件 B 判定素材，
-    /// §2.4）。内存态与 cursors 同款——重启清零 = 空转计数重新累计，无害：
-    /// 计数误零的方向是「多给一轮产出机会」而非「误停」。
+    /// §2.4）。内存态与 cursors 同款（结论路径才推进，BUG-20270102-013）
+    /// ——重启清零 = 空转计数重新累计，无害：计数误零的方向是「多给一轮
+    /// 产出机会」而非「误停」。
     idle_signatures: std::sync::Mutex<HashMap<String, Option<u64>>>,
 }
 
@@ -502,6 +503,18 @@ impl GoalsEngine {
             .insert(session_key.to_string(), total);
     }
 
+    /// 空转签名推进（BUG-20270102-013）：唯一写入点，与 cursor 同纪律——
+    /// 只在结论路径调用（idle-pause 落盘 / inject-failure 停车 / 注入落定
+    /// bump）。丢弃臂（estop / 占用闸 / bump 写盘失败 / 状态机让位）不推
+    /// ——丢弃轮未消费，同 turn 重评必须与上一 turn 比较；判定期先插会把
+    /// 本轮签名当 prev 自比较，产出轮被误计空转（方向 = 误停）。
+    fn advance_idle_signature(&self, session_key: &str, sig: Option<u64>) {
+        self.idle_signatures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session_key.to_string(), sig);
+    }
+
     /// 提案评审判定落地（§2.2 estop 两臂对称 + 状态机闸 + 占用闸 + 注入
     /// 接受度临界区全保留）：Accept → done（消费申报）；Reject → 缺口
     /// 反馈轮（预算墙上 = 就地 blocked 不注入）。`origin` = 触发终局帧
@@ -774,14 +787,11 @@ impl GoalsEngine {
                 0
             }
         };
-        // 签名推进（内存态；提案评审路径不经过此处——不触碰空转机制 §2.4）。
-        {
-            let mut map = self
-                .idle_signatures
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            map.insert(entry.session_key.clone(), sig);
-        }
+        // 签名推进收口到结论路径（BUG-20270102-013）：丢弃臂（estop /
+        // 占用闸 / bump 失败 / 状态机让位）不插签名——否则同 turn 重评把
+        // 「本轮自己的签名」当 prev 自比较恒等 → 产出轮被误计空转 +1
+        // （方向 = 误停，违背空转计数 fail-open 原则；budget-block 路径
+        // 在本函数顶部先返，天然不插，是原正确形态）。
         // 空转停车（IDLE_ROUNDS_LIMIT）：Paused + pause_reason="idle"
         // （复用既有 (Active, Paused) 边，状态机零改动）；evals 记
         // "idle-pause"；不注入不推 cursor。resume = 用户要求再跑一轮
@@ -822,6 +832,7 @@ impl GoalsEngine {
                 return;
             }
             if paused {
+                self.advance_idle_signature(&entry.session_key, sig);
                 self.record_eval(
                     entry,
                     "idle-pause",
@@ -917,7 +928,8 @@ impl GoalsEngine {
             let message = "目标轮注入被总线拒绝（无活跃入站订阅者——agent 停机/重启窗口），评估闸停车；恢复 agent 后 enable 解锁".to_string();
             self.block_goal(&entry.id, "inject-failure", &message);
             // 停车落盘 = 结论（P2）：证据整段清除，推 cursor
-            //（BUG-20261217-003 语义延伸）。
+            //（BUG-20261217-003 语义延伸）。签名随结论推进（BUG-20270102-013）。
+            self.advance_idle_signature(&entry.session_key, sig);
             self.clear_material(&entry.session_key);
             self.advance_cursor(&entry.session_key, total).await;
             return;
@@ -927,6 +939,7 @@ impl GoalsEngine {
             return;
         }
         // 注入落定 = 结论（P2）：证据整段清除——下一 turn 从零累积。
+        self.advance_idle_signature(&entry.session_key, sig);
         self.clear_material(&entry.session_key);
         self.advance_cursor(&entry.session_key, total).await;
         tracing::info!(

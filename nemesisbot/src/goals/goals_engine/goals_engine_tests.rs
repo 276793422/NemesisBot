@@ -1125,6 +1125,71 @@ async fn identical_signature_round_increments_idle() {
     );
 }
 
+/// BUG-20270102-013 回归锁：estop 丢弃轮不得推进空转签名——判定期先插
+/// 会让同 turn 重评拿「本轮自己的签名」当 prev 自比较恒等，产出轮（签名
+/// 与上轮不同）被误计空转 +1（方向 = 误停，违背空转计数 fail-open 原则）。
+/// 突变验证：签名推进移回判定期（丢弃臂也插）本测必红（idle_rounds=1）。
+#[tokio::test]
+async fn estop_dropped_round_does_not_advance_idle_signature() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    let sk = "agent:main:session:goals-idle-estop";
+    nemesis_agent::chat_log::delete_chat_log(sk);
+    nemesis_agent::chat_log::append_chat_log(sk, "user", "turn");
+    let entry = nemesis_goals::GoalEntry::new(
+        "G1".to_string(),
+        sk.to_string(),
+        nemesis_goals::GoalCreatedBy::Human,
+        None,
+        None,
+        now_ms(),
+    );
+    nemesis_goals::update_registry(ws, |entries| {
+        entries.push(entry.clone());
+        Ok(())
+    })
+    .unwrap();
+    let (engine, bus) = test_engine(ws);
+    let _rx = bus.subscribe_inbound();
+    let calls_r1 = [nemesis_goals::ToolResultRecord {
+        call_id: "c1".to_string(),
+        tool: "read_file".to_string(),
+        args: "a.txt".to_string(),
+        ok: true,
+        result: "x".to_string(),
+    }];
+    let calls_r2 = [nemesis_goals::ToolResultRecord {
+        call_id: "c2".to_string(),
+        tool: "exec".to_string(),
+        args: "cargo test".to_string(),
+        ok: true,
+        result: "ok".to_string(),
+    }];
+    // 轮 T-1：产出轮（签名缺失），注入落定 → 签名推进为 r1
+    engine
+        .default_continuation(&entry, &calls_r1, &[], 1, None, None)
+        .await;
+    // 轮 T：产出轮（r2 ≠ r1），评估窗口内急停 → 丢弃（不 bump 不推
+    // cursor；签名也不得推进——本测锚点）
+    engine.estop.trigger();
+    engine
+        .default_continuation(&entry, &calls_r2, &[], 2, Some(2), None)
+        .await;
+    // release 后同 turn 重评（残帧/重评帧）：r2 仍须与 r1 比较 → 产出轮
+    engine.estop.release();
+    let entries = nemesis_goals::load_registry(ws).unwrap();
+    engine
+        .default_continuation(&entries[0], &calls_r2, &[], 2, Some(2), None)
+        .await;
+    nemesis_agent::chat_log::delete_chat_log(sk);
+    let entries = nemesis_goals::load_registry(ws).unwrap();
+    assert_eq!(entries[0].rounds_used, 2, "重评 = 丢弃轮补 bump");
+    assert_eq!(
+        entries[0].idle_rounds, 0,
+        "estop 丢弃轮不得推进签名——重评的 r2 与上轮 r1 比较 = 产出轮归零；自比较误判会落 1"
+    );
+}
+
 /// 真人消息归零：带真人 user 新增行的轮不构成空转（人 steering 的轮
 /// 即使工具序列与上轮相同也归零计数）。
 #[tokio::test]
